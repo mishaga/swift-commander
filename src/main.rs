@@ -7,6 +7,7 @@ mod dialogs;
 mod file_item;
 mod file_viewer;
 mod panel;
+mod settings;
 mod terminal;
 mod utils;
 mod version;

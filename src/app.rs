@@ -32,6 +32,7 @@ use crate::dialogs::link_dialog::{LinkDialog, LinkFocus, LinkKind, LinkOutcome};
 use crate::dialogs::list_picker::ListPicker;
 use crate::dialogs::make_file_dialog::{MakeFileDialog, MakeFileFocus, MakeFileOutcome};
 use crate::dialogs::mkdir_dialog::{MkdirDialog, MkdirFocus, MkdirOutcome};
+use crate::dialogs::settings_dialog::{SettingsDialog, SettingsFocus, SettingsOutcome};
 use crate::dialogs::text_field::TextField;
 use crate::dialogs::viewer_search_dialog::{
     Direction, SearchFocus, SearchOutcome, ViewerSearchDialog,
@@ -39,6 +40,7 @@ use crate::dialogs::viewer_search_dialog::{
 use crate::file_item::FileItem;
 use crate::file_viewer::{ByteSource, DataByteSource, FileByteSource, FileViewer};
 use crate::panel::Panel;
+use crate::settings::Settings;
 use crate::terminal::{Key, Terminal, move_cursor};
 use crate::utils::{
     byte_size, date_format, executable, fs_util, paths, style, system_accounts, text,
@@ -127,6 +129,8 @@ pub struct App {
     editor_dialog: Option<EditorDialog>,
     /// `Some` while the Ctrl+L "create link" dialog is open.
     link_dialog: Option<LinkDialog>,
+    /// `Some` while the F9 settings dialog is open.
+    settings_dialog: Option<SettingsDialog>,
     /// `Some` while the F5 copy / F6 move dialog is asking for a target name.
     copy_dialog: Option<CopyDialog>,
     /// `Some` while a copy (or the copy half of a cross-filesystem move) is in
@@ -147,8 +151,11 @@ pub struct App {
     /// red when it does not).
     search_matched: bool,
 
+    /// The persistent settings, as last loaded or saved.
+    settings: Settings,
     /// When true, both panels show human-readable file sizes (e.g. `370K`)
-    /// instead of the raw byte count; on by default, toggled with Ctrl+H.
+    /// instead of the raw byte count. Starts from the setting of the same name;
+    /// Ctrl+H toggles it for this session only.
     human_sizes: bool,
     /// Which optional columns are shown in both panels, toggled with Ctrl+1
     /// (Permission), Ctrl+2 (Owner), Ctrl+3 (Group), Ctrl+4 (Size), Ctrl+5
@@ -171,10 +178,11 @@ impl App {
         let cwd = std::env::current_dir()
             .map(|p| fs_util::to_string(&p))
             .unwrap_or_else(|_| "/".to_string());
+        let (settings, problem) = Settings::load();
         App {
             term: Terminal::new(),
-            left: Panel::new(&cwd),
-            right: Panel::new(&cwd),
+            left: Panel::new(&cwd, settings.panels.show_hidden),
+            right: Panel::new(&cwd, settings.panels.show_hidden),
             active_is_left: true,
             running: true,
             content_rows: 1,
@@ -191,6 +199,7 @@ impl App {
             make_file_dialog: None,
             editor_dialog: None,
             link_dialog: None,
+            settings_dialog: None,
             copy_dialog: None,
             copy_job: None,
             copy_target_is_left: None,
@@ -198,14 +207,15 @@ impl App {
             command_dialog: None,
             search_field: None,
             search_matched: true,
-            human_sizes: true,
+            human_sizes: settings.panels.human_sizes,
+            settings,
             show_perms: true,
             show_owner: true,
             show_group: true,
             show_size: true,
             show_created: false,
             show_modified: false,
-            notice: None,
+            notice: problem.map(|message| (message, NoticeKind::Warning)),
         }
     }
 
@@ -934,10 +944,11 @@ impl App {
 
     // MARK: - Edit in external editor
 
-    /// Open the F4 editor chooser for the selected entry. Files inside an
+    /// F4: edit the selected entry in the default editor, or ask which one to
+    /// use when none is set or the chosen one is not available. Files inside an
     /// archive have no path on disk to edit, and directories can't be opened in
     /// a text editor — both are refused with a notice.
-    fn start_editor_dialog(&mut self) {
+    fn start_edit(&mut self) {
         if self.active().archive.is_some() {
             self.notice = Some((
                 "Cannot edit inside an archive".to_string(),
@@ -963,6 +974,21 @@ impl App {
             ));
             return;
         }
+        let command = &self.settings.editor.default_editor;
+        if !command.is_empty() {
+            let problem = match editor_dialog::index_of(command) {
+                Some(index) if executable::find(command).is_some() => {
+                    self.open_editor(index);
+                    return;
+                }
+                Some(_) => "editor not found",
+                None => "unknown editor",
+            };
+            self.notice = Some((
+                format!("{}: {problem}", command.escape_debug()),
+                NoticeKind::Error,
+            ));
+        }
         self.editor_dialog = Some(EditorDialog::new(&item.name));
     }
 
@@ -976,6 +1002,9 @@ impl App {
             EditorOutcome::Cancel => self.editor_dialog = None,
             EditorOutcome::Confirm(index) => {
                 self.editor_dialog = None;
+                // Drop a "default editor not found" left from opening the
+                // chooser: another editor has been picked.
+                self.notice = None;
                 self.open_editor(index);
             }
         }
@@ -1018,6 +1047,36 @@ impl App {
         let launched = executable::run(program, arguments, None);
         self.term.resume();
         launched
+    }
+
+    // MARK: - Settings
+
+    fn start_settings_dialog(&mut self) {
+        self.settings_dialog = Some(SettingsDialog::new(&self.settings));
+    }
+
+    /// Apply the settings only once they are on disk; if writing fails the
+    /// dialog stays open with the reason.
+    fn handle_settings_dialog(&mut self, key: Key) {
+        let Some(dialog) = self.settings_dialog.as_mut() else {
+            return;
+        };
+        match dialog.handle(key) {
+            SettingsOutcome::Stay => {}
+            SettingsOutcome::Cancel => self.settings_dialog = None,
+            SettingsOutcome::Save(settings) => {
+                if let Err(reason) = settings.save() {
+                    dialog.error = Some(format!("Save failed: {reason}"));
+                    return;
+                }
+                self.settings_dialog = None;
+                self.human_sizes = settings.panels.human_sizes;
+                self.left.set_show_hidden(settings.panels.show_hidden);
+                self.right.set_show_hidden(settings.panels.show_hidden);
+                self.settings = settings;
+                self.notice = Some(("Settings saved".to_string(), NoticeKind::Success));
+            }
+        }
     }
 
     // MARK: - Run command
@@ -1165,6 +1224,8 @@ impl App {
             self.handle_editor_dialog(key);
         } else if self.link_dialog.is_some() {
             self.handle_link_dialog(key);
+        } else if self.settings_dialog.is_some() {
+            self.handle_settings_dialog(key);
         } else if self.main_help_dialog.is_some() {
             self.handle_main_help_dialog(key);
         } else if self.viewer_help_dialog.is_some() {
@@ -1226,7 +1287,7 @@ impl App {
             Key::Function(1) => self.main_help_dialog = Some(MainHelpDialog),
             Key::Function(2) => self.start_info_dialog(),
             Key::Function(3) => self.open_viewer(),
-            Key::Function(4) => self.start_editor_dialog(),
+            Key::Function(4) => self.start_edit(),
             Key::Ctrl('t') => self.start_make_file_dialog(),
             // Not F11: macOS (Show Desktop) and most Linux terminals (full
             // screen) keep that key for themselves, so it never reaches us.
@@ -1245,6 +1306,7 @@ impl App {
             Key::Function(6) => self.start_move_dialog(),
             Key::Function(7) => self.start_mkdir_dialog(),
             Key::Function(8) => self.start_delete_dialog(),
+            Key::Function(9) => self.start_settings_dialog(),
             Key::Function(10) => self.running = false,
             Key::Eof => self.running = false,
             // Typing goes straight into the command prompt, pre-filled with the
@@ -1366,7 +1428,11 @@ impl App {
                 return;
             };
         let path = self.active().selected_display_path();
-        self.viewer = Some(FileViewer::new(path, source));
+        self.viewer = Some(FileViewer::new(
+            path,
+            source,
+            self.settings.viewer.wrap_lines,
+        ));
     }
 
     /// Re-read both panels from disk (or their archive). Each cursor keeps its
@@ -1458,6 +1524,11 @@ impl App {
             frame += &render_editor_dialog(dialog, rows, cols);
         } else if let Some(dialog) = self.link_dialog.as_ref() {
             frame += &render_link_dialog(dialog, rows, cols);
+        } else if let Some(dialog) = self.settings_dialog.as_mut() {
+            frame += &render_settings_dialog(dialog, rows, cols);
+            if let Some(picker) = dialog.picker.as_mut() {
+                frame += &render_list_picker(picker, rows, cols);
+            }
         } else if let Some(dialog) = self.main_help_dialog.as_ref() {
             frame += &render_help_box("Help", dialog.entries(), rows, cols);
         } else if let Some(dialog) = self.viewer_help_dialog.as_ref() {
@@ -2411,6 +2482,64 @@ fn render_editor_dialog(d: &EditorDialog, rows: usize, cols: usize) -> String {
     body.push(button_row(&["Cancel", "Edit"], focused, inner_w));
 
     box_overlay("Edit file", &body, width, rows, cols)
+}
+
+/// The F9 settings dialog: one row per setting, the focused one reversed, and
+/// `[ Cancel ]` / `[ Save ]`.
+fn render_settings_dialog(d: &SettingsDialog, rows: usize, cols: usize) -> String {
+    let width = cols.saturating_sub(6).clamp(44, 64);
+    let inner_w = width - 2;
+
+    let checkbox = |on: bool, label: &str| format!(" [{}] {label}", if on { 'x' } else { ' ' });
+    let settings = &d.settings;
+    let settings_rows = [
+        (
+            SettingsFocus::Editor,
+            format!(" Default editor: {}", d.editor_label()),
+        ),
+        (
+            SettingsFocus::ShowHidden,
+            checkbox(
+                settings.panels.show_hidden,
+                "Show hidden files and directories",
+            ),
+        ),
+        (
+            SettingsFocus::HumanSizes,
+            checkbox(settings.panels.human_sizes, "Human-readable file sizes"),
+        ),
+        (
+            SettingsFocus::WrapLines,
+            checkbox(
+                settings.viewer.wrap_lines,
+                "Wrap long lines in the file viewer",
+            ),
+        ),
+    ];
+
+    let mut body: Vec<String> = vec![text::spaces(inner_w)];
+    for (focus, row) in settings_rows {
+        // A blank line sets the panel and the viewer settings apart.
+        if matches!(focus, SettingsFocus::ShowHidden | SettingsFocus::WrapLines) {
+            body.push(text::spaces(inner_w));
+        }
+        let row = text::fit(&row, inner_w);
+        body.push(if focus == d.focus {
+            format!("{}{row}{}", style::REVERSE, style::RESET)
+        } else {
+            row
+        });
+    }
+    body.push(text::spaces(inner_w));
+    body.push(error_line(d.error.as_deref(), inner_w));
+    let focused = match d.focus {
+        SettingsFocus::Cancel => 0,
+        SettingsFocus::Save => 1,
+        _ => -1,
+    };
+    body.push(button_row(&["Cancel", "Save"], focused, inner_w));
+
+    box_overlay("Settings", &body, width, rows, cols)
 }
 
 /// One `owner : group` line, each side a focusable segment (reversed when

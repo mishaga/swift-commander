@@ -26,10 +26,13 @@ pub struct Panel {
     /// Only meaningful for the location currently shown: navigating anywhere
     /// clears it, and a reload drops names that no longer exist.
     pub marked: HashSet<String>,
+
+    /// Whether entries whose name starts with a dot are listed.
+    show_hidden: bool,
 }
 
 impl Panel {
-    pub fn new(path: &str) -> Panel {
+    pub fn new(path: &str, show_hidden: bool) -> Panel {
         let mut panel = Panel {
             path: path.to_string(),
             items: Vec::new(),
@@ -38,6 +41,7 @@ impl Panel {
             archive: None,
             inner_path: String::new(),
             marked: HashSet::new(),
+            show_hidden,
         };
         panel.reload();
         panel
@@ -76,20 +80,39 @@ impl Panel {
             Some(archive) => archive.list(&self.inner_path),
             None => FileItem::list(&self.path),
         };
+        if !self.show_hidden {
+            self.items
+                .retain(|item| item.name == ".." || !item.name.starts_with('.'));
+        }
         if self.selected_index >= self.items.len() {
             self.selected_index = self.items.len().saturating_sub(1);
         }
-        // Drop marks whose entry no longer exists (deleted, moved away —
-        // possibly by an external command).
+        // Drop marks whose entry is no longer listed (deleted, moved away —
+        // possibly by an external command — or just hidden), so F5 / F6 / F8
+        // never act on something the user cannot see.
         let items = &self.items;
         self.marked
             .retain(|name| items.iter().any(|item| &item.name == name));
     }
 
-    /// Reload and put the cursor on the entry called `name` if it exists.
+    /// Reload and put the cursor on the entry called `name`. If it is not
+    /// listed (e.g. a dotfile while those are hidden) the cursor keeps its
+    /// position.
     pub fn reload_selecting(&mut self, name: &str) {
         self.reload();
-        self.select_entry(Some(name));
+        if let Some(index) = self.items.iter().position(|item| item.name == name) {
+            self.selected_index = index;
+        }
+    }
+
+    /// Show or hide dotfiles, keeping the cursor on its entry when that is
+    /// still listed.
+    pub fn set_show_hidden(&mut self, show_hidden: bool) {
+        self.show_hidden = show_hidden;
+        match self.selected_item().map(|item| item.name.clone()) {
+            Some(name) => self.reload_selecting(&name),
+            None => self.reload(),
+        }
     }
 
     // MARK: - Navigation

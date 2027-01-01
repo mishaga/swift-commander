@@ -1,4 +1,5 @@
-//! Modal shown by F4: pick a console editor to open the selected file in.
+//! Modal shown by F4 when no default editor is set (or it is not available):
+//! pick a console editor to open the selected file in.
 //! ↑ / ↓ move through the list; `[ Cancel ]` (also Esc) closes without acting
 //! and `[ Edit ]` (also Enter) launches the chosen editor. The list is static —
 //! whether a given editor is actually installed is checked by `App` when it is
@@ -16,7 +17,8 @@ pub struct Editor {
 }
 
 /// Common console editors, most widely used first. Add more here as needed —
-/// nothing else has to change.
+/// nothing else has to change. The settings file stores the `command`, so
+/// commands must stay unique.
 pub const EDITORS: &[Editor] = &[
     Editor {
         label: "vim",
@@ -69,6 +71,11 @@ pub const EDITORS: &[Editor] = &[
         args: &[],
     },
 ];
+
+/// Index into `EDITORS` of the editor launched by `command`.
+pub fn index_of(command: &str) -> Option<usize> {
+    EDITORS.iter().position(|editor| editor.command == command)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EditorFocus {
