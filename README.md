@@ -120,10 +120,15 @@ The binaries are ad-hoc signed, not notarized with an Apple Developer ID.
 | `Ctrl+H`            | Toggle human-readable file sizes              |
 | `Ctrl+1` … `Ctrl+6` | Toggle Perm/Owner/Group/Size/Created/Modified |
 | `Ctrl+T`            | Create a file (name, mode, owner)             |
+| `Ctrl+L`            | Symlink / hard link into the other panel      |
+| `F1`                | Show the help (all keys)                      |
+| `F2`                | File info: rename, permissions, owner / group |
 | `F3`                | View the selected file as text                |
 | `F4`                | Edit the file in a console editor             |
 | `F5`                | Copy / unarchive to the other panel           |
 | `F6`                | Move / rename to the other panel              |
+| `F7`                | Create a directory                            |
+| `F8`                | Delete (asks for confirmation)                |
 | `F10`               | Quit                                          |
 | any text            | Start typing a shell command (see below)      |
 

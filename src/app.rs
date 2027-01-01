@@ -28,6 +28,7 @@ use crate::dialogs::delete_dialog::{DeleteDialog, DeleteFocus, DeleteOutcome};
 use crate::dialogs::editor_dialog::{self, EditorDialog, EditorFocus, EditorOutcome};
 use crate::dialogs::help_dialogs::{HelpOutcome, MainHelpDialog, ViewerHelpDialog};
 use crate::dialogs::info_dialog::{InfoDialog, InfoFocus, InfoOutcome};
+use crate::dialogs::link_dialog::{LinkDialog, LinkFocus, LinkKind, LinkOutcome};
 use crate::dialogs::list_picker::ListPicker;
 use crate::dialogs::make_file_dialog::{MakeFileDialog, MakeFileFocus, MakeFileOutcome};
 use crate::dialogs::mkdir_dialog::{MkdirDialog, MkdirFocus, MkdirOutcome};
@@ -124,6 +125,8 @@ pub struct App {
     make_file_dialog: Option<MakeFileDialog>,
     /// `Some` while the F4 editor chooser is open.
     editor_dialog: Option<EditorDialog>,
+    /// `Some` while the Ctrl+L "create link" dialog is open.
+    link_dialog: Option<LinkDialog>,
     /// `Some` while the F5 copy / F6 move dialog is asking for a target name.
     copy_dialog: Option<CopyDialog>,
     /// `Some` while a copy (or the copy half of a cross-filesystem move) is in
@@ -187,6 +190,7 @@ impl App {
             info_dialog: None,
             make_file_dialog: None,
             editor_dialog: None,
+            link_dialog: None,
             copy_dialog: None,
             copy_job: None,
             copy_target_is_left: None,
@@ -848,6 +852,86 @@ impl App {
         self.other_mut().reload();
     }
 
+    // MARK: - Link
+
+    /// Open the Ctrl+L "create link" dialog for the entry under the cursor; the
+    /// link goes into the other panel's directory. Both panels must be on the
+    /// real filesystem — an archive member has no path to point at, and an
+    /// archive cannot be written into.
+    fn start_link_dialog(&mut self) {
+        if self.active().archive.is_some() {
+            self.notice = Some((
+                "Cannot link to a file inside an archive".to_string(),
+                NoticeKind::Warning,
+            ));
+            return;
+        }
+        if self.other().archive.is_some() {
+            self.notice = Some((
+                "Cannot create a link inside an archive".to_string(),
+                NoticeKind::Warning,
+            ));
+            return;
+        }
+        let Some(item) = self.active().selected_item().cloned() else {
+            return;
+        };
+        if item.name == ".." {
+            return;
+        }
+        self.link_dialog = Some(LinkDialog::new(
+            &self.active().path,
+            &item.name,
+            item.is_dir && !item.is_symlink,
+            &self.other().path,
+        ));
+    }
+
+    fn handle_link_dialog(&mut self, key: Key) {
+        let outcome = match self.link_dialog.as_mut() {
+            Some(dialog) => dialog.handle(key),
+            None => return,
+        };
+        match outcome {
+            LinkOutcome::Stay => {}
+            LinkOutcome::Cancel => self.link_dialog = None,
+            LinkOutcome::Confirm {
+                source_path,
+                link_path,
+                kind,
+            } => {
+                self.link_dialog = None;
+                self.create_link(&source_path, &link_path, kind);
+            }
+        }
+    }
+
+    /// Create the link, then refresh both panels — the other one onto the new
+    /// entry. A symlink stores the source's absolute path, so it keeps working
+    /// wherever the link lives; a hard link fails with the OS's own message
+    /// across filesystems.
+    fn create_link(&mut self, source_path: &str, link_path: &str, kind: LinkKind) {
+        let name = paths::last_component(link_path);
+        let result = match kind {
+            LinkKind::Symlink => std::os::unix::fs::symlink(source_path, link_path),
+            LinkKind::Hard => fs::hard_link(source_path, link_path),
+        };
+        match result {
+            Ok(()) => {
+                self.notice = Some((format!("Linked {name}"), NoticeKind::Success));
+                self.other_mut().reload_selecting(&name);
+            }
+            Err(e) => {
+                self.notice = Some((
+                    format!("Link failed: {}", fs_util::message(&e)),
+                    NoticeKind::Error,
+                ));
+                self.other_mut().reload();
+            }
+        }
+        self.active_mut().reload();
+    }
+
     // MARK: - Edit in external editor
 
     /// Open the F4 editor chooser for the selected entry. Files inside an
@@ -1079,6 +1163,8 @@ impl App {
             self.handle_make_file_dialog(key);
         } else if self.editor_dialog.is_some() {
             self.handle_editor_dialog(key);
+        } else if self.link_dialog.is_some() {
+            self.handle_link_dialog(key);
         } else if self.main_help_dialog.is_some() {
             self.handle_main_help_dialog(key);
         } else if self.viewer_help_dialog.is_some() {
@@ -1098,6 +1184,19 @@ impl App {
 
     fn handle_browser(&mut self, key: Key) {
         self.notice = None; // any action clears a lingering status message
+        // Commands that act on the entry under the cursor ignore the marks, so
+        // with several entries marked it would be unclear what they act on —
+        // refuse instead of silently picking the cursor.
+        let marked = self.active().marked.len();
+        if marked > 1
+            && let Some(name) = single_entry_command(key)
+        {
+            self.notice = Some((
+                format!("{name} works on one entry only, {marked} are selected"),
+                NoticeKind::Warning,
+            ));
+            return;
+        }
         let rows = self.content_rows;
         match key {
             Key::Tab => self.active_is_left = !self.active_is_left,
@@ -1129,6 +1228,9 @@ impl App {
             Key::Function(3) => self.open_viewer(),
             Key::Function(4) => self.start_editor_dialog(),
             Key::Ctrl('t') => self.start_make_file_dialog(),
+            // Not F11: macOS (Show Desktop) and most Linux terminals (full
+            // screen) keep that key for themselves, so it never reaches us.
+            Key::Ctrl('l') => self.start_link_dialog(),
             Key::Ctrl('r') => self.refresh_panels(),
             Key::Ctrl('s') => self.start_search(),
             Key::Ctrl('c') => self.start_command_dialog(""),
@@ -1354,6 +1456,8 @@ impl App {
             }
         } else if let Some(dialog) = self.editor_dialog.as_ref() {
             frame += &render_editor_dialog(dialog, rows, cols);
+        } else if let Some(dialog) = self.link_dialog.as_ref() {
+            frame += &render_link_dialog(dialog, rows, cols);
         } else if let Some(dialog) = self.main_help_dialog.as_ref() {
             frame += &render_help_box("Help", dialog.entries(), rows, cols);
         } else if let Some(dialog) = self.viewer_help_dialog.as_ref() {
@@ -1640,6 +1744,19 @@ fn shell_words(command: &str) -> Vec<String> {
         words.push(current);
     }
     words
+}
+
+/// The display name of a browser key whose command acts on a single entry
+/// (info, view, edit, link), or `None` for every other key. `handle_browser`
+/// refuses these while several entries are marked.
+fn single_entry_command(key: Key) -> Option<&'static str> {
+    match key {
+        Key::Function(2) => Some("F2"),
+        Key::Function(3) => Some("F3"),
+        Key::Function(4) => Some("F4"),
+        Key::Ctrl('l') => Some("Ctrl+L"),
+        _ => None,
+    }
 }
 
 /// If `command` is a `touch` or `mkdir` invocation, the path it creates (the
@@ -2194,6 +2311,69 @@ fn render_make_file_dialog(d: &MakeFileDialog, rows: usize, cols: usize) -> Stri
     body.push(button_row(&["Cancel", "Create"], focused, inner_w));
 
     box_overlay("New File", &body, width, rows, cols)
+}
+
+/// The Ctrl+L link dialog: what is linked and where, the name field, the
+/// `Symlink` / `Hard link` radio row, and `[ Cancel ]` / `[ Create ]`.
+fn render_link_dialog(d: &LinkDialog, rows: usize, cols: usize) -> String {
+    let width = cols.saturating_sub(6).clamp(48, 72);
+    let inner_w = width - 2;
+    const LABEL_W: usize = 4; // "Name", "Type"
+
+    let label = |t: &str| format!(" {} ", text::pad(t, LABEL_W));
+
+    let mut body: Vec<String> = Vec::new();
+    body.push(text::fit(
+        &format!(" Link to \"{}\"", d.source_name),
+        inner_w,
+    ));
+    body.push(text::fit_tail(&format!(" in {}", d.dest_dir), inner_w));
+    body.push(text::spaces(inner_w));
+
+    // Name — editable text field, padded to the full inner width.
+    let name_prefix = label("Name");
+    let field_w = inner_w.saturating_sub(text::width(&name_prefix) + 1).max(1);
+    body.push(format!(
+        "{name_prefix}{} ",
+        d.field.render(field_w, d.focus == LinkFocus::Name)
+    ));
+
+    // Link type — a radio pair; the chosen option is reversed while the row
+    // has focus. Styling wraps already-sized text, so the line is padded by
+    // hand to `inner_w` visible columns.
+    let type_prefix = label("Type");
+    let mut line = type_prefix.clone();
+    let mut visible = text::width(&type_prefix);
+    for (i, kind) in [LinkKind::Symlink, LinkKind::Hard].into_iter().enumerate() {
+        if i > 0 {
+            line.push_str("   ");
+            visible += 3;
+        }
+        let option = format!(
+            "({}) {}",
+            if kind == d.kind { '•' } else { ' ' },
+            kind.label()
+        );
+        visible += text::width(&option);
+        if kind == d.kind && d.focus == LinkFocus::Kind {
+            line.push_str(&format!("{}{option}{}", style::REVERSE, style::RESET));
+        } else {
+            line.push_str(&option);
+        }
+    }
+    line.push_str(&text::spaces(inner_w.saturating_sub(visible)));
+    body.push(line);
+
+    body.push(text::spaces(inner_w));
+    body.push(error_line(d.error.as_deref(), inner_w));
+    let focused = match d.focus {
+        LinkFocus::Cancel => 0,
+        LinkFocus::Create => 1,
+        _ => -1,
+    };
+    body.push(button_row(&["Cancel", "Create"], focused, inner_w));
+
+    box_overlay("Link", &body, width, rows, cols)
 }
 
 fn render_editor_dialog(d: &EditorDialog, rows: usize, cols: usize) -> String {

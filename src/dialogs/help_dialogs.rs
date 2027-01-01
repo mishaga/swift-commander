@@ -30,6 +30,7 @@ pub const MAIN_ENTRIES: &[(&str, &str)] = &[
         "Toggle Perm/Owner/Group/Size/Created/Modified columns",
     ),
     ("Ctrl+T", "Touch (create file)"),
+    ("Ctrl+L", "Create a symlink / hard link in the other panel"),
     ("F1", "Show this help"),
     ("F2", "File info / rename / permissions / owner"),
     ("F3", "View file"),
