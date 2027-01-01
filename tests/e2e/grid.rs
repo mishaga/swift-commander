@@ -92,6 +92,24 @@ impl Grid {
         panic!("{text:?} is not on the screen:\n{}", self.text());
     }
 
+    /// Style of the panel entry called `name`. Only the name column counts: the
+    /// same text may well be in the path above or in the owner column (CI runs as
+    /// `runner`, which starts with `run`).
+    pub fn entry_style(&self, name: &str) -> Style {
+        let suffix = format!(" {name}");
+        for left in [true, false] {
+            let half = self.half(left);
+            for (i, row) in half.cells.iter().enumerate() {
+                let line = half.line(i);
+                let line = line.trim_end_matches(['│', ' ']);
+                if line.ends_with(&suffix) {
+                    return row[line.chars().count() - name.chars().count()].style;
+                }
+            }
+        }
+        panic!("no entry {name:?} on the screen:\n{}", self.text());
+    }
+
     /// The panel row under the active cursor, without its borders.
     pub fn selected(&self) -> String {
         for left in [true, false] {

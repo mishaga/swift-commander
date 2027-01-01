@@ -33,7 +33,7 @@ fn tab_switches_the_active_panel() {
     sc.expect_selected("..");
     sc.press_all(&[DOWN, DOWN]);
     sc.expect_selected("b");
-    assert!(sc.screen.shown.half(true).style_of(" a ").underline);
+    assert!(sc.screen.shown.half(true).entry_style("a").underline);
     sc.press(TAB);
     sc.expect_selected("a");
 }
@@ -64,7 +64,7 @@ fn entries_are_coloured_by_kind() {
         ("plain", 0),
         ("run", GREEN),
     ] {
-        assert_eq!(sc.screen.shown.style_of(name).colour, colour, "{name}");
+        assert_eq!(sc.screen.shown.entry_style(name).colour, colour, "{name}");
     }
     sc.select("good");
     assert!(sc.screen.shown.status().contains("→ target"));
@@ -100,7 +100,7 @@ fn marks_are_shown_and_limit_single_entry_commands() {
     sc.press_all(&[DOWN, " ", INSERT]);
     sc.expect_selected("c1");
     for (name, colour) in [("a1", YELLOW), ("b1", YELLOW), ("c1", 0)] {
-        assert_eq!(sc.screen.shown.style_of(name).colour, colour, "{name}");
+        assert_eq!(sc.screen.shown.entry_style(name).colour, colour, "{name}");
     }
     for (key, name) in [(F2, "F2"), (F3, "F3"), (F4, "F4"), (&ctrl('l'), "Ctrl+L")] {
         sc.press(key);
@@ -108,11 +108,11 @@ fn marks_are_shown_and_limit_single_entry_commands() {
         sc.expect_status(&message, YELLOW);
     }
     sc.press("*");
-    assert_eq!(sc.screen.shown.style_of("a1").colour, 0);
-    assert_eq!(sc.screen.shown.style_of("c1").colour, YELLOW);
+    assert_eq!(sc.screen.shown.entry_style("a1").colour, 0);
+    assert_eq!(sc.screen.shown.entry_style("c1").colour, YELLOW);
     sc.press_all(&[SHIFT_UP, SHIFT_DOWN]);
-    assert_eq!(sc.screen.shown.style_of("b1").colour, YELLOW);
-    assert_eq!(sc.screen.shown.style_of("c1").colour, 0);
+    assert_eq!(sc.screen.shown.entry_style("b1").colour, YELLOW);
+    assert_eq!(sc.screen.shown.entry_style("c1").colour, 0);
 }
 
 #[test]

@@ -36,7 +36,7 @@ fn marked_entries_are_copied_together() {
     sc.expect_status("Copied 2 items", GREEN);
     sc.expect_right("b");
     assert!(world.exists("right/a") && !world.exists("right/c"));
-    assert_eq!(sc.screen.shown.style_of(" a ").colour, 0); // no longer marked
+    assert_eq!(sc.screen.shown.entry_style("a").colour, 0); // no longer marked
 
     sc.press_all(&["*", F5, ENTER]);
     sc.expect("! \"a\" already exists");
