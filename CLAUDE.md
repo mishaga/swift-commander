@@ -337,7 +337,7 @@ tagged before everything is tested and built:
 7. **`apt`** downloads the release's `.deb` files, turns them into a signed APT repository
    with [.github/debian/build-repo.sh](.github/debian/build-repo.sh) (`apt-ftparchive`,
    one suite `stable`, component `main`) and deploys it to GitHub Pages at
-   `https://mishaga.github.io/sc`. The site is rebuilt from scratch every release and
+   `https://mishaga.github.io/swift-commander`. The site is rebuilt from scratch every release and
    holds only the newest packages. Signing needs the `APT_SIGNING_KEY` secret (an
    armored secret key with no passphrase); its public half is published as
    `swift-commander.gpg`. Users trust that key once when adding the repository, so

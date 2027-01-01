@@ -20,7 +20,7 @@ Section: utils
 Priority: optional
 Conflicts: sc
 Suggests: unzip, libarchive-tools
-Homepage: https://github.com/mishaga/sc
+Homepage: https://github.com/mishaga/swift-commander
 Description: two-panel terminal file manager
  Swift Commander (sc) is a two-panel terminal file manager in the spirit of
  Norton Commander and Midnight Commander. It browses the filesystem and the
