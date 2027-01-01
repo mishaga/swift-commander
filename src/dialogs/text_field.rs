@@ -35,6 +35,15 @@ impl Piece {
     fn width(self) -> usize {
         self.shown().map_or(0, text::char_width)
     }
+
+    /// Whether it belongs to a word, for moving by words. A byte that is not UTF-8
+    /// is most likely a letter in some old encoding.
+    fn is_word(self) -> bool {
+        match self {
+            Piece::Char(ch) => ch.is_alphanumeric(),
+            Piece::Byte(_) => true,
+        }
+    }
 }
 
 pub struct TextField {
@@ -92,30 +101,70 @@ impl TextField {
                 self.pieces.remove(self.caret - 1);
                 self.caret -= 1;
             }
-            // Sideways the caret passes a letter together with its marks.
-            Key::Left => {
-                if self.caret == 0 {
-                    return false;
-                }
-                self.caret -= 1;
-                while self.caret > 0 && self.pieces[self.caret].width() == 0 {
-                    self.caret -= 1;
-                }
+            // The whole letter, as the caret covers it: its marks would otherwise
+            // move over to the letter before.
+            Key::Delete => {
+                let end = self.right_of(self.caret);
+                return self.pieces.drain(self.caret..end).next().is_some();
             }
-            Key::Right => {
-                if self.caret >= self.pieces.len() {
-                    return false;
-                }
-                self.caret += 1;
-                while self.pieces.get(self.caret).is_some_and(|p| p.width() == 0) {
-                    self.caret += 1;
-                }
-            }
-            Key::Home => self.caret = 0,
-            Key::End => self.caret = self.pieces.len(),
+            Key::Left => return self.move_to(self.left_of(self.caret)),
+            Key::Right => return self.move_to(self.right_of(self.caret)),
+            Key::CtrlLeft => return self.move_to(self.word_start()),
+            Key::CtrlRight => return self.move_to(self.word_end()),
+            Key::Home | Key::Ctrl('a') => self.caret = 0,
+            Key::End | Key::Ctrl('e') => self.caret = self.pieces.len(),
             _ => return false,
         }
         true
+    }
+
+    /// Put the caret at `position`, returning whether that is another place.
+    fn move_to(&mut self, position: usize) -> bool {
+        let moved = position != self.caret;
+        self.caret = position;
+        moved
+    }
+
+    /// The place one letter to the left of `position`; a letter is passed together
+    /// with its marks.
+    fn left_of(&self, position: usize) -> usize {
+        let mut at = position.saturating_sub(1);
+        while at > 0 && self.pieces[at].width() == 0 {
+            at -= 1;
+        }
+        at
+    }
+
+    /// The place one letter to the right of `position`.
+    fn right_of(&self, position: usize) -> usize {
+        let mut at = (position + 1).min(self.pieces.len());
+        while self.pieces.get(at).is_some_and(|p| p.width() == 0) {
+            at += 1;
+        }
+        at
+    }
+
+    /// The start of the word at or before the caret. As in a shell, punctuation
+    /// separates words too, so the parts of a path or a file name are words.
+    fn word_start(&self) -> usize {
+        let mut at = self.caret;
+        for in_word in [false, true] {
+            while at > 0 && self.pieces[self.left_of(at)].is_word() == in_word {
+                at = self.left_of(at);
+            }
+        }
+        at
+    }
+
+    /// The end of the word at or after the caret.
+    fn word_end(&self) -> usize {
+        let mut at = self.caret;
+        for in_word in [false, true] {
+            while self.pieces.get(at).is_some_and(|p| p.is_word() == in_word) {
+                at = self.right_of(at);
+            }
+        }
+        at
     }
 
     /// Render exactly `width` columns: an underlined strip with a reversed caret

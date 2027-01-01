@@ -13,8 +13,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Key {
     Tab,
+    ShiftTab,
     Enter,
     Backspace,
+    /// The forward one (`Fn+Backspace` on a Mac keyboard).
+    Delete,
     Escape,
     Up,
     Down,
@@ -23,6 +26,9 @@ pub enum Key {
     ShiftDown,
     Left,
     Right,
+    /// Ctrl+← / Ctrl+→ — move by a word in a text field.
+    CtrlLeft,
+    CtrlRight,
     PageUp,
     PageDown,
     Home,
@@ -517,20 +523,25 @@ impl Terminal {
         }
 
         // A modified arrow arrives as `CSI 1;m A/B` (xterm and kitty alike,
-        // `m` = 1 + Shift 1 / Alt 2 / Ctrl 4). Only plain Shift means anything
-        // to us — Shift+↑/↓ extends the panel selection.
-        let shifted = csi_numbers(&params)
+        // `m` = 1 + Shift 1 / Alt 2 / Ctrl 4). Only two mean anything to us:
+        // Shift+↑/↓ extends the panel selection, Ctrl+←/→ moves by a word.
+        let mods = csi_numbers(&params)
             .get(1)
-            .is_some_and(|&mods| without_locks(mods) == 2);
+            .map_or(1, |&mods| without_locks(mods));
+        let shifted = mods == 2;
+        let with_ctrl = mods == 5;
         match final_byte {
             0x41 if shifted => Key::ShiftUp,
             0x42 if shifted => Key::ShiftDown,
             0x41 => Key::Up,
             0x42 => Key::Down,
+            0x43 if with_ctrl => Key::CtrlRight,
+            0x44 if with_ctrl => Key::CtrlLeft,
             0x43 => Key::Right,
             0x44 => Key::Left,
             0x48 => Key::Home,
             0x46 => Key::End,
+            0x5A => Key::ShiftTab, // 'Z', the classic back-tab
             0x50..=0x53 => Key::Function(final_byte - 0x4F), // CSI 1;n P..S = F1-F4
             0x7E if params == "200" => self.read_paste(),
             0x7E => map_csi_tilde(&params), // '~'
@@ -568,6 +579,7 @@ fn map_csi_tilde(params: &str) -> Key {
     match nums.first().copied() {
         Some(1) => Key::Home,
         Some(2) => Key::Insert,
+        Some(3) => Key::Delete,
         Some(4) => Key::End,
         Some(5) => Key::PageUp,
         Some(6) => Key::PageDown,
@@ -608,11 +620,14 @@ fn without_locks(mods: i32) -> i32 {
 
 /// A key `code` (Unicode codepoint) reported with a modifier bitmask
 /// (`mods` = 1 + Shift 1 / Alt 2 / Ctrl 4): only plain Ctrl combos on printable
-/// ASCII are meaningful to us; everything else is ignored.
+/// ASCII and Shift+Tab are meaningful to us; everything else is ignored.
 fn modified_key(code: i32, mods: i32) -> Key {
     let mods = without_locks(mods);
     if mods == 1 {
         return plain_key(code);
+    }
+    if mods == 2 && code == 9 {
+        return Key::ShiftTab;
     }
     if mods != 5 || !(0x20..=0x7E).contains(&code) {
         return Key::Unknown;

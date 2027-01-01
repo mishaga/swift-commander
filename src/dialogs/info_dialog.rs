@@ -15,6 +15,7 @@ use super::text_field::TextField;
 use crate::components::file_name;
 use crate::components::owner_group_selector::OwnerGroupSelector;
 use crate::components::permissions_editor::PermissionsEditor;
+use crate::file_item::FileItem;
 use crate::terminal::Key;
 
 /// Which control currently has focus.
@@ -39,6 +40,46 @@ impl InfoFocus {
             InfoFocus::Save => InfoFocus::Name,
         }
     }
+
+    fn previous(self) -> InfoFocus {
+        match self {
+            InfoFocus::Name => InfoFocus::Save,
+            InfoFocus::Owner => InfoFocus::Name,
+            InfoFocus::Group => InfoFocus::Owner,
+            InfoFocus::Perms => InfoFocus::Group,
+            InfoFocus::Cancel => InfoFocus::Perms,
+            InfoFocus::Save => InfoFocus::Cancel,
+        }
+    }
+}
+
+/// What the entry is, which the title tells.
+#[derive(Clone, Copy)]
+pub enum InfoKind {
+    File,
+    Directory,
+    Link,
+}
+
+impl InfoKind {
+    /// A symlink is one whatever it leads to, a directory included.
+    pub fn of(item: &FileItem) -> InfoKind {
+        if item.is_symlink {
+            InfoKind::Link
+        } else if item.is_dir {
+            InfoKind::Directory
+        } else {
+            InfoKind::File
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            InfoKind::File => "File info",
+            InfoKind::Directory => "Directory info",
+            InfoKind::Link => "Link info",
+        }
+    }
 }
 
 /// Result of handling a key.
@@ -60,11 +101,7 @@ pub enum InfoOutcome {
 pub struct InfoDialog {
     pub directory: PathBuf,
     pub original_name: OsString,
-    /// Kind of the entry being edited. Carried alongside the rest of its
-    /// metadata; the dialog body shows the same fields for either kind, so
-    /// nothing branches on it today.
-    #[allow(dead_code)]
-    pub is_directory: bool,
+    pub kind: InfoKind,
     pub size: u64,
     /// Creation / last-modification timestamps, `None` when unavailable.
     pub created: Option<SystemTime>,
@@ -82,7 +119,7 @@ impl InfoDialog {
     pub fn new(
         directory: impl Into<PathBuf>,
         name: impl AsRef<OsStr>,
-        is_directory: bool,
+        kind: InfoKind,
         size: u64,
         created: Option<SystemTime>,
         modified: Option<SystemTime>,
@@ -93,7 +130,7 @@ impl InfoDialog {
         InfoDialog {
             directory: directory.into(),
             original_name: name.as_ref().to_os_string(),
-            is_directory,
+            kind,
             size,
             created,
             modified,
@@ -147,6 +184,10 @@ impl InfoDialog {
             }
             Key::Tab => {
                 self.focus = self.focus.next();
+                return InfoOutcome::Stay;
+            }
+            Key::ShiftTab => {
+                self.focus = self.focus.previous();
                 return InfoOutcome::Stay;
             }
             Key::Left => {

@@ -30,6 +30,10 @@ fn directory_is_created() {
     assert!(world.exists("left/taken2"));
     sc.press_all(&[F7, TAB, ENTER]); // [ Cancel ]
     sc.expect_gone("New directory in:");
+    sc.press_all(&[F7, SHIFT_TAB]);
+    assert!(sc.screen.shown.style_of("[ Create ]").reverse);
+    sc.press_all(&[SHIFT_TAB, ENTER]); // [ Cancel ]
+    sc.expect_gone("New directory in:");
 }
 
 #[test]
@@ -168,7 +172,7 @@ fn info_dialog_renames_and_changes_the_mode() {
     world.dir.chmod("left/a", 0o644);
     let mut sc = world.start();
     sc.press(F2); // ".." has no info
-    sc.expect_gone("File info");
+    sc.expect_gone(" info");
     sc.select("a");
     sc.press(F2);
     sc.expect("0 bytes (0 B)");
@@ -182,6 +186,28 @@ fn info_dialog_renames_and_changes_the_mode() {
 
     sc.press_all(&[F2, ESC]);
     sc.expect_gone("File info");
+}
+
+#[test]
+fn info_dialog_is_titled_by_the_kind_of_the_entry() {
+    let world = World::new(&["dir/", "file"]);
+    world.dir.symlink("file", "left/to-file");
+    world.dir.symlink("dir", "left/to-dir");
+    world.dir.symlink("nowhere", "left/to-nothing");
+    let mut sc = world.start();
+    for (name, title) in [
+        ("dir", "Directory info"),
+        ("file", "File info"),
+        ("to-file", "Link info"),
+        ("to-dir", "Link info"),
+        ("to-nothing", "Link info"),
+    ] {
+        sc.select(name);
+        sc.press(F2);
+        sc.expect(title);
+        sc.press(ESC);
+        sc.expect_gone(title);
+    }
 }
 
 #[test]

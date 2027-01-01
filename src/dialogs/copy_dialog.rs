@@ -66,6 +66,14 @@ impl CopyFocus {
             CopyFocus::Copy => CopyFocus::Field,
         }
     }
+
+    fn previous(self) -> CopyFocus {
+        match self {
+            CopyFocus::Field => CopyFocus::Copy,
+            CopyFocus::Cancel => CopyFocus::Field,
+            CopyFocus::Copy => CopyFocus::Cancel,
+        }
+    }
 }
 
 /// Result of handling a key.
@@ -135,15 +143,17 @@ impl CopyDialog {
                     self.confirm()
                 };
             }
-            Key::Tab => {
-                // A marked set has no field to visit.
+            Key::Tab | Key::ShiftTab => {
+                // A marked set has no field to visit, only two buttons.
                 self.focus = if self.is_multi() {
                     match self.focus {
                         CopyFocus::Cancel => CopyFocus::Copy,
                         _ => CopyFocus::Cancel,
                     }
-                } else {
+                } else if key == Key::Tab {
                     self.focus.next()
+                } else {
+                    self.focus.previous()
                 };
                 return CopyOutcome::Stay;
             }

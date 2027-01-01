@@ -24,6 +24,14 @@ impl MkdirFocus {
             MkdirFocus::Create => MkdirFocus::Field,
         }
     }
+
+    fn previous(self) -> MkdirFocus {
+        match self {
+            MkdirFocus::Field => MkdirFocus::Create,
+            MkdirFocus::Cancel => MkdirFocus::Field,
+            MkdirFocus::Create => MkdirFocus::Cancel,
+        }
+    }
 }
 
 pub enum MkdirOutcome {
@@ -65,6 +73,10 @@ impl MkdirDialog {
             }
             Key::Tab => {
                 self.focus = self.focus.next();
+                return MkdirOutcome::Stay;
+            }
+            Key::ShiftTab => {
+                self.focus = self.focus.previous();
                 return MkdirOutcome::Stay;
             }
             Key::Left if self.focus != MkdirFocus::Field => {

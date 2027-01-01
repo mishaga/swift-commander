@@ -85,11 +85,18 @@ fn escape_sequences() {
         ("\x1b[1;2B", Key::ShiftDown),
         ("\x1b[1;5A", Key::Up),
         ("\x1b[1;2P", Key::Function(1)),
-        ("\x1b[Z", Key::Unknown),
+        ("\x1b[1;5C", Key::CtrlRight),
+        ("\x1b[1;5D", Key::CtrlLeft),
+        ("\x1b[1;2C", Key::Right),
+        ("\x1b[1;3D", Key::Left),
+        ("\x1b[Z", Key::ShiftTab),
+        ("\x1b[3~", Key::Delete),
         // kitty / CSI-u
         ("\x1b[27u", Key::Escape),
         ("\x1b[115;5u", Key::Ctrl('s')),
         ("\x1b[115:83;5:1u", Key::Ctrl('s')),
+        ("\x1b[9;2u", Key::ShiftTab),
+        ("\x1b[9;5u", Key::Unknown), // Ctrl+Tab
         ("\x1b[u", Key::Unknown),
         ("\x1b[57414u", Key::Enter),   // on the keypad
         ("\x1b[57430u", Key::Unknown), // a media key
@@ -101,10 +108,13 @@ fn escape_sequences() {
         ("\x1b[115;131u", Key::Unknown), // Alt
         ("\x1b[1;130A", Key::ShiftUp),
         ("\x1b[1;129B", Key::Down),
+        ("\x1b[1;133D", Key::CtrlLeft),
+        ("\x1b[9;130u", Key::ShiftTab),
         // xterm modifyOtherKeys
         ("\x1b[27;5;51~", Key::Ctrl('3')),
         ("\x1b[27;5;83~", Key::Ctrl('s')),
         ("\x1b[27;1;27~", Key::Escape),
+        ("\x1b[27;2;9~", Key::ShiftTab),
     ] {
         assert_eq!(decode(bytes.as_bytes()), [key], "{bytes:?}");
     }
@@ -115,6 +125,7 @@ fn tilde_sequences() {
     for (number, key) in [
         (1, Key::Home),
         (2, Key::Insert),
+        (3, Key::Delete),
         (4, Key::End),
         (5, Key::PageUp),
         (6, Key::PageDown),

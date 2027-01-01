@@ -92,6 +92,14 @@ impl EditorFocus {
             EditorFocus::Edit => EditorFocus::List,
         }
     }
+
+    fn previous(self) -> EditorFocus {
+        match self {
+            EditorFocus::List => EditorFocus::Edit,
+            EditorFocus::Cancel => EditorFocus::List,
+            EditorFocus::Edit => EditorFocus::Cancel,
+        }
+    }
 }
 
 pub enum EditorOutcome {
@@ -128,6 +136,10 @@ impl EditorDialog {
             }
             Key::Tab => {
                 self.focus = self.focus.next();
+                EditorOutcome::Stay
+            }
+            Key::ShiftTab => {
+                self.focus = self.focus.previous();
                 EditorOutcome::Stay
             }
             // ↑ / ↓ always move the editor selection, whatever has focus.

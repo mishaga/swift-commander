@@ -75,8 +75,9 @@ impl ByteSource for DataByteSource {
     }
 }
 
-/// A located search hit: which line, and the `char` range of the matched text
-/// within it. Offsets count characters, not columns.
+/// A located search hit: which line (an index into the cache), and the `char`
+/// range of the matched text within it. Offsets count characters, not columns.
+/// The range may run on into the next piece of a line that was cut.
 #[derive(Clone, Copy)]
 pub struct Match {
     pub line: usize,
@@ -86,8 +87,8 @@ pub struct Match {
 
 /// One screen row of the viewer body: the slice of a line that lands on it.
 pub struct Row {
-    /// 1-based line number, or `None` on the continuation rows of a wrapped
-    /// line (those get a blank gutter).
+    /// 1-based line number, or `None` on the continuation rows of a wrapped or
+    /// cut line (those get a blank gutter).
     pub number: Option<usize>,
     /// The visible part of the line. With wrapping on it is at most the text
     /// width; with wrapping off it runs from the horizontal offset to the end
@@ -112,9 +113,13 @@ pub struct Position {
     pub percent: u64,
 }
 
-/// A decoded, sanitised line.
+/// A decoded, sanitised line, or one piece of a line longer than `MAX_LINE`.
 struct Line {
     text: String,
+    /// 1-based number of the line in the file, the same for all its pieces.
+    number: usize,
+    /// Whether this is a further piece of the line before it.
+    continues: bool,
     /// Columns it takes, and its number of characters.
     width: usize,
     length: usize,
@@ -124,7 +129,7 @@ struct Line {
 }
 
 impl Line {
-    fn new(text: String) -> Line {
+    fn new(text: String, number: usize, continues: bool) -> Line {
         let (mut width, mut length, mut is_plain) = (0, 0, true);
         for ch in text.chars() {
             let columns = text::char_width(ch);
@@ -134,6 +139,8 @@ impl Line {
         }
         Line {
             text,
+            number,
+            continues,
             width,
             length,
             is_plain,
@@ -195,10 +202,23 @@ impl Line {
 
 const CHUNK_SIZE: usize = 256 * 1024;
 
+/// Bytes after which a line is cut into pieces. A file without line breaks would
+/// otherwise be read whole just to show its beginning, and all of a visible line is
+/// gone through on every frame.
+const MAX_LINE: usize = 16 * 1024;
+
+/// How far past `MAX_LINE` a piece may go so as not to split a character: the
+/// longest one in UTF-8 has three bytes after the first.
+const MAX_OVERRUN: usize = 3;
+
 /// Lines are read and decoded on demand from a `ByteSource`, so opening a huge
 /// file is cheap: only the lines needed for the current viewport (plus those
 /// already scrolled past) are held in memory. Pressing End reads to the end on
 /// demand, like a pager.
+///
+/// A line longer than `MAX_LINE` is kept as several `Line`s. To everything that
+/// moves around they are lines of their own; only the numbers shown, and a search
+/// for text that lies across a cut, treat them as one.
 pub struct FileViewer {
     pub path: String,
     /// Index of the first visible line (vertical scroll offset).
@@ -227,6 +247,7 @@ pub struct FileViewer {
     starts: Vec<u64>, // byte offset where each cached line starts
     carry: Vec<u8>,   // bytes of the line currently being read
     line_start: u64,  // byte offset where `carry` began
+    is_cut: bool,     // `carry` goes on with the last cached line
     pos: u64,         // absolute offset of the next byte to read
     finished: bool,   // whole source consumed
 }
@@ -246,6 +267,7 @@ impl FileViewer {
             starts: Vec::new(),
             carry: Vec::new(),
             line_start: 0,
+            is_cut: false,
             pos: 0,
             finished: false,
         }
@@ -256,7 +278,12 @@ impl FileViewer {
     /// Width of the line-number gutter: enough digits for every line scanned
     /// so far (it grows as more of the file is read).
     pub fn number_width(&self) -> usize {
-        self.cache.len().max(1).to_string().len()
+        self.line_count().max(1).to_string().len()
+    }
+
+    /// Lines of the file scanned so far, a cut one counting once.
+    fn line_count(&self) -> usize {
+        self.cache.last().map_or(0, |line| line.number)
     }
 
     /// Columns left for text once the number gutter and its two-space
@@ -317,20 +344,20 @@ impl FileViewer {
             if chunk.is_empty() {
                 // Flush the final segment (bytes after the last newline, possibly
                 // empty — matching the trailing blank line of a file ending in \n).
-                let bytes = std::mem::take(&mut self.carry);
-                let start = self.line_start;
-                self.append_line(&bytes, start);
+                self.end_line();
                 self.finished = true;
                 break;
             }
             for byte in chunk {
-                if byte == 0x0A {
-                    // '\n' ends a line
-                    let bytes = std::mem::take(&mut self.carry);
-                    let start = self.line_start;
-                    self.append_line(&bytes, start);
+                if byte == b'\n' {
+                    self.end_line();
                     self.line_start = self.pos + 1;
                 } else {
+                    if self.must_cut_before(byte) {
+                        self.append_piece();
+                        self.is_cut = true;
+                        self.line_start = self.pos;
+                    }
                     self.carry.push(byte);
                 }
                 self.pos += 1;
@@ -338,16 +365,30 @@ impl FileViewer {
         }
     }
 
-    fn append_line(&mut self, bytes: &[u8], start: u64) {
-        // Prefer UTF-8; fall back to Latin-1 so binary files still show
-        // something. Splitting only on '\n' keeps each line's bytes a complete
-        // UTF-8 run.
-        let text = match std::str::from_utf8(bytes) {
-            Ok(s) => s.to_string(),
-            Err(_) => bytes.iter().map(|&b| b as char).collect(),
-        };
-        self.cache.push(Line::new(sanitize(&text)));
-        self.starts.push(start);
+    /// Whether the line being read is long enough to be cut in front of `byte`. That
+    /// is put off inside a character, and before a `\r`, which may belong to the line
+    /// break; but not for long, as binary data may have nothing else.
+    fn must_cut_before(&self, byte: u8) -> bool {
+        let is_inside = byte & 0xC0 == 0x80 || byte == b'\r';
+        let limit = MAX_LINE + if is_inside { MAX_OVERRUN } else { 0 };
+        self.carry.len() >= limit
+    }
+
+    /// The line being read is over: its last (usually only) piece goes to the cache.
+    fn end_line(&mut self) {
+        if self.carry.last() == Some(&b'\r') {
+            self.carry.pop(); // CRLF
+        }
+        self.append_piece();
+        self.is_cut = false;
+    }
+
+    fn append_piece(&mut self) {
+        let text = sanitize(&decode(&self.carry));
+        self.carry.clear();
+        let number = self.line_count() + usize::from(!self.is_cut);
+        self.cache.push(Line::new(text, number, self.is_cut));
+        self.starts.push(self.line_start);
     }
 
     // MARK: - Viewport
@@ -400,22 +441,32 @@ impl FileViewer {
                 };
                 let mut text = text::spaces(blanks);
                 text.extend(&chars[from..to]);
-                let hit = self
-                    .match_hit
-                    .filter(|hit| hit.line == index)
-                    .and_then(|hit| {
-                        let lo = hit.start.max(from);
-                        let hi = (hit.start + hit.length).min(to);
-                        (lo < hi).then(|| (blanks + lo - from, hi - lo))
-                    });
+                let hit = self.hit_in(index).and_then(|(start, end)| {
+                    let lo = start.max(from);
+                    let hi = end.min(to);
+                    (lo < hi).then(|| (blanks + lo - from, hi - lo))
+                });
                 rows.push(Row {
-                    number: (row == 0).then_some(index + 1),
+                    number: (row == 0 && !line.continues).then_some(line.number),
                     text,
                     hit,
                 });
             }
         }
         rows
+    }
+
+    /// The `char` range of the line at `index` that the current hit covers; its end
+    /// may lie past the end of the line.
+    fn hit_in(&self, index: usize) -> Option<(usize, usize)> {
+        let hit = self.match_hit?;
+        let end = hit.start + hit.length;
+        if hit.line == index {
+            return Some((hit.start, end));
+        }
+        // The rest of a hit that lies across a cut.
+        let is_next = hit.line + 1 == index && self.cache[index].continues;
+        is_next.then(|| (0, end.saturating_sub(self.cache[hit.line].length)))
     }
 
     // MARK: - Navigation
@@ -516,19 +567,18 @@ impl FileViewer {
             None => (self.top, 0),
         };
         loop {
-            self.scan(line);
-            let Some(text) = self.cache.get(line) else {
+            self.scan(line + 1); // the match may run on into the next piece
+            let Some(length) = self.cache.get(line).map(|line| line.length) else {
                 return false; // EOF, no match
             };
-            if let Some(start) = occurrences(query, &text.text)
-                .into_iter()
-                .find(|&s| s >= from)
-            {
+            let found = self.occurrences_in(line, query);
+            if let Some(start) = found.into_iter().find(|&s| s >= from) {
                 self.show_hit(query, line, start, viewport, cols);
                 return true;
             }
             line += 1;
-            from = 0;
+            // Not 0 after a hit that reached into this piece.
+            from = from.saturating_sub(length);
         }
     }
 
@@ -546,8 +596,8 @@ impl FileViewer {
             None => (self.top, 0),
         };
         for line in (0..=last).rev() {
-            let text = self.cache.get(line).map_or("", |line| &line.text);
-            let found = occurrences(query, text)
+            let found = self
+                .occurrences_in(line, query)
                 .into_iter()
                 .rfind(|&start| line < last || start < before);
             if let Some(start) = found {
@@ -556,6 +606,23 @@ impl FileViewer {
             }
         }
         false
+    }
+
+    /// Where `query` starts in the line at `index`, as `char` offsets, including the
+    /// matches that end in the next piece of a cut line.
+    fn occurrences_in(&self, index: usize, query: &str) -> Vec<usize> {
+        let Some(line) = self.cache.get(index) else {
+            return Vec::new();
+        };
+        match self.cache.get(index + 1).filter(|next| next.continues) {
+            Some(next) => {
+                let overlap = query.chars().count().saturating_sub(1);
+                let mut text = line.text.clone();
+                text.extend(next.text.chars().take(overlap));
+                occurrences(query, &text)
+            }
+            None => occurrences(query, &line.text),
+        }
     }
 
     /// The hit a repeated search continues from. Its line need not be the top
@@ -604,11 +671,16 @@ impl FileViewer {
 
     pub fn position(&self, viewport: usize, cols: usize) -> Position {
         let visible = self.layout(viewport, self.text_width(cols));
-        let first = visible.first().map_or(0, |&(line, _)| line + 1);
-        // 1-based number of the last line with a row on screen — also the
-        // index of the line after it, whose start offset is the bytes shown.
-        let last = visible.last().map_or(0, |&(line, _)| line + 1);
-        let bottom_offset = self.starts.get(last).copied().unwrap_or(self.source.size());
+        let number = |&(line, _): &(usize, usize)| self.cache[line].number;
+        let first = visible.first().map_or(0, number);
+        let last = visible.last().map_or(0, number);
+        // The bytes shown end where the line after the last visible one starts.
+        let below = visible.last().map_or(0, |&(line, _)| line + 1);
+        let bottom_offset = self
+            .starts
+            .get(below)
+            .copied()
+            .unwrap_or(self.source.size());
         let total = self.source.size();
         // An empty source is "fully read" by definition, so it reports 100%.
         let percent = match (bottom_offset * 100).checked_div(total) {
@@ -618,7 +690,7 @@ impl FileViewer {
         Position {
             first,
             last,
-            loaded: self.cache.len(),
+            loaded: self.line_count(),
             complete: self.finished,
             percent,
         }
@@ -643,13 +715,24 @@ fn occurrences(query: &str, line: &str) -> Vec<usize> {
         .collect()
 }
 
+/// Read `bytes` as UTF-8. Those that are not valid are taken for Latin-1, each on its
+/// own: a damaged byte does not spoil the text around it, while old Latin-1 texts
+/// stay readable and binary files still show something.
+fn decode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(chunk.valid());
+        out.extend(chunk.invalid().iter().map(|&byte| char::from(byte)));
+    }
+    out
+}
+
 /// Make a line safe to print: expand tabs and replace control characters so they
 /// cannot corrupt the terminal layout. Characters that do not show are left out, as
 /// `text::fit` would do it later: the offsets of a hit must still be right then.
 fn sanitize(line: &str) -> String {
-    let trimmed = line.strip_suffix('\r').unwrap_or(line); // handle CRLF
-    let mut out = String::with_capacity(trimmed.len());
-    for ch in trimmed.chars() {
+    let mut out = String::with_capacity(line.len());
+    for ch in line.chars() {
         if ch == '\t' {
             out.push_str("    ");
         } else if ch.is_control() {

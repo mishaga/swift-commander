@@ -52,6 +52,15 @@ impl LinkFocus {
             LinkFocus::Create => LinkFocus::Name,
         }
     }
+
+    fn previous(self) -> LinkFocus {
+        match self {
+            LinkFocus::Name => LinkFocus::Create,
+            LinkFocus::Kind => LinkFocus::Name,
+            LinkFocus::Cancel => LinkFocus::Kind,
+            LinkFocus::Create => LinkFocus::Cancel,
+        }
+    }
 }
 
 pub enum LinkOutcome {
@@ -112,6 +121,10 @@ impl LinkDialog {
             }
             Key::Tab => {
                 self.focus = self.focus.next();
+                return LinkOutcome::Stay;
+            }
+            Key::ShiftTab => {
+                self.focus = self.focus.previous();
                 return LinkOutcome::Stay;
             }
             // On the radio row ←/→ pick the option on that side and Space flips

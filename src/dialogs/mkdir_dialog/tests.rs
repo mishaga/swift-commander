@@ -45,3 +45,12 @@ fn focus_moves_with_tab_and_sideways_on_the_buttons() {
     }
     assert_eq!(d.name(), ""); // typing on a button goes nowhere
 }
+
+#[test]
+fn shift_tab_cycles_backwards() {
+    let mut d = MkdirDialog::new("/");
+    for expected in [MkdirFocus::Create, MkdirFocus::Cancel, MkdirFocus::Field] {
+        assert!(matches!(d.handle(Key::ShiftTab), MkdirOutcome::Stay));
+        assert!(d.focus == expected);
+    }
+}

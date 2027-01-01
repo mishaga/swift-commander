@@ -82,7 +82,7 @@ behaviour and returns an outcome enum from `handle()`; **`app` owns all renderin
 To add a dialog, touch these six places: an `Option<XDialog>` field on `App`, a branch in
 `handle()`, one in `paste_target()` (same order), a branch in the `render()` overlay chain
 with its `render_x` in `render/dialogs.rs`, a `start_x`/`handle_x` pair, and a key binding
-in `handle_browser`. `InfoDialog` is the richest example — it nests a
+in `handle_browser`. `Tab` and `Shift+Tab` walk the focus in opposite orders. `InfoDialog` is the richest example — it nests a
 `ListPicker` sub-modal (the owner/group choosers) and routes keys to it while open.
 
 Dialogs must fit any terminal from 30×6 up: take the width from `overlay::dialog_width`.
@@ -203,7 +203,9 @@ of them (or `text::printable`).
 - `FileViewer` ([src/file_viewer.rs](src/file_viewer.rs)) reads through a `ByteSource`
   (`FileByteSource` = lazy file handle, never fully loaded; `DataByteSource` = in-memory
   bytes extracted from an archive) and scans lines on demand, only as far as the current
-  viewport needs.
+  viewport needs. A line over `MAX_LINE` bytes is cut into several cached `Line`s, so that a
+  file without line breaks is not read whole: an index into the cache is not a line number
+  (`Line::number` is). Bytes that are not UTF-8 are shown as Latin-1 one by one.
 - `CopyJob` ([src/dialogs/copy_job.rs](src/dialogs/copy_job.rs)) first scans the source
   tree into a flat op list (so total bytes are known), then copies, then, for a move, removes
   the sources — all in bounded slices, in which every op costs something, so that a
@@ -274,7 +276,7 @@ keep them when touching this function.
   crate.
 - Keys are bound in `App::handle_browser`; the F-key map, the in-app help list
   (`dialogs::help_dialogs::MAIN_ENTRIES`) and the README key table should stay in sync
-  when bindings change.
+  when bindings change. The keys of text fields and dialogs are only in the README.
 - `usize` arithmetic on layout values uses `saturating_sub`, so a terminal too small
   for a layout clamps to zero instead of underflowing.
 

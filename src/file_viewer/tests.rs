@@ -50,6 +50,81 @@ fn bytes_that_are_not_utf8_are_shown_as_latin1() {
 }
 
 #[test]
+fn damaged_byte_does_not_spoil_its_line() {
+    // A stray byte, and a character that lacks its last byte.
+    let source = DataByteSource::new(b"\xD0\xB6\xFF\xD0\xB6 \xE4\xB8!".to_vec());
+    let mut v = FileViewer::new(String::new(), Box::new(source), false);
+    assert_eq!(shown(&mut v), ["жÿж ä¸!"]);
+}
+
+#[test]
+fn file_without_line_breaks_is_not_read_whole() {
+    let mut v = viewer(&"x".repeat(CHUNK_SIZE * 4), false);
+    assert_eq!(v.pos, CHUNK_SIZE as u64);
+    let p = v.position(VIEWPORT, COLS);
+    assert_eq!((p.first, p.last, p.loaded, p.complete), (1, 1, 1, false));
+
+    v.scroll_to_end(VIEWPORT, COLS);
+    let p = v.position(VIEWPORT, COLS);
+    assert_eq!((p.first, p.last, p.loaded, p.percent), (1, 1, 1, 100));
+}
+
+#[test]
+fn pieces_of_a_cut_line_share_its_number() {
+    let mut v = viewer(&format!("{}yz\nnext", "x".repeat(MAX_LINE)), false);
+    assert_eq!(shown(&mut v)[1..], ["yz", "next"]);
+    let rows = v.rows(VIEWPORT, COLS);
+    let numbers: Vec<_> = rows.iter().map(|r| r.number).collect();
+    assert_eq!(numbers, [Some(1), None, Some(2)]);
+    assert_eq!(v.starts, [0, MAX_LINE as u64, MAX_LINE as u64 + 3]);
+}
+
+#[test]
+fn line_is_cut_between_characters_and_before_no_line_break() {
+    let filler = "x".repeat(MAX_LINE - 1);
+    let mut v = viewer(&format!("{filler}жz"), false);
+    assert!(shown(&mut v)[0].ends_with("xж"));
+    assert_eq!(shown(&mut v)[1], "z");
+    for end in ["\n", "\r\n"] {
+        let mut v = viewer(&format!("{filler}x{end}next"), false);
+        assert_eq!(shown(&mut v)[1..], ["next"]);
+    }
+    // Only the line break swallows a `\r`.
+    let mut v = viewer(&format!("{filler}x\rz"), false);
+    assert!(shown(&mut v)[0].ends_with("x."));
+    // Nothing but the insides of characters is cut all the same.
+    let source = DataByteSource::new(vec![0xBF; MAX_LINE * 2]);
+    let mut v = FileViewer::new(String::new(), Box::new(source), false);
+    assert_eq!(shown(&mut v)[0].chars().count(), MAX_LINE + MAX_OVERRUN);
+}
+
+#[test]
+fn search_finds_text_across_a_cut() {
+    let filler = "x".repeat(MAX_LINE - 2);
+    for wrap in [false, true] {
+        let mut v = viewer(&format!("{filler}abABab\nab\n\n\n"), wrap);
+        let mut hits = Vec::new();
+        while v.find_forward("aba", VIEWPORT, COLS) {
+            v.prepare(VIEWPORT, COLS);
+            let hit = v.match_hit.unwrap();
+            hits.push((hit.line, hit.start));
+        }
+        // The next match would share a letter with this one.
+        assert_eq!(hits, [(0, MAX_LINE - 2)]);
+        assert_eq!(v.hit_in(0), Some((MAX_LINE - 2, MAX_LINE + 1)));
+        assert_eq!(v.hit_in(1), Some((0, 1)));
+        assert_eq!(v.hit_in(2), None);
+
+        v.scroll_to_end(VIEWPORT, COLS);
+        assert!(v.find_backward("xabab", VIEWPORT, COLS));
+        assert_eq!(
+            v.match_hit.map(|h| (h.line, h.start)),
+            Some((0, MAX_LINE - 3))
+        );
+    }
+}
+
+#[test]
 fn only_the_needed_part_is_scanned() {
     let content = "line\n".repeat(CHUNK_SIZE / 2); // several chunks
     let mut v = viewer(&content, false);

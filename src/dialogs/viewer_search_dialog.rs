@@ -31,6 +31,15 @@ impl SearchFocus {
             SearchFocus::Close => SearchFocus::Field,
         }
     }
+
+    fn previous(self) -> SearchFocus {
+        match self {
+            SearchFocus::Field => SearchFocus::Close,
+            SearchFocus::Prev => SearchFocus::Field,
+            SearchFocus::Next => SearchFocus::Prev,
+            SearchFocus::Close => SearchFocus::Next,
+        }
+    }
 }
 
 pub enum SearchOutcome {
@@ -64,6 +73,10 @@ impl ViewerSearchDialog {
             }
             Key::Tab => {
                 self.focus = self.focus.next();
+                return SearchOutcome::Stay;
+            }
+            Key::ShiftTab => {
+                self.focus = self.focus.previous();
                 return SearchOutcome::Stay;
             }
             // ←/→ walk the button row; while the field has focus they move the caret.

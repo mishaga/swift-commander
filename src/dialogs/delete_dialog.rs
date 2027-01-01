@@ -62,7 +62,7 @@ impl DeleteDialog {
                     )
                 };
             }
-            Key::Tab => self.focus = self.focus.toggled(),
+            Key::Tab | Key::ShiftTab => self.focus = self.focus.toggled(),
             Key::Left => self.focus = DeleteFocus::Cancel,
             Key::Right => self.focus = DeleteFocus::Delete,
             _ => {}

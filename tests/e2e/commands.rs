@@ -22,6 +22,20 @@ fn prompt_opens_by_typing_and_closes_with_escape() {
 }
 
 #[test]
+fn prompt_is_edited_with_the_keys_of_a_shell() {
+    let world = World::new(&[]);
+    let mut sc = world.start();
+    sc.type_text("ouch one-two");
+    // In both forms a terminal may send Ctrl+A in.
+    sc.press_all(&["\x01", "t", CTRL_RIGHT, CTRL_RIGHT, DELETE, "_"]);
+    sc.expect_left("Command: touch one_two");
+    sc.press_all(&[&ctrl('e'), "3", CTRL_LEFT, "X", &ctrl('a'), DELETE, "t"]);
+    sc.expect_left("Command: touch one_Xtwo3");
+    sc.press(ENTER);
+    sc.expect_status("Created one_Xtwo3", GREEN);
+}
+
+#[test]
 fn command_gets_the_terminal_and_its_input() {
     let world = World::new(&[]);
     let mut sc = world.start();
@@ -167,8 +181,9 @@ fn directories_are_not_edited() {
     let world = World::new(&["dir/"]);
     let mut sc = world.start();
     sc.press(F4); // on ".."
-    sc.expect_gone("Open in editor:");
+    sc.expect_status("Could not open dir in file editor", YELLOW);
     sc.select("dir");
+    sc.expect_gone("Could not open");
     sc.press(F4);
     sc.expect_status("Could not open dir in file editor", YELLOW);
 }

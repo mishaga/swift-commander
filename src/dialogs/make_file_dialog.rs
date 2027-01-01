@@ -36,6 +36,17 @@ impl MakeFileFocus {
             MakeFileFocus::Create => MakeFileFocus::Name,
         }
     }
+
+    fn previous(self) -> MakeFileFocus {
+        match self {
+            MakeFileFocus::Name => MakeFileFocus::Create,
+            MakeFileFocus::Owner => MakeFileFocus::Name,
+            MakeFileFocus::Group => MakeFileFocus::Owner,
+            MakeFileFocus::Perms => MakeFileFocus::Group,
+            MakeFileFocus::Cancel => MakeFileFocus::Perms,
+            MakeFileFocus::Create => MakeFileFocus::Cancel,
+        }
+    }
 }
 
 pub enum MakeFileOutcome {
@@ -114,6 +125,10 @@ impl MakeFileDialog {
             }
             Key::Tab => {
                 self.focus = self.focus.next();
+                return MakeFileOutcome::Stay;
+            }
+            Key::ShiftTab => {
+                self.focus = self.focus.previous();
                 return MakeFileOutcome::Stay;
             }
             Key::Left => {

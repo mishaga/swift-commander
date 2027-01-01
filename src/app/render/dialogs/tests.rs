@@ -1,6 +1,7 @@
 use super::*;
 use crate::dialogs::copy_dialog::{CopyItem, CopyMode};
 use crate::dialogs::copy_job::CopyJob;
+use crate::dialogs::info_dialog::InfoKind;
 use crate::dialogs::job::Job;
 use crate::settings::Settings;
 use crate::terminal::Key;
@@ -61,7 +62,7 @@ fn dialogs_are_rectangular_at_any_size() {
         let d = InfoDialog::new(
             "/",
             name,
-            false,
+            InfoKind::Directory, // the longest title
             1,
             None,
             None,

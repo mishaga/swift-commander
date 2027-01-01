@@ -37,3 +37,12 @@ fn keys_move_between_the_buttons() {
         assert_eq!(d.focus == DeleteFocus::Cancel, cancel_focused, "{key:?}");
     }
 }
+
+#[test]
+fn shift_tab_cycles_backwards() {
+    let mut d = dialog();
+    for expected in [DeleteFocus::Cancel, DeleteFocus::Delete] {
+        assert!(matches!(d.handle(Key::ShiftTab), DeleteOutcome::Stay));
+        assert!(d.focus == expected);
+    }
+}

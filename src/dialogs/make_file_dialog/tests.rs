@@ -106,3 +106,19 @@ fn tab_cycles_and_cancel_works_from_button_and_escape() {
     stay(&mut d, Key::Char('x'));
     assert!(matches!(d.handle(Key::Enter), MakeFileOutcome::Cancel));
 }
+
+#[test]
+fn shift_tab_cycles_backwards() {
+    let mut d = dialog("/");
+    for expected in [
+        MakeFileFocus::Create,
+        MakeFileFocus::Cancel,
+        MakeFileFocus::Perms,
+        MakeFileFocus::Group,
+        MakeFileFocus::Owner,
+        MakeFileFocus::Name,
+    ] {
+        assert!(matches!(d.handle(Key::ShiftTab), MakeFileOutcome::Stay));
+        assert!(d.focus == expected);
+    }
+}

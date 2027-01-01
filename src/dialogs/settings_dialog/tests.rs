@@ -109,3 +109,16 @@ fn order_is_picked_from_a_list() {
     assert_eq!(d.settings.panels.sorting().label(), "Created, oldest first");
     assert_eq!(d.settings.editor.default_editor, "vim");
 }
+
+#[test]
+fn shift_tab_cycles_backwards() {
+    let mut d = dialog("");
+    for expected in [
+        SettingsFocus::Save,
+        SettingsFocus::Cancel,
+        SettingsFocus::WrapLines,
+    ] {
+        assert!(matches!(d.handle(Key::ShiftTab), SettingsOutcome::Stay));
+        assert!(d.focus == expected);
+    }
+}

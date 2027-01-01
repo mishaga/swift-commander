@@ -241,7 +241,7 @@ pub(super) fn render_info_dialog(d: &InfoDialog, rows: usize, cols: usize) -> St
     };
     body.push(button_row(&["Cancel", "Save"], focused, inner_w));
 
-    box_overlay("File info", &body, width, rows, cols)
+    box_overlay(d.kind.title(), &body, width, rows, cols)
 }
 
 pub(super) fn render_make_file_dialog(d: &MakeFileDialog, rows: usize, cols: usize) -> String {

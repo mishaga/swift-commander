@@ -52,3 +52,17 @@ fn focus_walks_the_button_row() {
         assert!(d.focus == expected, "{key:?}");
     }
 }
+
+#[test]
+fn shift_tab_cycles_backwards() {
+    let mut d = ViewerSearchDialog::new("q");
+    for expected in [
+        SearchFocus::Close,
+        SearchFocus::Next,
+        SearchFocus::Prev,
+        SearchFocus::Field,
+    ] {
+        assert!(matches!(d.handle(Key::ShiftTab), SearchOutcome::Stay));
+        assert!(d.focus == expected);
+    }
+}

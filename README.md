@@ -169,6 +169,20 @@ through as an escape sequence, but `Ctrl+3` keeps its legacy byte `0x1B` — the
 exact byte the `Esc` key sends, leaving the two impossible to tell apart. Level
 2 reports modified keys as escape sequences even when a legacy code exists.
 
+### Dialogs and text fields
+
+| Key                   | Action                                      |
+|-----------------------|---------------------------------------------|
+| `Tab` / `Shift+Tab`   | Go to the next / previous control           |
+| `←` / `→`             | Move by a letter                            |
+| `Ctrl+←` / `Ctrl+→`   | Move by a word                              |
+| `Home` / `Ctrl+A`     | Jump to the start                           |
+| `End` / `Ctrl+E`      | Jump to the end                             |
+| `Backspace`           | Erase the letter before the cursor          |
+| `Delete`              | Erase the letter under the cursor           |
+
+The editing keys work in the command prompt and the search bar too.
+
 ### Run command
 
 Typing any printable character (except `Space` and `*`, which select) opens a
@@ -194,11 +208,12 @@ and `touch file; …`, which get the terminal like any other command.
 ### File viewer (F3)
 
 `F3` opens the selected file in a read-only, scrollable text view with line
-numbers. It only opens files — directories and symlinks pointing to a
-directory are ignored. Tabs are expanded and control characters are replaced so
+numbers. It only opens files, not directories or symlinks pointing to a
+directory. Tabs are expanded and control characters are replaced so
 binary files don't corrupt the display. Long lines are cut at the right edge
 (marked with `~`) and read with `←` / `→`; `W` wraps them onto further rows
-instead.
+instead. A line longer than 16 KB is shown in pieces, one under another, with the
+number only on the first. Bytes that are not valid UTF-8 are shown as Latin-1.
 
 | Key             | Action                                              |
 |-----------------|-----------------------------------------------------|

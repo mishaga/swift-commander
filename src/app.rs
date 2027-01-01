@@ -35,7 +35,7 @@ use crate::dialogs::delete_job::DeleteJob;
 use crate::dialogs::editor_dialog::{self, EditorDialog, EditorOutcome};
 use crate::dialogs::extract_job::ExtractJob;
 use crate::dialogs::help_dialogs::{HelpDialog, HelpOutcome};
-use crate::dialogs::info_dialog::{InfoDialog, InfoFocus, InfoOutcome};
+use crate::dialogs::info_dialog::{InfoDialog, InfoFocus, InfoKind, InfoOutcome};
 use crate::dialogs::job::{Job, Pace};
 use crate::dialogs::link_dialog::{LinkDialog, LinkFocus, LinkKind, LinkOutcome};
 use crate::dialogs::list_picker::{ListPicker, PickerOutcome};
@@ -687,7 +687,7 @@ impl App {
         self.info_dialog = Some(InfoDialog::new(
             directory,
             &item.name,
-            item.is_dir,
+            InfoKind::of(&item),
             item.size.unwrap_or(0),
             item.created,
             item.modified,
@@ -945,9 +945,6 @@ impl App {
         let Some(item) = self.active().selected_item().cloned() else {
             return;
         };
-        if item.name == ".." {
-            return;
-        }
         let Some(path) = self.active().selected_path() else {
             return;
         };
@@ -1488,11 +1485,19 @@ impl App {
     /// Open the selected entry in the text viewer, but only if it is a file.
     /// Real files are read lazily from disk; files inside an archive are served
     /// from the bytes extracted from it. Directories and symlinks pointing to
-    /// directories are ignored; a file that cannot be read is reported.
+    /// directories are refused with a notice; a file that cannot be read is
+    /// reported.
     fn open_viewer(&mut self) {
         let source = match self.active().open_selected() {
             Ok(Some(source)) => source,
-            Ok(None) => return,
+            Ok(None) => {
+                self.notice = self.active().selected_item().map(|item| {
+                    let name = item.display_name();
+                    let problem = format!("Cannot view {name}: it is a directory");
+                    (problem, NoticeKind::Warning)
+                });
+                return;
+            }
             Err(problem) => {
                 self.notice = Some((problem, NoticeKind::Error));
                 return;

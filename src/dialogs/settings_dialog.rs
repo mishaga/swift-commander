@@ -53,6 +53,10 @@ impl SettingsFocus {
         ORDER[(self.index() + 1) % ORDER.len()]
     }
 
+    fn previous(self) -> SettingsFocus {
+        ORDER[(self.index() + ORDER.len() - 1) % ORDER.len()]
+    }
+
     /// The row above. Both buttons lead to the last setting; the first setting
     /// stays put.
     fn above(self) -> SettingsFocus {
@@ -128,6 +132,7 @@ impl SettingsDialog {
             Key::Escape => return SettingsOutcome::Cancel,
             Key::Enter | Key::Char(' ') => return self.activate(),
             Key::Tab => self.focus = self.focus.next(),
+            Key::ShiftTab => self.focus = self.focus.previous(),
             Key::Up => self.focus = self.focus.above(),
             Key::Down => self.focus = self.focus.below(),
             Key::Left if self.focus == SettingsFocus::Save => self.focus = SettingsFocus::Cancel,

@@ -50,3 +50,12 @@ fn sideways_keys_work_on_the_buttons_only() {
         assert_eq!(focus(d.focus), focus(expected), "{key:?}");
     }
 }
+
+#[test]
+fn shift_tab_cycles_backwards() {
+    let mut d = EditorDialog::new("x");
+    for expected in [EditorFocus::Edit, EditorFocus::Cancel, EditorFocus::List] {
+        assert!(matches!(d.handle(Key::ShiftTab), EditorOutcome::Stay));
+        assert!(d.focus == expected);
+    }
+}

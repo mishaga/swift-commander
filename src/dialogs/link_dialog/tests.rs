@@ -87,3 +87,17 @@ fn focus_cycles_and_cancel_works_from_button_and_escape() {
     assert!(matches!(d.handle(Key::Enter), LinkOutcome::Cancel));
     assert!(matches!(d.handle(Key::Escape), LinkOutcome::Cancel));
 }
+
+#[test]
+fn shift_tab_cycles_backwards() {
+    let mut d = LinkDialog::new("/src", "a", false, "/");
+    for expected in [
+        LinkFocus::Create,
+        LinkFocus::Cancel,
+        LinkFocus::Kind,
+        LinkFocus::Name,
+    ] {
+        assert!(matches!(d.handle(Key::ShiftTab), LinkOutcome::Stay));
+        assert!(d.focus == expected);
+    }
+}

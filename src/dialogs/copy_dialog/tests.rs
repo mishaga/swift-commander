@@ -80,6 +80,10 @@ fn focus_visits_the_field_only_when_there_is_one() {
     assert!(multi.focus == CopyFocus::Cancel);
     multi.handle(Key::Tab);
     assert!(multi.focus == CopyFocus::Copy);
+    multi.handle(Key::ShiftTab);
+    assert!(multi.focus == CopyFocus::Cancel);
+    multi.handle(Key::ShiftTab);
+    assert!(multi.focus == CopyFocus::Copy);
 }
 
 #[test]
@@ -95,4 +99,13 @@ fn verb_follows_the_mode() {
     assert_eq!(dialog(&["a"], "/").verb(), "Copy");
     assert_eq!(CopyMode::Move.verb(), "Move");
     assert_eq!(CopyMode::Extract.verb(), "Extract");
+}
+
+#[test]
+fn shift_tab_cycles_backwards() {
+    let mut d = dialog(&["a"], "/");
+    for expected in [CopyFocus::Copy, CopyFocus::Cancel, CopyFocus::Field] {
+        assert!(matches!(d.handle(Key::ShiftTab), CopyOutcome::Stay));
+        assert!(d.focus == expected);
+    }
 }

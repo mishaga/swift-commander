@@ -88,3 +88,53 @@ fn caret_passes_a_letter_with_its_marks() {
     press(&mut field, &[Key::Left, Key::Backspace]);
     assert_eq!(field.text(), "abиc");
 }
+
+#[test]
+fn delete_erases_under_the_caret() {
+    let mut field = TextField::new("abc");
+    assert_eq!(press(&mut field, &[Key::Delete]), [false]); // nothing at the end
+    press(&mut field, &[Key::Home, Key::Delete]);
+    assert_eq!(field.text(), "bc");
+    press(&mut field, &[Key::Right, Key::Delete, Key::Char('d')]);
+    assert_eq!(field.text(), "bd");
+    // A letter goes with its marks.
+    let mut field = TextField::new("aи\u{306}b");
+    press(&mut field, &[Key::Home, Key::Right, Key::Delete]);
+    assert_eq!(field.text(), "ab");
+}
+
+#[test]
+fn ctrl_a_and_ctrl_e_jump_to_the_ends() {
+    let mut field = TextField::new("abc");
+    press(
+        &mut field,
+        &[
+            Key::Ctrl('a'),
+            Key::Char('<'),
+            Key::Ctrl('e'),
+            Key::Char('>'),
+        ],
+    );
+    assert_eq!(field.text(), "<abc>");
+}
+
+#[test]
+fn ctrl_arrows_move_by_words() {
+    let text = OsStr::from_bytes("cp  my-фай\u{306}л.txt /tmp/".as_bytes());
+    let mut field = TextField::new(text);
+    let mut stops = Vec::new();
+    while field.handle(Key::CtrlLeft) {
+        stops.push(field.caret);
+    }
+    assert_eq!(stops, [18, 13, 7, 4, 0]);
+    stops.clear();
+    while field.handle(Key::CtrlRight) {
+        stops.push(field.caret);
+    }
+    assert_eq!(stops, [2, 6, 12, 16, 21, 22]);
+
+    // Bytes that are not UTF-8 do not break a word.
+    let mut field = TextField::new(OsStr::from_bytes(b"x caf\xe9s"));
+    press(&mut field, &[Key::CtrlLeft]);
+    assert_eq!(field.caret, 2);
+}
