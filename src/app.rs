@@ -38,7 +38,7 @@ use crate::dialogs::viewer_search_dialog::{
     Direction, SearchFocus, SearchOutcome, ViewerSearchDialog,
 };
 use crate::file_item::FileItem;
-use crate::file_viewer::{ByteSource, DataByteSource, FileByteSource, FileViewer};
+use crate::file_viewer::FileViewer;
 use crate::panel::Panel;
 use crate::settings::Settings;
 use crate::terminal::{Key, Terminal, move_cursor};
@@ -363,6 +363,12 @@ impl App {
             self.notice = Some((message, NoticeKind::Success));
             // The operation consumed the selection it was started from.
             self.active_mut().marked.clear();
+        }
+        // A job that stopped halfway still leaves the entries it had completed.
+        if (job.error.is_some() || job.was_cancelled)
+            && let Some(is_left) = self.copy_target_is_left
+        {
+            self.panel_mut(is_left).reload();
         }
         // A move removed the source entry, so refresh the panel it came from
         // (harmless on cancel/failure, where the source is left in place).
@@ -749,13 +755,14 @@ impl App {
         }
     }
 
-    /// Apply the rename (if the name changed), the new permission bits, and any
-    /// owner / group change, then refresh both panels onto the updated entry.
+    /// Apply the rename, the new permission bits and the owner / group change —
+    /// each only if it was asked for — then refresh both panels onto the updated
+    /// entry. A symlink is changed itself, never the file it points to.
     fn apply_info(
         &mut self,
         old_path: &str,
         new_name: &str,
-        perm: u32,
+        perm: Option<u32>,
         owner: Option<String>,
         group: Option<String>,
     ) {
@@ -767,11 +774,15 @@ impl App {
             final_path = paths::join(&dir, new_name);
             if let Err(e) = fs_util::move_item(old_path, &final_path) {
                 self.fail_update(&e);
+                self.active_mut().reload();
                 return;
             }
         }
-        if let Err(e) = fs::set_permissions(&final_path, Permissions::from_mode(perm)) {
+        if let Some(perm) = perm
+            && let Err(e) = fs_util::set_mode(&final_path, perm)
+        {
             self.fail_update(&e);
+            self.active_mut().reload_selecting(new_name);
             return;
         }
         // Owner / group are applied separately: changing them usually needs
@@ -791,7 +802,6 @@ impl App {
             format!("Update failed: {}", fs_util::message(error)),
             NoticeKind::Error,
         ));
-        self.active_mut().reload();
         self.other_mut().reload();
     }
 
@@ -1117,8 +1127,13 @@ impl App {
 
     /// If `command` is a `cd` invocation, the absolute directory it targets:
     /// resolved against the active panel's directory, with `~` expanded and `..`
-    /// collapsed, and a bare `cd` going home. `None` for anything else.
+    /// collapsed, and a bare `cd` going home. `None` for anything else, which
+    /// includes `cd dir && make`: there `cd` is only the start of a command for
+    /// the shell.
     fn cd_target(&self, command: &str) -> Option<String> {
+        if has_operators(command) {
+            return None;
+        }
         let words = shell_words(command);
         if words.first().map(String::as_str) != Some("cd") {
             return None;
@@ -1145,6 +1160,13 @@ impl App {
         // `is_directory` follows symlinks, so a link to a directory works too.
         if !fs_util::is_directory(dir) {
             self.notice = Some((format!("cd: no such directory: {dir}"), NoticeKind::Error));
+            return;
+        }
+        if let Err(e) = fs::read_dir(dir) {
+            self.notice = Some((
+                format!("cd: {dir}: {}", fs_util::message(&e)),
+                NoticeKind::Error,
+            ));
             return;
         }
         self.active_mut().change_directory(dir);
@@ -1210,7 +1232,10 @@ impl App {
     // MARK: - Key dispatch
 
     fn handle(&mut self, key: Key) {
-        if self.copy_dialog.is_some() {
+        // The terminal is gone, whatever is open: no dialog could ever be closed.
+        if key == Key::Eof {
+            self.running = false;
+        } else if self.copy_dialog.is_some() {
             self.handle_copy_dialog(key);
         } else if self.mkdir_dialog.is_some() {
             self.handle_mkdir_dialog(key);
@@ -1308,7 +1333,6 @@ impl App {
             Key::Function(8) => self.start_delete_dialog(),
             Key::Function(9) => self.start_settings_dialog(),
             Key::Function(10) => self.running = false,
-            Key::Eof => self.running = false,
             // Typing goes straight into the command prompt, pre-filled with the
             // character that opened it.
             Key::Char(ch) => self.start_command_dialog(&ch.to_string()),
@@ -1326,7 +1350,6 @@ impl App {
             Key::Function(10) | Key::Escape => self.viewer = None, // back to the panels
             Key::Function(1) => self.viewer_help_dialog = Some(ViewerHelpDialog),
             Key::Function(7) => self.start_viewer_search(),
-            Key::Eof => self.running = false,
             _ => {
                 let Some(viewer) = self.viewer.as_mut() else {
                     return;
@@ -1406,27 +1429,17 @@ impl App {
 
     /// Open the selected entry in the text viewer, but only if it is a file.
     /// Real files are read lazily from disk; files inside an archive are served
-    /// from the bytes already extracted. Directories and symlinks pointing to
-    /// directories are ignored.
+    /// from the bytes extracted from it. Directories and symlinks pointing to
+    /// directories are ignored; a file that cannot be read is reported.
     fn open_viewer(&mut self) {
-        let Some(item) = self.active().selected_item() else {
-            return;
-        };
-        if item.name == ".." || item.is_dir {
-            return;
-        }
-        let source: Box<dyn ByteSource> =
-            if let Some(real_path) = self.active().selected_real_file_path() {
-                match FileByteSource::new(&real_path) {
-                    Some(source) => Box::new(source),
-                    None => return,
-                }
-            } else if let Some(data) = self.active().selected_file_data() {
-                // Archive entry.
-                Box::new(DataByteSource::new(data))
-            } else {
+        let source = match self.active().open_selected() {
+            Ok(Some(source)) => source,
+            Ok(None) => return,
+            Err(problem) => {
+                self.notice = Some((problem, NoticeKind::Error));
                 return;
-            };
+            }
+        };
         let path = self.active().selected_display_path();
         self.viewer = Some(FileViewer::new(
             path,
@@ -1755,7 +1768,7 @@ fn change_ownership(owner: Option<&str>, group: Option<&str>, path: &str) -> Opt
     let c_path = std::ffi::CString::new(path).ok()?;
     // -1 leaves that half of the ownership untouched.
     let result = unsafe {
-        libc::chown(
+        libc::lchown(
             c_path.as_ptr(),
             uid.unwrap_or(libc::uid_t::MAX),
             gid.unwrap_or(libc::gid_t::MAX),
@@ -1817,6 +1830,31 @@ fn shell_words(command: &str) -> Vec<String> {
     words
 }
 
+/// Whether the shell would see more than one plain command in `command`: an
+/// unquoted separator, pipe, redirection, subshell or substitution.
+fn has_operators(command: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars();
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            (Some('\''), '\'') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => {
+                chars.next(); // escaped, whatever it is
+            }
+            (Some(q), _) if ch == q => quote = None,
+            // Double quotes do not stop a substitution.
+            (Some(_), '`') => return true,
+            (Some(_), '$') if chars.as_str().starts_with('(') => return true,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, ';' | '&' | '|' | '<' | '>' | '(' | ')' | '`') => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// The display name of a browser key whose command acts on a single entry
 /// (info, view, edit, link), or `None` for every other key. `handle_browser`
 /// refuses these while several entries are marked.
@@ -1833,8 +1871,12 @@ fn single_entry_command(key: Key) -> Option<&'static str> {
 /// If `command` is a `touch` or `mkdir` invocation, the path it creates (the
 /// last non-flag argument, so `touch -t STAMP file` and `mkdir -m 700 dir` still
 /// resolve) — used to run it in place and select the result. `None` for anything
-/// else.
+/// else, which includes `mkdir x && make`: the rest may take long, print, or ask
+/// something, so it needs the terminal.
 fn create_target(command: &str) -> Option<String> {
+    if has_operators(command) {
+        return None;
+    }
     let words = shell_words(command);
     let first = words.first()?;
     if !CREATE_COMMANDS.contains(&first.as_str()) {

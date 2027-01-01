@@ -172,3 +172,13 @@ fn unbound_keys_do_nothing() {
     sc.press_all(&[F12, LEFT, RIGHT, "\x1b[99~"]);
     assert_eq!(sc.screen.shown.text(), before);
 }
+
+#[test]
+fn escape_sequences_in_names_are_not_obeyed() {
+    let world = World::new(&["a\x1b[2Jb\nc"]);
+    let mut sc = world.start();
+    sc.expect_left("a?[2Jb?c");
+    sc.press_all(&[DOWN, F2]);
+    sc.expect("File info");
+    assert!(!sc.screen.raw.windows(4).any(|w| w == b"\x1b[2J"));
+}

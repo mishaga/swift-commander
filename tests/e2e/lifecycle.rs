@@ -1,6 +1,7 @@
 //! Starting, stopping, resizing, and losing the terminal.
 
 use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::process::{Command, Stdio};
 
 use crate::keys::*;
@@ -33,15 +34,19 @@ fn terminal_is_taken_over_and_given_back() {
     assert!(raw.ends_with("\x1b[<u\x1b[>4;0m\x1b[?25h\x1b[?1049l"));
 }
 
+fn local_flags(terminal: &impl AsRawFd) -> libc::tcflag_t {
+    unsafe {
+        let mut state: libc::termios = std::mem::zeroed();
+        libc::tcgetattr(terminal.as_raw_fd(), &mut state);
+        state.c_lflag
+    }
+}
+
 #[test]
 fn cooked_mode_is_restored_on_exit() {
     let world = World::new(&[]);
     let (_master, slave) = open_pty(ROWS, COLS);
-    let flags = || unsafe {
-        let mut state: libc::termios = std::mem::zeroed();
-        libc::tcgetattr(std::os::fd::AsRawFd::as_raw_fd(&slave), &mut state);
-        state.c_lflag
-    };
+    let flags = || local_flags(&slave);
     let before = flags();
     let status = world
         .command()
@@ -67,7 +72,48 @@ fn sigterm_restores_the_screen() {
     let mut sc = world.start();
     sc.signal(libc::SIGTERM);
     assert!(sc.wait_for_exit().success());
-    assert!(sc.screen.raw.ends_with(b"\x1b[?25h\x1b[?1049l"));
+    let raw = String::from_utf8_lossy(&sc.screen.raw).into_owned();
+    assert!(raw.ends_with("\x1b[<u\x1b[>4;0m\x1b[?25h\x1b[?1049l"));
+}
+
+#[test]
+fn sigterm_restores_cooked_mode() {
+    let world = World::new(&[]);
+    let (master, slave) = open_pty(ROWS, COLS);
+    let before = local_flags(&slave);
+    let mut child = world
+        .command()
+        .stdin(slave.try_clone().unwrap())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    while local_flags(&slave) == before {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    assert!(child.wait().unwrap().success());
+    // The kernel sets PENDIN by itself on the way back to cooked mode.
+    assert_eq!(local_flags(&slave) & !libc::PENDIN, before);
+    drop(master);
+}
+
+/// On Linux reading a terminal that is gone is an error, not the end of a file.
+#[test]
+fn lost_terminal_ends_the_app() {
+    let world = World::new(&[]);
+    let (master, slave) = open_pty(ROWS, COLS);
+    let before = local_flags(&slave);
+    let mut child = world
+        .command()
+        .stdin(slave.try_clone().unwrap())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    while local_flags(&slave) == before {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    drop((master, slave));
+    assert!(child.wait().unwrap().success());
 }
 
 /// Run the app with `keys` as its whole input, after which it reads the end of
@@ -84,6 +130,10 @@ fn closed_input_ends_the_app() {
     assert!(run_to_end_of_input(&world, "", Stdio::null()));
     let in_viewer = format!("{DOWN}{F3}");
     assert!(run_to_end_of_input(&world, &in_viewer, Stdio::null()));
+    for key in [F1, F2, F5, F7, F8, F9, "x", &ctrl('s')] {
+        let in_dialog = format!("{DOWN}{key}");
+        assert!(run_to_end_of_input(&world, &in_dialog, Stdio::null()));
+    }
 }
 
 #[test]

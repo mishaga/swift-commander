@@ -49,7 +49,8 @@ fn touch_and_mkdir_run_in_place() {
     sc.expect_selected("deep");
     sc.command("mkdir deep");
     sc.expect_status(": File exists", RED);
-    sc.command("touch x; exit 3");
+    world.program("touch", "exit 3"); // fails without a word
+    sc.command("touch x");
     sc.expect_status("Command failed (exit 3)", RED);
 }
 
@@ -167,4 +168,61 @@ fn directories_are_not_edited() {
     sc.select("dir");
     sc.press(F4);
     sc.expect_status("Could not open dir in file editor", YELLOW);
+}
+
+#[test]
+fn interrupting_a_command_leaves_the_app_running() {
+    let world = World::new(&[]);
+    let mut sc = world.start();
+    // `read` is built in: dash loses an interrupt that comes while it is starting
+    // a program.
+    sc.type_text("echo started; read x; touch finished");
+    let from = sc.screen.raw.len();
+    sc.send(ENTER);
+    sc.wait_for_output(from, "started\r\n");
+    sc.send("\x03");
+    sc.wait_for_output(from, PROMPT);
+    sc.press("\n");
+    sc.expect_left("/left ");
+    assert!(!world.exists("left/finished"));
+}
+
+#[test]
+fn command_that_only_starts_with_mkdir_gets_the_terminal() {
+    let world = World::new(&[]);
+    let mut sc = world.start();
+    sc.type_text("mkdir made && read x && touch made/$x");
+    let from = sc.screen.raw.len();
+    sc.send(ENTER);
+    sc.wait_for_output(from, "sc$");
+    sc.send("inner\n");
+    sc.wait_for_output(from, PROMPT);
+    sc.press("\n");
+    sc.expect_left("made");
+    assert!(world.exists("left/made/inner"));
+}
+
+#[test]
+fn command_that_only_starts_with_cd_goes_to_the_shell() {
+    let world = World::new(&["sub/"]);
+    let mut sc = world.start();
+    sc.type_text("cd sub && echo x > made");
+    let from = sc.screen.raw.len();
+    sc.send(ENTER);
+    sc.wait_for_output(from, PROMPT);
+    sc.press("\n");
+    sc.expect_left("/left ");
+    assert!(world.exists("left/sub/made"));
+}
+
+#[test]
+fn cd_into_an_unreadable_directory_is_refused() {
+    if unsafe { libc::geteuid() } == 0 {
+        return; // nothing is denied
+    }
+    let world = World::new(&["closed/"]);
+    world.dir.chmod("left/closed", 0);
+    let mut sc = world.start();
+    sc.command("cd closed");
+    sc.expect_status("/closed: Permission denied", RED);
 }

@@ -140,15 +140,7 @@ impl LinkDialog {
 
     fn confirm(&mut self) -> LinkOutcome {
         let name = self.field.text();
-        let problem = file_name::validation_error(&name, &self.dest_dir).or_else(|| {
-            // `validation_error` follows symlinks, so a broken link already
-            // sitting under this name would slip through it.
-            let path = paths::join(&self.dest_dir, &name);
-            std::fs::symlink_metadata(path)
-                .is_ok()
-                .then(|| "Target already exists".to_string())
-        });
-        if let Some(problem) = problem {
+        if let Some(problem) = file_name::validation_error(&name, &self.dest_dir) {
             self.error = Some(problem);
             self.focus = LinkFocus::Name;
             return LinkOutcome::Stay;

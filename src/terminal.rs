@@ -5,6 +5,7 @@
 //! bold / underline). This way the terminal keeps the user's own colour scheme
 //! (e.g. black background, grey text).
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A key event read from the terminal in raw mode.
@@ -47,6 +48,36 @@ extern "C" fn handle_window_resize(_signal: libc::c_int) {
     TERMINAL_RESIZED.store(true, Ordering::SeqCst);
 }
 
+/// The terminal's settings as the shell left them, read once at startup: whatever
+/// a program we ran did to them is not what the user should get back. A static,
+/// because a signal handler needs it; reading a `OnceLock` is safe in one.
+static ORIGINAL: OnceLock<libc::termios> = OnceLock::new();
+
+/// Whether the terminal is ours now — not given back, nor lent to a program.
+static TAKEN: AtomicBool = AtomicBool::new(false);
+
+const DISABLE_ENHANCED_KEYS: &str = "\x1b[<u\x1b[>4;0m";
+const SHOW_CURSOR: &str = "\x1b[?25h";
+const LEAVE_ALT_SCREEN: &str = "\x1b[?1049l";
+
+/// Give the terminal back in one go when the app is about to die. Called from a
+/// signal handler, so it must stay async-signal-safe: no allocation, no locks.
+pub fn emergency_restore() {
+    if !TAKEN.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    write_out(DISABLE_ENHANCED_KEYS);
+    write_out(SHOW_CURSOR);
+    write_out(LEAVE_ALT_SCREEN);
+    if let Some(original) = ORIGINAL.get() {
+        // Not TCSAFLUSH: it waits for the output to drain, possibly forever.
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, original) };
+    }
+}
+
+/// Does nothing; see `Terminal::ignore_interrupts`.
+extern "C" fn handle_interrupt(_signal: libc::c_int) {}
+
 /// Escape sequence that parks the cursor at `row`, `col` (both 1-based).
 ///
 /// A free function rather than a method: it depends on nothing the terminal
@@ -85,7 +116,6 @@ fn write_out(s: &str) {
 pub struct Terminal {
     /// Descriptor keys are read from: standard input, except in tests.
     input: libc::c_int,
-    original: libc::termios,
     pub rows: usize,
     pub cols: usize,
 }
@@ -94,7 +124,6 @@ impl Terminal {
     pub fn new() -> Self {
         Terminal {
             input: libc::STDIN_FILENO,
-            original: unsafe { std::mem::zeroed() },
             rows: 24,
             cols: 80,
         }
@@ -102,10 +131,19 @@ impl Terminal {
 
     // MARK: - Raw mode
 
-    pub fn enable_raw_mode(&mut self) {
+    /// A no-op when standard input is not a terminal.
+    pub fn enable_raw_mode(&self) {
         unsafe {
-            libc::tcgetattr(libc::STDIN_FILENO, &mut self.original);
-            let mut raw = self.original;
+            if ORIGINAL.get().is_none() {
+                let mut state: libc::termios = std::mem::zeroed();
+                if libc::tcgetattr(libc::STDIN_FILENO, &mut state) == 0 {
+                    let _ = ORIGINAL.set(state);
+                }
+            }
+            TAKEN.store(true, Ordering::SeqCst);
+            let Some(mut raw) = ORIGINAL.get().copied() else {
+                return;
+            };
             raw.c_lflag &= !(libc::ECHO | libc::ICANON | libc::ISIG | libc::IEXTEN);
             raw.c_iflag &= !(libc::IXON | libc::ICRNL | libc::BRKINT | libc::INPCK | libc::ISTRIP);
             raw.c_oflag &= !libc::OPOST;
@@ -117,9 +155,10 @@ impl Terminal {
     }
 
     pub fn disable_raw_mode(&self) {
-        unsafe {
-            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &self.original);
+        if let Some(original) = ORIGINAL.get() {
+            unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, original) };
         }
+        TAKEN.store(false, Ordering::SeqCst);
     }
 
     // MARK: - Resize (SIGWINCH)
@@ -158,7 +197,7 @@ impl Terminal {
     }
 
     pub fn leave_alt_screen(&self) {
-        write_out("\x1b[?1049l");
+        write_out(LEAVE_ALT_SCREEN);
     }
 
     pub fn hide_cursor(&self) {
@@ -166,7 +205,7 @@ impl Terminal {
     }
 
     pub fn show_cursor(&self) {
-        write_out("\x1b[?25h");
+        write_out(SHOW_CURSOR);
     }
 
     /// Ask the terminal to report key combos that have no classic byte encoding
@@ -194,13 +233,14 @@ impl Terminal {
     /// modifyOtherKeys) so the shell gets the terminal back in its default
     /// keyboard mode.
     pub fn disable_enhanced_keys(&self) {
-        write_out("\x1b[<u\x1b[>4;0m");
+        write_out(DISABLE_ENHANCED_KEYS);
     }
 
     /// Hand the terminal to an external full-screen program (e.g. a file
     /// editor): restore cooked mode and the main screen and stop intercepting
     /// resizes, so the program has full control. Pair with `resume()`.
     pub fn suspend(&self) {
+        self.ignore_interrupts();
         self.stop_observing_resize();
         self.disable_enhanced_keys();
         self.show_cursor();
@@ -217,6 +257,27 @@ impl Terminal {
         self.hide_cursor();
         self.enable_enhanced_keys();
         self.observe_resize();
+        self.stop_ignoring_interrupts();
+    }
+
+    /// Survive Ctrl+C and Ctrl+\ while another program has the terminal. It
+    /// shares our process group, so the keys that stop it signal us as well. An
+    /// empty handler rather than `SIG_IGN`: a handler is reset in the program
+    /// being launched, while `SIG_IGN` would be inherited by it.
+    fn ignore_interrupts(&self) {
+        unsafe {
+            for signal in [libc::SIGINT, libc::SIGQUIT] {
+                libc::signal(signal, handle_interrupt as *const () as usize);
+            }
+        }
+    }
+
+    fn stop_ignoring_interrupts(&self) {
+        unsafe {
+            for signal in [libc::SIGINT, libc::SIGQUIT] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+        }
     }
 
     pub fn update_size(&mut self) {
@@ -281,11 +342,20 @@ impl Terminal {
             return Key::Eof; // stdin closed
         }
         if n < 0 {
-            // Interrupted (e.g. SIGWINCH) or a transient error.
-            if TERMINAL_RESIZED.swap(false, Ordering::SeqCst) {
+            let error = std::io::Error::last_os_error().raw_os_error();
+            if self.consume_resize() {
                 return Key::Resize;
             }
-            return Key::Unknown;
+            return match error {
+                Some(libc::EINTR) => Key::Unknown,
+                // A program we ran left the input non-blocking.
+                Some(libc::EAGAIN) => {
+                    self.input_ready(-1);
+                    Key::Unknown
+                }
+                // The terminal is gone (EIO on Linux); trying again would spin.
+                _ => Key::Eof,
+            };
         }
         match b {
             0x00 => Key::Ctrl('2'), // NUL: Ctrl-2 (also Ctrl-Space) classically

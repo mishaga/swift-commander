@@ -54,7 +54,7 @@ fn marked_set_keeps_its_names() {
 #[test]
 fn marked_set_never_overwrites() {
     let dir = TempDir::new();
-    dir.file("b", "");
+    dir.symlink("nowhere", "b"); // broken, but there
     let mut d = dialog(&["a", "b"], &dir.path());
     assert!(matches!(d.handle(Key::Enter), CopyOutcome::Stay));
     assert_eq!(d.error.as_deref(), Some("\"b\" already exists"));

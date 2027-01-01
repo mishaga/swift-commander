@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
@@ -54,6 +55,15 @@ impl Session {
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
             .stderr(slave);
+        // Make it the controlling terminal, as it is in real life: without one
+        // Ctrl+C signals nobody, and /dev/tty is not there to ask a password on.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0);
+                Ok(())
+            });
+        }
         let child = command.spawn().unwrap();
         drop(command); // closes our copies of the slave side
         let mut session = Session {
@@ -260,6 +270,9 @@ impl Drop for Session {
             assert!(self.wait_for_exit().success());
         }
         let _ = self.child.kill();
+        // An exiting session leader waits for its output to be read, which nobody
+        // is going to do; closing the terminal releases it.
+        self.master = File::open("/dev/null").unwrap();
         let _ = self.child.wait();
     }
 }

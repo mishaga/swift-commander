@@ -31,7 +31,7 @@ fn file_source_reads_in_chunks() {
 #[test]
 fn file_source_survives_unreadable_files() {
     let dir = TempDir::new();
-    assert!(FileByteSource::new(&dir.join("none")).is_none());
+    assert!(FileByteSource::new(&dir.join("none")).is_err());
     // A directory opens, but reading it is an error.
     assert!(FileByteSource::new(&dir.path()).unwrap().read(3).is_empty());
 }
@@ -44,9 +44,9 @@ fn control_characters_are_made_printable() {
 
 #[test]
 fn bytes_that_are_not_utf8_are_shown_as_latin1() {
-    let source = DataByteSource::new(vec![0xE9, b'!']);
+    let source = DataByteSource::new(vec![0xE9, b'!', 0x9B]);
     let mut v = FileViewer::new(String::new(), Box::new(source), false);
-    assert_eq!(shown(&mut v), ["é!"]);
+    assert_eq!(shown(&mut v), ["é!."]);
 }
 
 #[test]
@@ -150,6 +150,8 @@ fn sideways_scrolling_stops_at_the_longest_line() {
 fn search_goes_both_ways_ignoring_case() {
     let mut v = viewer("Foo\nbar\nfoo\nbar\nFOO\n\n\n", false);
     assert!(v.find_forward("foo", VIEWPORT, COLS));
+    assert_eq!(v.top, 0); // the first line counts too
+    assert!(v.find_forward("foo", VIEWPORT, COLS));
     assert_eq!(v.top, 2);
     assert!(v.find_forward("foo", VIEWPORT, COLS));
     assert_eq!(v.top, 4);
@@ -189,4 +191,29 @@ fn hit_is_scrolled_into_view_down_a_wrapped_line() {
     let rows = v.rows(VIEWPORT, COLS);
     assert_eq!(rows[2].hit, Some((0, 6)));
     assert_eq!(rows[0].hit, None);
+}
+
+#[test]
+fn search_goes_on_where_the_screen_cannot_follow() {
+    let mut v = viewer("1\n2\n3\nx x\nx", false);
+    let mut hits = Vec::new();
+    while v.find_forward("x", VIEWPORT, COLS) {
+        v.prepare(VIEWPORT, COLS);
+        assert_eq!(v.top, 2); // the last screenful
+        let hit = v.match_hit.unwrap();
+        hits.push((hit.line, hit.start));
+    }
+    assert_eq!(hits, [(3, 0), (3, 2), (4, 0)]);
+    while v.find_backward("x", VIEWPORT, COLS) {
+        v.prepare(VIEWPORT, COLS);
+        let hit = v.match_hit.unwrap();
+        hits.push((hit.line, hit.start));
+    }
+    assert_eq!(hits[3..], [(3, 2), (3, 0)]);
+
+    // Once the hit is off the screen, the search starts from what is shown.
+    v.scroll_to_top();
+    v.find_forward("3", VIEWPORT, COLS);
+    v.find_forward("x", VIEWPORT, COLS);
+    assert_eq!(v.match_hit.map(|h| (h.line, h.start)), Some((3, 0)));
 }

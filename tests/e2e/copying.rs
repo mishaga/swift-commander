@@ -187,3 +187,42 @@ fn entries_are_moved_and_extracted_across_filesystems() {
     sc.expect_status("Extracted to dir", GREEN);
     assert_eq!(read("dir/link"), "dir/inner");
 }
+
+#[test]
+fn broken_link_in_the_way_is_neither_followed_nor_replaced() {
+    let world = World::new(&["a"]);
+    world.dir.symlink("../home/outside", "right/a");
+    let mut sc = world.start_two_panels();
+    sc.select("a");
+    for key in [F5, F6] {
+        sc.press_all(&[key, ENTER]);
+        sc.expect("! Target already exists");
+        sc.press(ESC);
+    }
+    assert!(world.exists("left/a") && world.exists("right/a"));
+    assert!(!world.exists("home/outside"));
+}
+
+#[test]
+fn pipes_are_refused() {
+    let world = World::new(&[]);
+    world.tool("mkfifo", &["pipe"]);
+    let mut sc = world.start_two_panels();
+    sc.select("pipe");
+    sc.press(F3);
+    sc.expect_status("Cannot view pipe: not a regular file", RED);
+    sc.press_all(&[F5, ENTER]);
+    sc.expect_status("Copy failed: pipe is not a regular file", RED);
+}
+
+#[test]
+fn entries_copied_before_a_cancel_are_shown() {
+    let world = World::new(&["a"]);
+    world.dir.file("left/big", vec![1u8; 32 << 20]);
+    let mut sc = world.start_two_panels();
+    sc.press_all(&["*", F5]);
+    sc.press("\r\r");
+    sc.expect_status("Copy cancelled", YELLOW);
+    assert!(world.exists("right/a") && !world.exists("right/big"));
+    sc.expect_right(" a ");
+}

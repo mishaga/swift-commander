@@ -1,7 +1,7 @@
 use std::os::unix::fs::PermissionsExt;
 
 use super::*;
-use crate::test_support::TempDir;
+use crate::test_support::{TempDir, is_root, tool};
 
 fn job(dir: &TempDir, pairs: &[(&str, &str)], is_move: bool) -> CopyJob {
     let pairs: Vec<_> = pairs
@@ -23,7 +23,15 @@ fn copies_a_tree_with_modes_and_links() {
     dir.file("src/sub/a", "hello");
     dir.file("src/b", "!");
     dir.symlink("nowhere", "src/link");
-    dir.chmod("src/b", 0o440); // read-only, so it can only be stamped afterwards
+    // Read-only, so they can only be stamped afterwards.
+    dir.chmod("src/b", 0o440);
+    dir.chmod("src/sub", 0o500);
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    for name in ["src/b", "src/sub"] {
+        let times = fs::FileTimes::new().set_modified(old);
+        let file = File::open(dir.join(name)).unwrap();
+        file.set_times(times).unwrap();
+    }
 
     let mut j = job(&dir, &[("src", "dst")], false);
     assert_eq!((j.total_bytes, j.root_count()), (6, 1));
@@ -36,11 +44,14 @@ fn copies_a_tree_with_modes_and_links() {
         fs::read_link(dir.join("dst/link")).unwrap().to_str(),
         Some("nowhere")
     );
-    let mode = fs::metadata(dir.join("dst/b"))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o440);
+    for (name, mode) in [("dst/b", 0o440), ("dst/sub", 0o500)] {
+        let meta = fs::metadata(dir.join(name)).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, mode, "{name}");
+        assert_eq!(meta.modified().unwrap(), old, "{name}");
+    }
+    for name in ["src/sub", "dst/sub"] {
+        dir.chmod(name, 0o700); // so that they can be removed
+    }
     assert!(fs_util::exists(&dir.join("src")));
 }
 
@@ -101,11 +112,7 @@ fn cancel_removes_only_the_unfinished_destination() {
     let dir = TempDir::new();
     dir.file("a", "done");
     dir.file("b", vec![0u8; 1000]);
-    let mut j = job(
-        &dir,
-        &[("a", "to-a"), ("gone", "to-gone"), ("b", "to-b")],
-        false,
-    );
+    let mut j = job(&dir, &[("a", "to-a"), ("b", "to-b")], false);
     while j.copied_bytes < 100 {
         j.pump(50);
     }
@@ -123,7 +130,10 @@ fn vanished_source_fails_the_job() {
     let mut j = job(&dir, &[("a", "b")], false);
     fs::remove_file(dir.join("a")).unwrap();
     run(&mut j);
-    assert_eq!(j.error.as_deref(), Some("cannot copy b"));
+    assert_eq!(
+        j.error.as_deref(),
+        Some("cannot copy b: No such file or directory")
+    );
     assert!(!fs_util::exists(&dir.join("b")));
 }
 
@@ -134,7 +144,10 @@ fn directory_that_cannot_be_created_fails_the_job() {
     dir.file("file", "");
     let mut j = job(&dir, &[("src", "file/dst")], false);
     run(&mut j);
-    assert_eq!(j.error.as_deref(), Some("cannot create dst"));
+    assert_eq!(
+        j.error.as_deref(),
+        Some("cannot create dst: Not a directory")
+    );
 }
 
 #[test]
@@ -161,4 +174,67 @@ fn empty_job_has_no_name_and_finishes_at_once() {
     run(&mut j);
     assert_eq!(j.error, None);
     j.cancel(); // nothing was written, so nothing is removed
+}
+
+#[test]
+fn unreadable_entry_fails_the_job_before_it_writes() {
+    let dir = TempDir::new();
+    dir.file("src/a", "1");
+    tool(&dir.join("src"), "mkfifo", &["pipe"]);
+    dir.file("locked/closed/a", "1");
+    dir.chmod("locked/closed", 0);
+
+    let mut cases = vec![
+        ("gone", "cannot read gone: No such file or directory"),
+        ("src", "pipe is not a regular file"),
+    ];
+    if !is_root() {
+        cases.push(("locked", "cannot read closed: Permission denied"));
+    }
+    for (source, problem) in cases {
+        let mut j = job(&dir, &[("src/a", "first"), (source, "dst")], true);
+        run(&mut j);
+        assert_eq!(j.error.as_deref(), Some(problem));
+        assert!(fs_util::exists(&dir.join("src/a")), "nothing is moved");
+        assert!(!fs_util::exists(&dir.join("first")) && !fs_util::exists(&dir.join("dst")));
+    }
+    dir.chmod("locked/closed", 0o700);
+}
+
+#[test]
+fn taken_destination_is_neither_overwritten_nor_removed() {
+    let dir = TempDir::new();
+    dir.file("file", "new");
+    dir.dir("tree");
+    dir.symlink("nowhere", "link");
+    dir.symlink("outside", "dangling");
+    dir.file("taken", "old");
+    for source in ["file", "tree", "link"] {
+        for dest in ["taken", "dangling"] {
+            let mut j = job(&dir, &[(source, dest)], false);
+            run(&mut j);
+            let problem = j.error.unwrap();
+            assert!(problem.ends_with(&format!("{dest}: File exists")));
+        }
+    }
+    assert_eq!(fs::read_to_string(dir.join("taken")).unwrap(), "old");
+    assert!(fs_util::entry_exists(&dir.join("dangling")));
+    assert!(!fs_util::exists(&dir.join("outside")));
+}
+
+/// macOS filesystems do not allow such names.
+#[cfg(target_os = "linux")]
+#[test]
+fn names_that_are_not_utf8_are_copied() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let dir = TempDir::new();
+    let name = Path::new(OsStr::from_bytes(b"\xef\xf0.txt"));
+    let source = dir.dir("src");
+    fs::write(Path::new(&source).join(name), "data").unwrap();
+    let mut j = job(&dir, &[("src", "dst")], true);
+    run(&mut j);
+    assert_eq!(j.error, None);
+    let copy = Path::new(&dir.join("dst")).join(name);
+    assert_eq!(fs::read_to_string(copy).unwrap(), "data");
 }

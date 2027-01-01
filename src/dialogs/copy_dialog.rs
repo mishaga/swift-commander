@@ -163,7 +163,7 @@ impl CopyDialog {
             // Entries keep their own names; refuse if any would land on
             // something that already exists (nothing is ever overwritten).
             for item in &self.items {
-                if fs_util::exists(&paths::join(&self.dest_dir, &item.name)) {
+                if fs_util::entry_exists(&paths::join(&self.dest_dir, &item.name)) {
                     self.error = Some(format!("\"{}\" already exists", item.name));
                     return CopyOutcome::Stay;
                 }
@@ -180,12 +180,16 @@ impl CopyDialog {
             return CopyOutcome::Confirm(requests);
         }
         let name = self.field.text();
-        if let Some(problem) = file_name::validation_error(&name, &self.dest_dir) {
+        let item = &self.items[0];
+        let problem = match self.mode {
+            CopyMode::Move => file_name::rename_error(&item.source, &name, &self.dest_dir),
+            _ => file_name::validation_error(&name, &self.dest_dir),
+        };
+        if let Some(problem) = problem {
             self.error = Some(problem);
             self.focus = CopyFocus::Field;
             return CopyOutcome::Stay;
         }
-        let item = &self.items[0];
         CopyOutcome::Confirm(vec![CopyRequest {
             source: item.source.clone(),
             dest: paths::join(&self.dest_dir, &name),

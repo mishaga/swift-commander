@@ -46,11 +46,11 @@ pub enum InfoOutcome {
     Stay,
     /// Close, discard changes.
     Cancel,
-    /// `owner` / `group` are `Some` only when they were changed.
+    /// `perm` / `owner` / `group` are `Some` only when they were changed.
     Confirm {
         old_path: String,
         new_name: String,
-        perm: u32,
+        perm: Option<u32>,
         owner: Option<String>,
         group: Option<String>,
     },
@@ -198,7 +198,8 @@ impl InfoDialog {
         // Only validate when the name actually changed: validating the unchanged
         // name would trip the "already exists" check against the entry itself.
         if new_name != self.original_name
-            && let Some(problem) = file_name::validation_error(&new_name, &self.directory)
+            && let Some(problem) =
+                file_name::rename_error(&self.original_path(), &new_name, &self.directory)
         {
             self.error = Some(problem);
             self.focus = InfoFocus::Name;
@@ -207,7 +208,7 @@ impl InfoDialog {
         InfoOutcome::Confirm {
             old_path: self.original_path(),
             new_name,
-            perm: self.perms.perm,
+            perm: self.perms.changed(),
             owner: self.owner_group.changed_owner(),
             group: self.owner_group.changed_group(),
         }

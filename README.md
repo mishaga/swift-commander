@@ -82,7 +82,8 @@ The binaries are ad-hoc signed, not notarized with an Apple Developer ID.
   Reading is delegated to system tools rather than to a bundled decompressor:
   `unzip` for ZIP and `tar` for everything else. `.rar` and `.7z` need a
   libarchive-backed `tar` — which is what macOS ships; on Linux install
-  `bsdtar` (Debian/Ubuntu: `libarchive-tools`). When no tool can read a format,
+  `bsdtar` (Debian/Ubuntu: `libarchive-tools`). Password-protected files are
+  refused. When no tool can read a format,
   `Enter` says so in the status bar instead of doing nothing.
 - Directories are listed before files; both groups are sorted by name.
 - Multi-selection: `Space` (or `Insert`, or `Shift+↓`) marks the entry under
@@ -92,6 +93,8 @@ The binaries are ad-hoc signed, not notarized with an Apple Developer ID.
   copy, `F6` move and `F8` delete act on the whole marked set (each entry keeps
   its own name); with nothing marked they act on the cursor entry as usual.
   Marks are cleared by navigating away.
+- Copying keeps permissions and timestamps, and never overwrites anything. If
+  some entry cannot be read, or is a pipe, socket or device, nothing is copied.
 - A status bar at the bottom.
 - Mostly relies on the terminal's own colour scheme — layout uses only
   reverse/bold/underline attributes, so it inherits your background and text
@@ -161,7 +164,9 @@ A few commands are special-cased: `touch` and `mkdir` need no terminal, so
 they run in place (no suspend, no extra Enter) and the cursor moves to the
 created entry; `cd` would change nothing in a subshell, so instead the active
 panel navigates to the directory (`~` is expanded, relative paths resolve
-against the panel, and a bare `cd` goes home).
+against the panel, and a bare `cd` goes home). `cd dir && make` and the like go
+to the shell as a whole and leave the panel where it is; so do `mkdir dir && …`
+and `touch file; …`, which get the terminal like any other command.
 
 ### File viewer (F3)
 
@@ -179,7 +184,7 @@ instead.
 | `Home` / `End`  | Jump to the start / end of the file                 |
 | `←` / `→`       | Scroll sideways through long lines (when not wrapped) |
 | `W`             | Toggle line wrapping                                |
-| `F7`            | Search — jump to next / previous match              |
+| `F7`            | Search — repeat to jump to the next / previous match |
 | `F1`            | Show the file-viewer help                           |
 | `F10` / `Esc`   | Close the viewer and return to the panels           |
 

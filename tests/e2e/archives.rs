@@ -123,7 +123,8 @@ fn tools_are_found_without_a_path_variable() {
 
 #[test]
 fn unusual_unzip_listings_are_tolerated() {
-    let world = World::new(&["empty.zip", "odd.zip"]);
+    let world = World::new(&["odd.zip"]);
+    world.dir.file("left/empty.zip", "garbage"); // for the other tools
     world.program(
         "unzip",
         "case \"$2\" in *empty.zip) echo nothing; exit 0;; esac
@@ -146,4 +147,35 @@ END",
     sc.expect_left("good.txt");
     sc.expect_left("unsized");
     sc.expect_gone("files");
+}
+
+#[test]
+fn encrypted_member_is_refused_instead_of_asking() {
+    let world = World::new(&[]);
+    world.dir.file("left/secret", "x");
+    world.tool("zip", &["-q", "-P", "pw", "x.zip", "secret"]);
+    let mut sc = world.start_two_panels();
+    sc.select("x.zip");
+    sc.press_all(&[ENTER, DOWN, F3]);
+    sc.expect_status("secret is password-protected", RED);
+    sc.press_all(&[F5, ENTER]);
+    sc.expect_status("Extract failed: secret is password-protected", RED);
+}
+
+#[test]
+fn cyrillic_names_in_a_zip_are_shown_and_extracted() {
+    let world = World::new(&[]);
+    world.dir.file("left/привет.txt", "x");
+    world.tool("zip", &["-q", "x.zip", "привет.txt"]);
+    let mut command = world.command();
+    command.env("LANG", "C.UTF-8").env("LC_ALL", "C.UTF-8");
+    let mut sc = Session::start(command, ROWS, COLS);
+    sc.select("x.zip");
+    sc.press(ENTER);
+    sc.expect_left("привет.txt");
+    sc.press_all(&[TAB, DOWN]);
+    sc.command("mkdir out");
+    sc.command("cd out");
+    sc.press_all(&[TAB, DOWN, F5, ENTER]);
+    sc.expect_status("Extracted to привет.txt", GREEN);
 }

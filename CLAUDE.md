@@ -40,6 +40,8 @@ Two layers, with no dev-dependencies:
 
 Things to know before changing them:
 
+- The app gets the pseudo-terminal as its controlling terminal, so Ctrl+C and `/dev/tty`
+  work as in real life.
 - `Session::press` returns once the key's effect is fully drawn: it sends SIGWINCH and
   waits for the *next* frame to start. Never add sleeps; use `expect*` / `wait_until`.
 - `Screen` fails a test when a frame leaves a cell unpainted or prints past the edge, so
@@ -99,12 +101,26 @@ extraction to a temp dir) instead of taking any decompression dependency.
 Which tool is decided once, when the archive is opened, by `Kind::of` on the *suffix*
 (sniffing content would mean opening every file the cursor lands on) and then by probing:
 the first candidate program that is installed **and** whose listing succeeds wins. `unzip`
-handles `.zip`; `tar` handles the tar family; `.rar` / `.7z` need a libarchive-backed tar,
+handles `.zip`, with `bsdtar` taking over when the listing has garbled names (the `unzip`
+of macOS destroys non-ASCII ones); `tar` handles the tar family; `.rar` / `.7z` need a libarchive-backed tar,
 which is what macOS ships as `tar` and Linux usually installs as `bsdtar` — hence the
 candidate lists in `Kind::backends`, and `Kind::required` for the "install X" notice when
 nothing can read the file. Failing to open reports through `OpenFailure`, which
 `Panel::enter` turns into a status-bar message (`NotArchive` stays silent — Enter on an
 ordinary file is not an open-the-archive gesture).
+
+Archives are untrusted input, and four rules keep the tools in check:
+
+- **Member names go to a tool only through `ArchiveReader::pattern`.** `unzip` and
+  libarchive match them as globs (`a[1].txt` would find `a1.txt`), GNU tar literally, so
+  the escaping depends on the tool. tar also gets `--` in front of them: a member may be
+  called `--to-command=…`, which GNU tar would run.
+- **Tools run in a session of their own** (`setsid` in `run`): they ask for passwords on
+  `/dev/tty`, not on stdin, and would hang the UI waiting for an answer.
+- **The exit status counts** as well as what materialised: a member with a bad checksum is
+  written out all the same. `unzip` status 1 is only a warning. A failed extraction leaves
+  nothing behind.
+- **Names are printed escaped** by both tars (`\\`, `\320`); `unescape` undoes that.
 
 Three things about tar shape the code and are easy to regress:
 
@@ -138,7 +154,9 @@ helpers (`fit`, `fit_tail`, `pad`, `rjust`) operate on visible text only. Always
 **first** and wrap colour/attribute escapes **around** the already-sized string — never
 inject escapes before measuring. Dialog body lines must each be exactly `inner_w` visible
 columns; lines that contain styling (text fields, the perms strip, owner/group segments)
-are padded by hand to compensate.
+are padded by hand to compensate. These helpers also replace control characters, because a
+file name may contain an escape sequence: never print a name that has not gone through one
+of them (or `text::printable`).
 
 ### Lazy file handling
 
@@ -148,7 +166,14 @@ are padded by hand to compensate.
   viewport needs.
 - `CopyJob` ([src/dialogs/copy_job.rs](src/dialogs/copy_job.rs)) scans the source tree
   up front into a flat op list (so total bytes are known) then copies in bounded slices
-  driven by the run loop, allowing a progress bar and a cancel key mid-copy.
+  driven by the run loop, allowing a progress bar and a cancel key mid-copy. It never skips
+  and never overwrites: an entry that cannot be read (or is a pipe or a device) fails the
+  job before anything is written, since a move would then delete it, and destinations are
+  created exclusively. Paths inside it are `PathBuf`s, as names need not be UTF-8.
+  Directory modes and timestamps are applied last (`Op::StampDir`).
+
+Whether a name is free is a question for `fs_util::entry_exists`, not `exists`: the latter
+follows symlinks, so a broken one looks like a free name and gets written through.
 
 ### Cross-platform & terminal
 
@@ -163,6 +188,8 @@ instead of being deferred to the next keypress.
 process group — the terminal's foreground group — so a full-screen editor can drive
 the terminal directly. (Do not add `process_group()`: the child would be stopped by
 SIGTTIN/SIGTTOU the instant it touched the terminal, and we would hang in the wait.)
+Sharing the group means Ctrl+C in the child signals us too, so `Terminal::suspend` installs
+an empty SIGINT/SIGQUIT handler — not `SIG_IGN`, which the child would inherit.
 
 ### Settings
 

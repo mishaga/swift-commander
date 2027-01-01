@@ -2,7 +2,7 @@
 //! editing keys, and renders itself as a fixed-width strip. Shared by dialogs.
 
 use crate::terminal::Key;
-use crate::utils::style;
+use crate::utils::{style, text};
 
 pub struct TextField {
     characters: Vec<char>,
@@ -77,7 +77,10 @@ impl TextField {
         };
         let mut out = String::new();
         for p in start..(start + width) {
-            let ch = self.characters.get(p).copied().unwrap_or(' ');
+            let ch = self
+                .characters
+                .get(p)
+                .map_or(' ', |&ch| text::printable(ch));
             if focused && p == self.caret {
                 out.push_str(style::REVERSE);
             } else {

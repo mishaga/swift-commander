@@ -1,13 +1,23 @@
 //! String helpers for fixed-width terminal layout. Widths are measured in
 //! `char` count, which is correct for the typical ASCII / single-width content
 //! shown here.
+//!
+//! Everything shown passes through these helpers, so they are also where control
+//! characters are stopped: a file name may contain any of them, and an escape
+//! sequence in one would otherwise be obeyed by the terminal.
+
+/// `ch`, or a stand-in of the same width if it is a control character (C1 ones
+/// included: U+009B starts an escape sequence just like `ESC [`).
+pub fn printable(ch: char) -> char {
+    if ch.is_control() { '?' } else { ch }
+}
 
 /// Pad with trailing spaces, or truncate with a trailing `~`, to exactly `width`.
 pub fn fit(s: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
     }
-    let chars: Vec<char> = s.chars().collect();
+    let chars: Vec<char> = s.chars().map(printable).collect();
     if chars.len() > width {
         if width == 1 {
             return "~".to_string();
@@ -16,7 +26,7 @@ pub fn fit(s: &str, width: usize) -> String {
         out.push('~');
         return out;
     }
-    let mut out = s.to_string();
+    let mut out: String = chars.iter().collect();
     out.push_str(&" ".repeat(width - chars.len()));
     out
 }
@@ -28,9 +38,9 @@ pub fn fit_tail(s: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
     }
-    let chars: Vec<char> = s.chars().collect();
+    let chars: Vec<char> = s.chars().map(printable).collect();
     if chars.len() <= width {
-        let mut out = s.to_string();
+        let mut out: String = chars.iter().collect();
         out.push_str(&" ".repeat(width - chars.len()));
         return out;
     }
@@ -55,12 +65,12 @@ pub fn rjust(s: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
     }
-    let chars: Vec<char> = s.chars().collect();
+    let chars: Vec<char> = s.chars().map(printable).collect();
     if chars.len() >= width {
         return chars[chars.len() - width..].iter().collect();
     }
     let mut out = " ".repeat(width - chars.len());
-    out.push_str(s);
+    out.extend(&chars);
     out
 }
 

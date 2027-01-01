@@ -16,12 +16,22 @@ const LETTERS: [char; 9] = ['r', 'w', 'x', 'r', 'w', 'x', 'r', 'w', 'x'];
 pub struct PermissionsEditor {
     /// Full permission value; only the low nine bits are editable here.
     pub perm: u32,
+    original: u32,
     pub caret: usize,
 }
 
 impl PermissionsEditor {
     pub fn new(perm: u32) -> PermissionsEditor {
-        PermissionsEditor { perm, caret: 0 }
+        PermissionsEditor {
+            perm,
+            original: perm,
+            caret: 0,
+        }
+    }
+
+    /// The new mode, or `None` when it was left as it was.
+    pub fn changed(&self) -> Option<u32> {
+        (self.perm != self.original).then_some(self.perm)
     }
 
     /// Octal mode including any special bits, e.g. `0755`.

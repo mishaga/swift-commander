@@ -12,24 +12,45 @@
 //! this type). A cancelled or failed job leaves the sources untouched and
 //! removes only the partially-written destination — destinations already
 //! completed stay in place.
+//!
+//! Nothing is skipped and nothing is overwritten. An entry that cannot be read
+//! or copied (a pipe, a device) fails the job before it writes anything, because
+//! a move would go on to delete it; and every destination is created exclusively,
+//! because a name that was free when the dialog checked may be taken by now.
 
-use std::fs::{self, File, Permissions};
-use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 
 use crate::utils::{fs_util, paths};
 
 enum Op {
-    MakeDir { dst: String },
-    Symlink { target: String, dst: String },
-    CopyFile { src: String, dst: String, perm: u32 },
+    MakeDir {
+        dst: PathBuf,
+    },
+    Symlink {
+        target: PathBuf,
+        dst: PathBuf,
+    },
+    CopyFile {
+        src: PathBuf,
+        dst: PathBuf,
+        meta: Metadata,
+    },
+    /// Give a directory its mode and timestamps. Done after everything else in
+    /// the tree: writing into a directory changes its mtime, and a read-only one
+    /// cannot be written into, nor removed again if the job fails.
+    StampDir {
+        dst: PathBuf,
+        meta: Metadata,
+    },
 }
 
 const CHUNK_SIZE: usize = 256 * 1024;
 
 /// One top-level entry being copied: where it comes from, where it lands, and
-/// where its operations start in `ops` (so cancel / failure can tell which
-/// destination is the partially-written one).
+/// where its operations start in `ops`.
 struct Root {
     source: String,
     dest: String,
@@ -52,10 +73,12 @@ pub struct CopyJob {
     op_index: usize,
     input: Option<File>,
     output: Option<File>,
-    // Destination + permissions of the file currently being streamed; the
-    // permissions are applied only after it is fully written (see pump).
-    current_dst: Option<String>,
-    current_perm: u32,
+    /// Metadata of the file currently being streamed, applied to the copy only
+    /// after it is fully written.
+    current_meta: Option<Metadata>,
+    /// The destination of the root being copied, once this job has created it —
+    /// so what was there before, or appeared meanwhile, is never removed.
+    partial: Option<String>,
 }
 
 impl CopyJob {
@@ -76,8 +99,8 @@ impl CopyJob {
             op_index: 0,
             input: None,
             output: None,
-            current_dst: None,
-            current_perm: 0o644,
+            current_meta: None,
+            partial: None,
         };
         for (source, dest) in pairs {
             job.roots.push(Root {
@@ -85,7 +108,13 @@ impl CopyJob {
                 dest: dest.clone(),
                 first_op: job.ops.len(),
             });
-            job.scan(source, dest);
+            let mut stamps = Vec::new();
+            if let Err(problem) = job.scan(Path::new(source), Path::new(dest), &mut stamps) {
+                job.error = Some(problem);
+                job.is_finished = true;
+                break;
+            }
+            job.ops.append(&mut stamps);
         }
         job
     }
@@ -114,43 +143,32 @@ impl CopyJob {
 
     // MARK: - Scanning
 
-    fn scan(&mut self, src: &str, dst: &str) {
+    /// Queue the operations that copy `src`; `stamps` collects those to run once
+    /// the whole tree is written, children before their parents.
+    fn scan(&mut self, src: &Path, dst: &Path, stamps: &mut Vec<Op>) -> Result<(), String> {
+        let unreadable = |e: io::Error| format!("cannot read {}", explain(src, &e));
+        let dst = dst.to_path_buf();
         // symlink_metadata does not follow symlinks, so links are detectable.
-        let Ok(meta) = fs::symlink_metadata(src) else {
-            return;
-        };
+        let meta = fs::symlink_metadata(src).map_err(unreadable)?;
 
-        if meta.file_type().is_symlink() {
-            if let Ok(target) = fs::read_link(src) {
-                self.ops.push(Op::Symlink {
-                    target: target.to_string_lossy().into_owned(),
-                    dst: dst.to_string(),
-                });
-            }
+        if meta.is_symlink() {
+            let target = fs::read_link(src).map_err(unreadable)?;
+            self.ops.push(Op::Symlink { target, dst });
         } else if meta.is_dir() {
-            self.ops.push(Op::MakeDir {
-                dst: dst.to_string(),
-            });
-            let mut children: Vec<String> = fs::read_dir(src)
-                .map(|entries| {
-                    entries
-                        .flatten()
-                        .map(|e| e.file_name().to_string_lossy().into_owned())
-                        .collect()
-                })
-                .unwrap_or_default();
-            children.sort();
-            for child in children {
-                self.scan(&paths::join(src, &child), &paths::join(dst, &child));
+            self.ops.push(Op::MakeDir { dst: dst.clone() });
+            for child in fs_util::children(src).map_err(unreadable)? {
+                let name = child.file_name().unwrap_or_default();
+                self.scan(&child, &dst.join(name), stamps)?;
             }
-        } else {
-            self.ops.push(Op::CopyFile {
-                src: src.to_string(),
-                dst: dst.to_string(),
-                perm: meta.mode() & 0o7777,
-            });
+            stamps.push(Op::StampDir { dst, meta });
+        } else if meta.is_file() {
             self.total_bytes += meta.len();
+            let src = src.to_path_buf();
+            self.ops.push(Op::CopyFile { src, dst, meta });
+        } else {
+            return Err(format!("{} is not a regular file", name_of(src)));
         }
+        Ok(())
     }
 
     // MARK: - Copying
@@ -176,14 +194,13 @@ impl CopyJob {
                     }
                 };
                 if read == 0 {
-                    self.close_streams();
                     // The file is fully written; now stamp the source's real
                     // permissions (which may be read-only).
-                    if let Some(dst) = self.current_dst.take() {
-                        let _ =
-                            fs::set_permissions(&dst, Permissions::from_mode(self.current_perm));
+                    if let (Some(out), Some(meta)) = (&self.output, self.current_meta.take()) {
+                        fs_util::stamp(out, &meta);
                     }
-                    self.op_index += 1;
+                    self.close_streams();
+                    self.advance();
                 } else {
                     if self
                         .output
@@ -205,44 +222,56 @@ impl CopyJob {
                 self.finish();
                 return;
             }
-            match &self.ops[self.op_index] {
-                Op::MakeDir { dst } => {
-                    let dst = dst.clone();
-                    if fs::create_dir_all(&dst).is_err() {
-                        self.fail(&format!("cannot create {}", paths::last_component(&dst)));
-                        return;
+            let started = match &self.ops[self.op_index] {
+                Op::MakeDir { dst } => fs_util::create_private_dir(dst)
+                    .map_err(|e| format!("cannot create {}", explain(dst, &e))),
+                Op::Symlink { target, dst } => std::os::unix::fs::symlink(target, dst)
+                    .map_err(|e| format!("cannot create {}", explain(dst, &e))),
+                Op::StampDir { dst, meta } => {
+                    if let Ok(directory) = File::open(dst) {
+                        fs_util::stamp(&directory, meta);
                     }
-                    self.op_index += 1;
+                    Ok(())
                 }
-                Op::Symlink { target, dst } => {
-                    let _ = std::os::unix::fs::symlink(target, dst);
-                    self.op_index += 1;
-                }
-                Op::CopyFile { src, dst, perm } => {
-                    let (src, dst, perm) = (src.clone(), dst.clone(), *perm);
-                    self.current_name = paths::last_component(&dst);
-                    // Create the file WRITABLE so it can be streamed into; a
-                    // read-only source mode would otherwise make the destination
-                    // impossible to open for writing. Real permissions are
-                    // applied once the file is fully copied.
-                    let output = File::create(&dst);
-                    let input = File::open(&src);
-                    match (input, output) {
-                        (Ok(input), Ok(output)) => {
+                Op::CopyFile { src, dst, meta } => {
+                    self.current_name = name_of(dst);
+                    match open_pair(src, dst) {
+                        Ok((input, output)) => {
                             self.input = Some(input);
                             self.output = Some(output);
-                            self.current_dst = Some(dst);
-                            self.current_perm = perm;
+                            self.current_meta = Some(meta.clone());
+                            Ok(())
                         }
-                        _ => {
-                            let name = self.current_name.clone();
-                            self.fail(&format!("cannot copy {name}"));
-                            return;
-                        }
+                        Err(e) => Err(format!("cannot copy {}", explain(dst, &e))),
                     }
-                    // The next loop iteration starts streaming this file's bytes.
                 }
+            };
+            if let Err(problem) = started {
+                self.fail(&problem);
+                return;
             }
+            if let Ok(i) = self.root_at(self.op_index) {
+                self.partial = Some(self.roots[i].dest.clone());
+            }
+            // A file is done only when its bytes are: the next iterations stream
+            // them.
+            if self.input.is_none() {
+                self.advance();
+            }
+        }
+    }
+
+    /// The root whose first operation is `op`, if there is one.
+    fn root_at(&self, op: usize) -> Result<usize, usize> {
+        self.roots.binary_search_by_key(&op, |root| root.first_op)
+    }
+
+    /// Step to the next operation. Past the last one of a root, its destination
+    /// is complete and stays whatever happens next.
+    fn advance(&mut self) {
+        self.op_index += 1;
+        if self.op_index == self.ops.len() || self.root_at(self.op_index).is_ok() {
+            self.partial = None;
         }
     }
 
@@ -251,7 +280,7 @@ impl CopyJob {
     pub fn cancel(&mut self) {
         self.was_cancelled = true;
         self.close_streams();
-        self.remove_current_dest();
+        self.remove_partial();
         self.is_finished = true;
     }
 
@@ -280,28 +309,14 @@ impl CopyJob {
     fn fail(&mut self, message: &str) {
         self.error = Some(message.to_string());
         self.close_streams();
-        self.remove_current_dest();
+        self.remove_partial();
         self.is_finished = true;
     }
 
-    /// Remove the destination of the root the job is currently inside — the
-    /// only one that may be partially written.
-    fn remove_current_dest(&self) {
-        let mut current: Option<&str> = None;
-        for (i, root) in self.roots.iter().enumerate() {
-            let end = self
-                .roots
-                .get(i + 1)
-                .map(|next| next.first_op)
-                .unwrap_or(self.ops.len());
-            // A root that scanned to nothing (a vanished source) owns no ops
-            // and never wrote anything — skip it.
-            if root.first_op < end && root.first_op <= self.op_index {
-                current = Some(&root.dest);
-            }
-        }
-        if let Some(dest) = current {
-            let _ = fs_util::remove_item(dest);
+    /// Remove the destination being written, if the job got as far as creating it.
+    fn remove_partial(&mut self) {
+        if let Some(dest) = self.partial.take() {
+            let _ = fs_util::remove_item(&dest);
         }
     }
 
@@ -311,6 +326,27 @@ impl CopyJob {
         }
         self.input = None;
     }
+}
+
+/// Open a file and create its copy, writable whatever mode it is going to get,
+/// and until then readable by nobody else.
+fn open_pair(src: &Path, dst: &Path) -> io::Result<(File, File)> {
+    let input = File::open(src)?;
+    let output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dst)?;
+    Ok((input, output))
+}
+
+fn name_of(path: &Path) -> String {
+    paths::last_component(&fs_util::to_string(path))
+}
+
+/// The entry a problem is about, and the problem: `name: Permission denied`.
+fn explain(path: &Path, error: &io::Error) -> String {
+    format!("{}: {}", name_of(path), fs_util::message(error))
 }
 
 #[cfg(test)]

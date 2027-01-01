@@ -4,9 +4,11 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io;
 
 use crate::archive_reader::{ArchiveReader, OpenFailure};
 use crate::file_item::FileItem;
+use crate::file_viewer::{ByteSource, DataByteSource, FileByteSource};
 use crate::utils::{fs_util, paths};
 
 pub struct Panel {
@@ -210,9 +212,10 @@ impl Panel {
     /// Inside an archive it walks the archive's virtual tree, stepping back out
     /// to the real filesystem when ".." is used at the archive's root.
     ///
-    /// Returns a message for the status bar when an entry that names an archive
-    /// could not be opened — an unreadable file, or a format this system has no
-    /// tool for — so that keypress does not just look ignored.
+    /// Returns a message for the status bar when a directory cannot be read, or
+    /// an entry that names an archive could not be opened — an unreadable file,
+    /// or a format this system has no tool for — so that keypress does not just
+    /// look ignored.
     pub fn enter(&mut self) -> Option<String> {
         let item = self.selected_item()?;
         let name = item.name.clone();
@@ -262,6 +265,10 @@ impl Panel {
 
         // `is_directory` follows symlinks, so a link to a directory works too.
         if fs_util::is_directory(&resolved) {
+            // Without this a directory we may not read would look empty.
+            if let Err(e) = fs::read_dir(&resolved) {
+                return Some(format!("Cannot open {name}: {}", fs_util::message(&e)));
+            }
             self.navigate(&resolved, None);
             return None;
         }
@@ -354,39 +361,34 @@ impl Panel {
 
     // MARK: - Viewing
 
-    /// Bytes of the selected entry when it is a viewable file, or `None` for
-    /// directories, "..", symlinks-to-directories and unreadable entries.
-    pub fn selected_file_data(&self) -> Option<Vec<u8>> {
-        let item = self.selected_item()?;
+    /// Open the selected entry for the viewer: a real file to be read lazily, or
+    /// the bytes extracted from the archive. `Ok(None)` for what there is nothing
+    /// to view in — directories, symlinks to them, ".." — and a message for the
+    /// status bar for a file that cannot be read.
+    pub fn open_selected(&self) -> Result<Option<Box<dyn ByteSource>>, String> {
+        let Some(item) = self.selected_item() else {
+            return Ok(None);
+        };
         if item.name == ".." || item.is_dir {
-            return None;
+            return Ok(None);
         }
         if let Some(archive) = &self.archive {
-            return archive.read(&self.child_inner(&item.name));
+            let data = archive.read(&self.child_inner(&item.name))?;
+            return Ok(Some(Box::new(DataByteSource::new(data))));
         }
-        let path = self.selected_path()?;
-        if fs_util::is_directory(&path) || !fs_util::exists(&path) {
-            return None;
-        }
-        fs::read(&path).ok()
-    }
 
-    /// Real filesystem path of the selected entry when it is a viewable file on
-    /// disk (so it can be read lazily), or `None` for archive entries,
-    /// directories, "..", and symlinks pointing at directories.
-    pub fn selected_real_file_path(&self) -> Option<String> {
-        if self.archive.is_some() {
-            return None;
+        let path = paths::join(&self.path, &item.name);
+        let problem = |e: &io::Error| format!("Cannot view {}: {}", item.name, fs_util::message(e));
+        let meta = fs::metadata(&path).map_err(|e| problem(&e))?;
+        if meta.is_dir() {
+            return Ok(None);
         }
-        let item = self.selected_item()?;
-        if item.name == ".." || item.is_dir {
-            return None;
+        if !meta.is_file() {
+            // Merely opening a pipe blocks until somebody writes to it.
+            return Err(format!("Cannot view {}: not a regular file", item.name));
         }
-        let path = self.selected_path()?;
-        if !fs_util::exists(&path) || fs_util::is_directory(&path) {
-            return None;
-        }
-        Some(path)
+        let source = FileByteSource::new(&path).map_err(|e| problem(&e))?;
+        Ok(Some(Box::new(source)))
     }
 
     /// Path shown in the viewer header for the selected entry.

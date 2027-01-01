@@ -28,8 +28,11 @@ fn check_sample(dir: &TempDir, path: &str) {
     assert_eq!(names(&reader, "no such"), [".."]);
     assert_eq!(reader.list("")[3].size, 3);
     assert_eq!(reader.list("sub")[1].size, 1);
-    assert_eq!(reader.read("with space.txt").as_deref(), Some(&b"S"[..]));
-    assert_eq!(reader.read("no such"), None);
+    assert_eq!(reader.read("with space.txt").as_deref(), Ok(&b"S"[..]));
+    assert_eq!(
+        reader.read("no such"),
+        Err("could not read no such".to_string())
+    );
 
     let out = TempDir::new();
     assert_eq!(reader.extract("sub/b.txt", &out.join("b"), false), None);
@@ -109,7 +112,7 @@ fn links_inside_a_tar() {
 
     assert_eq!(names(&reader, ""), ["..", "a", "hard", "soft"]);
     assert_eq!(reader.list("")[2].size, 4);
-    assert_eq!(reader.read("hard").as_deref(), Some(&b"data"[..]));
+    assert_eq!(reader.read("hard").as_deref(), Ok(&b"data"[..]));
     assert_eq!(reader.extract("hard", &dir.join("out"), false), None);
     assert_eq!(fs::read_to_string(dir.join("out")).unwrap(), "data");
     assert_eq!(reader.extract("soft", &dir.join("link"), false), None);
@@ -202,16 +205,7 @@ fn metadata_and_escaping_members_are_hidden() {
         is_dir: false,
         link_to: link_to.map(str::to_string),
     };
-    let mut reader = ArchiveReader {
-        path: String::new(),
-        backend: Backend::Unzip,
-        children: HashMap::new(),
-        sizes: HashMap::new(),
-        stored: HashMap::new(),
-        links: HashMap::new(),
-        prefix: String::new(),
-    };
-    reader.build(&[
+    let entries = [
         entry("pax_global_header", None),
         entry("PaxHeaders.1/x", None),
         entry("d/PaxHeader/x", None),
@@ -219,7 +213,149 @@ fn metadata_and_escaping_members_are_hidden() {
         entry("./", None),
         entry("good", None),
         entry("dangling", Some("outside")),
-    ]);
+    ];
+    let reader = ArchiveReader::new("", Backend::Unzip, &entries);
     assert_eq!(names(&reader, ""), ["..", "dangling", "good"]);
     assert!(reader.links.is_empty());
+}
+
+/// Names that mean something to the pattern matching or the option parsing of
+/// the tools.
+const AWKWARD: [&str; 6] = ["a[1].txt", "a1.txt", "st*r", "^x$", "back\\slash", "-dash"];
+
+fn check_awkward(path: &str) {
+    let reader = open(path);
+    let out = TempDir::new();
+    for (i, name) in AWKWARD.into_iter().enumerate() {
+        let content = Ok(name.as_bytes());
+        assert_eq!(reader.read(name).as_deref(), content, "{path}");
+        let dest = out.join(&i.to_string());
+        assert_eq!(reader.extract(name, &dest, false), None, "{path}: {name}");
+        assert_eq!(fs::read_to_string(dest).unwrap(), name);
+    }
+    assert_eq!(reader.extract("d[1]", &out.join("d"), true), None);
+    assert_eq!(fs::read_to_string(out.join("d/in")).unwrap(), "right");
+}
+
+#[test]
+fn awkward_names_are_taken_literally() {
+    let dir = TempDir::new();
+    for name in AWKWARD {
+        dir.file(&format!("in/{name}"), name);
+    }
+    dir.file("in/d[1]/in", "right");
+    dir.file("in/d1/in", "wrong");
+    let input = dir.join("in");
+    tool(&input, "zip", &["-qr", "../x.zip", "."]);
+    tool(&input, "tar", &["-cf", "../x.tar", "."]);
+    check_awkward(&dir.join("x.zip"));
+    check_awkward(&dir.join("x.tar"));
+}
+
+#[test]
+fn archive_whose_own_name_is_a_pattern_is_opened() {
+    let dir = TempDir::new();
+    dir.file("in/right", "");
+    dir.file("in/wrong", "");
+    tool(&dir.join("in"), "zip", &["-q", "../x[1].zip", "right"]);
+    tool(&dir.join("in"), "zip", &["-q", "../x1.zip", "wrong"]);
+    let reader = open(&dir.join("x[1].zip"));
+    assert_eq!(names(&reader, ""), ["..", "right"]);
+    assert_eq!(reader.read("right"), Ok(Vec::new()));
+    assert_eq!(reader.extract("right", &dir.join("out"), false), None);
+}
+
+#[test]
+fn member_called_like_an_option_runs_nothing() {
+    let dir = TempDir::new();
+    let marker = dir.join("pwned");
+    for option in ["--to-command", "--use-compress-program"] {
+        // A slash would make directories of it, hence the relative name.
+        let name = format!("{option}=touch pwned");
+        dir.file(&format!("in/{name}"), "data");
+        let input = dir.join("in");
+        tool(&input, "tar", &["-cf", "../x.tar", "--", &name]);
+        let reader = open(&dir.join("x.tar"));
+        assert_eq!(reader.read(&name).as_deref(), Ok(&b"data"[..]));
+        let dest = dir.join(option);
+        assert_eq!(reader.extract(&name, &dest, false), None);
+        assert_eq!(fs::read_to_string(dest).unwrap(), "data");
+    }
+    assert!(!fs_util::exists(&marker) && !fs_util::exists("pwned"));
+}
+
+#[test]
+fn password_is_not_waited_for() {
+    let dir = TempDir::new();
+    dir.file("in/a", "secret");
+    tool(&dir.join("in"), "zip", &["-q", "-P", "pw", "../x.zip", "a"]);
+    let reader = open(&dir.join("x.zip"));
+    let problem = "a is password-protected";
+    assert_eq!(reader.read("a"), Err(problem.to_string()));
+    let dest = dir.join("out");
+    assert_eq!(reader.extract("a", &dest, false).as_deref(), Some(problem));
+    assert!(!fs_util::exists(&dest));
+}
+
+#[test]
+fn damaged_member_is_not_extracted() {
+    let dir = TempDir::new();
+    dir.file("in/d/a", "ABCDEFGH");
+    tool(&dir.join("in"), "zip", &["-q0r", "../x.zip", "d"]);
+    let mut bytes = fs::read(dir.join("x.zip")).unwrap();
+    let at = bytes.windows(8).position(|w| w == b"ABCDEFGH").unwrap();
+    bytes[at] = b'X';
+    let reader = open(&dir.file("x.zip", bytes));
+    for (inner, is_dir) in [("d/a", false), ("d", true)] {
+        let dest = dir.join("out");
+        let problem = format!("could not extract {}", paths::last_component(inner));
+        assert_eq!(reader.extract(inner, &dest, is_dir), Some(problem));
+        assert!(!fs_util::exists(&dest));
+    }
+}
+
+#[test]
+fn zip_with_something_in_front_is_read() {
+    let dir = TempDir::new();
+    dir.file("in/a", "data");
+    tool(&dir.join("in"), "zip", &["-q", "../x.zip", "a"]);
+    let mut bytes = b"#!/bin/sh\n".to_vec();
+    bytes.extend(fs::read(dir.join("x.zip")).unwrap());
+    let reader = open(&dir.file("x.zip", bytes));
+    assert_eq!(reader.read("a").as_deref(), Ok(&b"data"[..]));
+    assert_eq!(reader.extract("a", &dir.join("out"), false), None);
+}
+
+#[test]
+fn directory_brings_the_targets_of_its_hard_links() {
+    let dir = TempDir::new();
+    dir.file("in/one/a", "data");
+    dir.dir("in/two");
+    fs::hard_link(dir.join("in/one/a"), dir.join("in/two/b")).unwrap();
+    tool(&dir.join("in"), "tar", &["-cf", "../x.tar", "one", "two"]);
+    let reader = open(&dir.join("x.tar"));
+    assert_eq!(reader.extract("two", &dir.join("out"), true), None);
+    assert_eq!(fs::read_to_string(dir.join("out/b")).unwrap(), "data");
+    assert!(!fs_util::exists(&dir.join("out/a")));
+}
+
+#[test]
+fn pipe_called_like_an_archive_is_not_opened() {
+    let dir = TempDir::new();
+    tool(&dir.path(), "mkfifo", &["x.tar"]);
+    let failure = ArchiveReader::open(&dir.join("x.tar")).err().unwrap();
+    assert!(matches!(failure, OpenFailure::Unreadable));
+}
+
+#[test]
+fn printed_names_are_unescaped() {
+    for (printed, name) in [
+        (r"a\\b", r"a\b"),
+        (r"\320\277.txt", "п.txt"),
+        (r"a\nb\tc", "a\nb\tc"),
+        (r"\a\b\v\f\r", "\x07\x08\x0b\x0c\r"),
+        (r"odd\q\", r"odd\q\"),
+    ] {
+        assert_eq!(unescape(printed), name);
+    }
 }

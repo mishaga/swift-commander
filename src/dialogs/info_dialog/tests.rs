@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::TempDir;
+use crate::test_support::{TempDir, lock_accounts};
 
 fn dialog(directory: &str) -> InfoDialog {
     InfoDialog::new(directory, "a", false, 1, None, None, 0o644, "root", "sc-g")
@@ -25,7 +25,7 @@ fn unchanged_entry_confirms_without_validation() {
         panic!("not confirmed");
     };
     assert_eq!((old_path, new_name.as_str()), (dir.join("a"), "a"));
-    assert_eq!((perm, owner, group), (0o644, None, None));
+    assert_eq!((perm, owner, group), (None, None, None));
 }
 
 #[test]
@@ -56,6 +56,7 @@ fn space_and_enter_toggle_the_permission_bit() {
 
 #[test]
 fn space_and_enter_open_the_choosers() {
+    let _accounts = lock_accounts();
     for (focus, title) in [
         (InfoFocus::Owner, "Select user"),
         (InfoFocus::Group, "Select group"),

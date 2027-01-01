@@ -26,6 +26,8 @@ fn create_target_is_the_last_plain_argument() {
         ("mkdir -m 700 dir", Some("dir")),
         ("mkdir -p", None),
         ("rm a", None),
+        ("mkdir a && make", None),
+        ("touch \"$(date)\"", None),
         ("", None),
     ] {
         assert_eq!(create_target(command).as_deref(), target, "{command}");
@@ -215,4 +217,29 @@ fn commands_do_nothing_in_an_empty_panel() {
     assert!(app.copy_dialog.is_none() && app.delete_dialog.is_none());
     assert!(app.info_dialog.is_none() && app.link_dialog.is_none());
     assert!(app.editor_dialog.is_none() && app.viewer.is_none());
+}
+
+#[test]
+fn only_a_plain_command_has_no_operators() {
+    for command in [
+        "cd a",
+        "cd 'a & b'",
+        r"cd a\;b",
+        "cd \"(x)\"",
+        "cd $HOME",
+        "cd '$(x)'",
+    ] {
+        assert!(!has_operators(command), "{command}");
+    }
+    for command in [
+        "cd a && b",
+        "cd a;b",
+        "cd a | b",
+        "cd `x`",
+        "(cd a)",
+        "cd 'a'>b",
+        "cd \"$(x)\"",
+    ] {
+        assert!(has_operators(command), "{command}");
+    }
 }

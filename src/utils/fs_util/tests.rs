@@ -1,7 +1,7 @@
 use std::os::unix::fs::PermissionsExt;
 
 use super::*;
-use crate::test_support::TempDir;
+use crate::test_support::{TempDir, tool};
 
 #[test]
 fn exists_and_is_directory_follow_symlinks() {
@@ -14,6 +14,8 @@ fn exists_and_is_directory_follow_symlinks() {
     assert!(exists(&file) && !is_directory(&file));
     assert!(exists(&to_dir) && is_directory(&to_dir));
     assert!(!exists(&broken) && !is_directory(&broken));
+    assert!(entry_exists(&broken) && !entry_exists(&dir.join("none")));
+    assert!(is_regular_file(&file) && !is_regular_file(&to_dir));
 }
 
 #[test]
@@ -61,25 +63,65 @@ fn copy_tree_keeps_structure_modes_and_links() {
     dir.file("src/sub/a", "one");
     dir.symlink("sub/a", "src/link");
     dir.chmod("src/b", 0o640);
+    dir.chmod("src/sub", 0o700);
 
-    copy_tree(&dir.join("src"), &dir.join("dst")).unwrap();
+    copy_tree(dir.join("src"), dir.join("dst")).unwrap();
 
     assert_eq!(fs::read_to_string(dir.join("dst/sub/a")).unwrap(), "one");
     assert_eq!(
         fs::read_link(dir.join("dst/link")).unwrap(),
         Path::new("sub/a")
     );
-    let mode = fs::metadata(dir.join("dst/b"))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o640);
+    for (name, mode) in [("b", 0o640), ("sub", 0o700)] {
+        let original = fs::metadata(dir.join(&format!("src/{name}"))).unwrap();
+        let copy = fs::metadata(dir.join(&format!("dst/{name}"))).unwrap();
+        assert_eq!(copy.permissions().mode() & 0o777, mode);
+        assert_eq!(copy.modified().unwrap(), original.modified().unwrap());
+    }
 }
 
 #[test]
 fn copy_tree_reports_a_missing_source() {
     let dir = TempDir::new();
-    assert!(copy_tree(&dir.join("none"), &dir.join("dst")).is_err());
+    assert!(copy_tree(dir.join("none"), dir.join("dst")).is_err());
+}
+
+#[test]
+fn copy_tree_refuses_a_pipe() {
+    let dir = TempDir::new();
+    tool(&dir.path(), "mkfifo", &["pipe"]);
+    assert!(copy_tree(dir.join("pipe"), dir.join("dst")).is_err());
+}
+
+#[test]
+fn same_entry_is_one_listed_under_another_case() {
+    let dir = TempDir::new();
+    let old = dir.file("readme", "");
+    let new = dir.join("README");
+    // Which of the two it is depends on the filesystem.
+    assert_eq!(is_same_entry(&old, &new), entry_exists(&new));
+    assert!(!is_same_entry(&old, &old));
+    fs::hard_link(&old, dir.join("other")).unwrap();
+    assert!(!is_same_entry(&old, &dir.join("other")));
+    if !entry_exists(&new) {
+        fs::hard_link(&old, &new).unwrap();
+        assert!(!is_same_entry(&old, &new)); // two entries, one inode
+    }
+}
+
+#[test]
+fn mode_of_a_link_is_not_the_mode_of_its_target() {
+    let dir = TempDir::new();
+    let file = dir.file("file", "");
+    dir.chmod("file", 0o600);
+    let link = dir.symlink("file", "link");
+    let result = set_mode(&link, 0o711);
+    assert_eq!(result.is_ok(), cfg!(target_os = "macos"));
+    let mode = |path: &str| fs::symlink_metadata(path).unwrap().mode() & 0o777;
+    assert_eq!(mode(&file), 0o600);
+    set_mode(&file, 0o640).unwrap();
+    assert_eq!(mode(&file), 0o640);
+    assert!(set_mode(&dir.join("none"), 0o600).is_err());
 }
 
 #[test]
@@ -101,11 +143,25 @@ fn message_drops_the_error_number() {
 }
 
 #[test]
-fn unique_temp_dir_differs_between_calls() {
-    let first = unique_temp_dir("sc-x-");
-    assert!(first.contains("/sc-x-"));
-    std::thread::sleep(std::time::Duration::from_millis(1));
-    assert_ne!(first, unique_temp_dir("sc-x-"));
+fn temp_dirs_are_private_and_never_shared() {
+    let create = || create_temp_dir("sc-x-").unwrap();
+    let first = create();
+    // Whoever made a directory under one of the next names, it is passed over.
+    let (stem, id) = first.rsplit_once('-').unwrap();
+    let id: usize = id.parse().unwrap();
+    let taken = format!("{stem}-{}", id + 1);
+    fs::create_dir_all(&taken).unwrap();
+
+    let threads: Vec<_> = (0..8).map(|_| std::thread::spawn(create)).collect();
+    let mut made: Vec<String> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    made.push(first);
+    for path in &made {
+        assert_ne!(*path, taken);
+        let mode = fs::metadata(path).unwrap().mode();
+        assert_eq!(mode & 0o777, 0o700, "{path}");
+        fs::remove_dir(path).unwrap(); // fails if two of them are the same
+    }
+    fs::remove_dir(taken).unwrap();
 }
 
 #[test]

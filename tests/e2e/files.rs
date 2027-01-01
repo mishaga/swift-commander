@@ -182,7 +182,8 @@ fn info_dialog_renames_and_changes_the_mode() {
 fn failed_update_is_reported() {
     let world = World::new(&["a", "b"]);
     let mut sc = world.start();
-    for (name, keys) in [("a", &["2", ENTER][..]), ("b", &[ENTER][..])] {
+    let change_mode = [TAB, TAB, TAB, " ", TAB, TAB, ENTER];
+    for (name, keys) in [("a", &["2", ENTER][..]), ("b", &change_mode)] {
         sc.select(name);
         sc.press(F2);
         std::fs::remove_file(world.dir.join(&format!("left/{name}"))).unwrap();
@@ -209,4 +210,38 @@ fn owner_change_needs_privileges() {
     sc.press_all(&[TAB, TAB, TAB, TAB, ENTER]);
     sc.expect_status("Owner/group not changed: Operation not permitted", RED);
     assert!(world.exists("left/f")); // created all the same
+}
+
+#[test]
+fn renaming_a_link_leaves_its_target_alone() {
+    let world = World::new(&["secret"]);
+    world.dir.chmod("left/secret", 0o600);
+    world.dir.symlink("secret", "left/link");
+    let mut sc = world.start();
+    sc.select("link");
+    sc.press_all(&[F2, "2", ENTER]);
+    sc.expect_status("Updated link2", GREEN);
+    assert_eq!(mode(&world, "left/secret"), 0o600);
+}
+
+#[test]
+fn letter_case_is_changed_by_renaming_and_moving() {
+    let world = World::new(&["readme"]);
+    let mut sc = world.start(); // one directory in both panels
+    sc.select("readme");
+    for (key, name, status) in [
+        (F2, "README", "Updated README"),
+        (F6, "Readme", "Moved to Readme"),
+    ] {
+        sc.press(key);
+        for _ in 0..6 {
+            sc.press(BACKSPACE);
+        }
+        sc.type_text(name);
+        sc.press(ENTER);
+        sc.expect_status(status, GREEN);
+        let listed = std::fs::read_dir(world.dir.join("left")).unwrap();
+        let names: Vec<_> = listed.map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, [name]);
+    }
 }

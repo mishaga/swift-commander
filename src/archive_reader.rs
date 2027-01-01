@@ -11,9 +11,10 @@
 //! archive, and every question about the tree is answered from memory
 //! afterwards; only reading a file's bytes goes back to the tool.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::process::Command;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Output};
 
 use crate::file_item::FileItem;
 use crate::utils::{executable, fs_util, paths};
@@ -56,8 +57,7 @@ pub enum OpenFailure {
     /// No tool that reads this format is installed; the one to reach for.
     NoTool(&'static str),
     /// A tool ran but could not read the file: corrupt, truncated, or encrypted
-    /// (the tools are given no stdin, so a password prompt fails rather than
-    /// hanging the UI).
+    /// (a password prompt fails rather than hanging the UI, see `run`).
     Unreadable,
 }
 
@@ -91,7 +91,7 @@ impl Kind {
     /// gets its turn).
     fn backends(self) -> &'static [Backend] {
         match self {
-            Kind::Zip => &[Backend::Unzip],
+            Kind::Zip => &[Backend::Unzip, Backend::Tar("bsdtar")],
             Kind::Tar => &[Backend::Tar("tar"), Backend::Tar("bsdtar")],
             Kind::Libarchive => &[Backend::Tar("bsdtar"), Backend::Tar("tar")],
         }
@@ -139,48 +139,48 @@ impl Backend {
         }
     }
 
-    /// Raw bytes of one member, or `None` if it cannot be extracted.
-    fn read(&self, archive: &str, member: &str) -> Option<Vec<u8>> {
-        let args = match self {
-            Backend::Unzip => ["unzip", "-p", archive, member],
-            Backend::Tar(program) => [program, "-xOf", archive, member],
-        };
-        let (status, data) = run(&args)?;
-        if status != 0 {
-            return None;
+    /// Write the member matching `pattern` to standard output.
+    fn read(&self, archive: &str, pattern: &str) -> Option<Output> {
+        match self {
+            Backend::Unzip => run(&["unzip", "-p", &unzip_archive(archive), pattern]),
+            // `--`, because a member is free to be called `--to-command=…`, and
+            // tar would take that for the option and run the command.
+            Backend::Tar(program) => run(&[program, "-xOf", archive, "--", pattern]),
         }
-        Some(data)
     }
 
-    /// Extract `member` (a single file, or a directory with its whole subtree)
-    /// below `dir`, with its inner path recreated. Failure is not reported here:
-    /// the caller decides by looking at what actually materialised, which is the
-    /// only reliable signal — tar exits non-zero for an unrelated unreadable
-    /// member, and unzip exits zero when its glob matched nothing.
-    fn extract_into(&self, archive: &str, member: &str, dir: &str, is_directory: bool) {
-        match self {
-            Backend::Unzip => {
-                // unzip takes a glob, and a directory needs its whole subtree.
-                let pattern = if is_directory {
-                    format!("{member}/*")
-                } else {
-                    member.to_string()
-                };
-                let _ = run(&["unzip", "-o", "-q", archive, &pattern, "-d", dir]);
-            }
-            // Naming a directory member extracts everything under it, so a file
-            // and a directory take the same form here.
-            Backend::Tar(program) => {
-                let _ = run(&[program, "-xf", archive, "-C", dir, member]);
-            }
+    /// Extract the members matching `patterns` below `dir`, with their inner
+    /// paths recreated.
+    fn extract_into(&self, archive: &str, patterns: &[String], dir: &str) -> Option<Output> {
+        let archive = match self {
+            Backend::Unzip => unzip_archive(archive),
+            Backend::Tar(_) => archive.to_string(),
+        };
+        let mut args = match self {
+            Backend::Unzip => vec!["unzip", "-o", "-q", &archive],
+            Backend::Tar(program) => vec![program, "-xf", &archive, "-C", dir, "--"],
+        };
+        args.extend(patterns.iter().map(String::as_str));
+        if matches!(self, Backend::Unzip) {
+            args.extend(["-d", dir]);
         }
+        run(&args)
+    }
+
+    /// Whether the tool did all it was asked to. unzip exits with 1 for mere
+    /// warnings, such as bytes in front of the archive proper.
+    fn succeeded(&self, output: &Output) -> bool {
+        matches!(
+            (self, output.status.code()),
+            (_, Some(0)) | (Backend::Unzip, Some(1))
+        )
     }
 }
 
 /// One entry as the archive lists it.
 struct Entry {
-    /// The member name exactly as the tool printed it — `./a/b` and `a/b/` are
-    /// both possible — kept because this is the form that has to be handed back
+    /// The member name as the archive stores it — `./a/b` and `a/b/` are both
+    /// possible — kept because this is the form that has to be handed back
     /// to the tool to extract it.
     stored: String,
     /// The same path normalised for browsing: no `./` prefix, no trailing `/`.
@@ -201,6 +201,9 @@ pub struct ArchiveReader {
     pub path: String,
     /// The tool this archive is read through, settled when it was opened.
     backend: Backend,
+    /// Whether the tool is a libarchive tar, which takes member names for
+    /// patterns when extracting; GNU tar takes them literally.
+    libarchive: bool,
     /// Immediate children of each directory inside the archive ("" is the
     /// root). Directories are synthesised even when the archive stores no
     /// explicit entry for them.
@@ -229,7 +232,13 @@ impl ArchiveReader {
             return Err(OpenFailure::NotArchive);
         };
 
+        // Opening a pipe called `x.tar` would wait for a writer forever.
+        if !fs_util::is_regular_file(path) {
+            return Err(OpenFailure::Unreadable);
+        }
+
         let mut required_missing = false;
+        let mut garbled = None;
         for backend in kind.backends() {
             if !backend.available() {
                 required_missing |= backend.program() == kind.required();
@@ -238,28 +247,47 @@ impl ArchiveReader {
             let Some(entries) = backend.listing(path) else {
                 continue;
             };
-            let mut reader = ArchiveReader {
-                path: path.to_string(),
-                backend: *backend,
-                children: HashMap::new(),
-                sizes: HashMap::new(),
-                stored: HashMap::new(),
-                links: HashMap::new(),
-                prefix: if entries.iter().any(|e| e.stored.starts_with("./")) {
-                    "./".to_string()
-                } else {
-                    String::new()
-                },
-            };
-            reader.build(&entries);
-            return Ok(reader);
+            // The unzip of macOS destroys the non-ASCII names it prints, and a
+            // member whose name is lost cannot be extracted either. bsdtar reads
+            // them right; without it a garbled listing is still better than none.
+            if matches!(backend, Backend::Unzip)
+                && entries
+                    .iter()
+                    .any(|e| e.stored.contains(char::REPLACEMENT_CHARACTER))
+            {
+                garbled = Some((*backend, entries));
+                continue;
+            }
+            return Ok(ArchiveReader::new(path, *backend, &entries));
         }
 
+        if let Some((backend, entries)) = garbled {
+            return Ok(ArchiveReader::new(path, backend, &entries));
+        }
         if required_missing {
             Err(OpenFailure::NoTool(kind.required()))
         } else {
             Err(OpenFailure::Unreadable)
         }
+    }
+
+    fn new(path: &str, backend: Backend, entries: &[Entry]) -> ArchiveReader {
+        let mut reader = ArchiveReader {
+            path: path.to_string(),
+            backend,
+            libarchive: matches!(backend, Backend::Tar(program) if is_libarchive(program)),
+            children: HashMap::new(),
+            sizes: HashMap::new(),
+            stored: HashMap::new(),
+            links: HashMap::new(),
+            prefix: if entries.iter().any(|e| e.stored.starts_with("./")) {
+                "./".to_string()
+            } else {
+                String::new()
+            },
+        };
+        reader.build(entries);
+        reader
     }
 
     // MARK: - Browsing
@@ -320,51 +348,54 @@ impl ArchiveReader {
         items
     }
 
-    /// Raw bytes of the file at `inner`, or `None` if it cannot be extracted.
-    pub fn read(&self, inner: &str) -> Option<Vec<u8>> {
-        let source = self.resolve(inner);
-        self.backend.read(&self.path, &self.member(&source))
+    /// Raw bytes of the file at `inner`, or why they cannot be had.
+    pub fn read(&self, inner: &str) -> Result<Vec<u8>, String> {
+        let pattern = self.pattern(&self.resolve(inner));
+        match self.backend.read(&self.path, &pattern) {
+            Some(output) if self.backend.succeeded(&output) => Ok(output.stdout),
+            output => Err(failure("read", inner, output.as_ref())),
+        }
     }
 
     /// Extract the entry at `inner` (a single file, or a directory and its whole
     /// subtree) onto the real filesystem at `dest`. `dest` must not yet exist;
-    /// its parent must. Returns `None` on success, or a human-readable error.
+    /// its parent must. Returns `None` on success, or a human-readable error, in
+    /// which case nothing was written: a damaged file must not pass for a good
+    /// one.
     pub fn extract(&self, inner: &str, dest: &str, is_directory: bool) -> Option<String> {
-        let tmp_dir = fs_util::unique_temp_dir("sc-extract-");
-        if fs::create_dir_all(&tmp_dir).is_err() {
+        let Ok(tmp_dir) = fs_util::create_temp_dir("sc-extract-") else {
             return Some("cannot create a temporary directory".to_string());
-        }
+        };
 
         // The tools recreate the member's full inner path under tmp_dir, so the
         // result lands at tmp_dir/<the member actually pulled> — which is the
         // hard link's target when `inner` names one, since that is where the
         // bytes are.
         let source = self.resolve(inner);
-        self.backend
-            .extract_into(&self.path, &self.member(&source), &tmp_dir, is_directory);
+        let patterns = self.patterns(&source, is_directory);
+        let output = self.backend.extract_into(&self.path, &patterns, &tmp_dir);
 
         let extracted = paths::join(&tmp_dir, &source);
-        // `symlink_metadata`, not `fs_util::exists`: a member that is a symbolic
-        // link usually points at something that was not extracted alongside it,
-        // and following the link here would read that as "nothing came out".
-        // `move_item` carries a link across as a link.
-        let outcome = if fs::symlink_metadata(&extracted).is_ok() {
-            match fs_util::move_item(&extracted, dest) {
-                Ok(()) => None,
-                Err(_) => Some(format!("cannot write {}", paths::last_component(dest))),
-            }
-        } else if !is_directory {
-            // Nothing materialised, and a file was expected: a real failure.
-            Some(format!(
-                "could not extract {}",
-                paths::last_component(inner)
-            ))
-        } else {
-            // A directory that held no files in the archive — recreate it empty.
+        // Not `fs_util::exists`: a member that is a symbolic link usually points
+        // at something that was not extracted alongside it, and following the
+        // link here would read that as "nothing came out". `move_item` carries a
+        // link across as a link.
+        let came_out = fs_util::entry_exists(&extracted);
+        let is_empty = self.children.get(inner).is_none_or(Vec::is_empty);
+        let outcome = if is_directory && is_empty && !came_out {
+            // unzip matches no files in an empty directory and calls that a
+            // failure, so it is recreated here.
             match fs::create_dir(dest) {
                 Ok(()) => None,
                 Err(_) => Some(format!("cannot create {}", paths::last_component(dest))),
             }
+        } else if came_out && output.as_ref().is_some_and(|o| self.backend.succeeded(o)) {
+            match fs_util::move_item(&extracted, dest) {
+                Ok(()) => None,
+                Err(_) => Some(format!("cannot write {}", paths::last_component(dest))),
+            }
+        } else {
+            Some(failure("extract", inner, output.as_ref()))
         };
 
         let _ = fs_util::remove_item(&tmp_dir);
@@ -380,14 +411,46 @@ impl ArchiveReader {
         }
     }
 
-    /// The name to hand a tool for the entry browsed as `inner`: the form the
-    /// archive stores, without a trailing separator (tar matches a directory
-    /// pattern with one inconsistently, and unzip needs to append `/*` to it).
-    fn member(&self, inner: &str) -> String {
-        match self.stored.get(inner) {
+    /// What to hand a tool so that it picks exactly the entry browsed as
+    /// `inner`: the name the archive stores, without a trailing separator (tar
+    /// matches a directory with one inconsistently), and with the characters
+    /// special to the tool's pattern matching escaped.
+    fn pattern(&self, inner: &str) -> String {
+        let name = match self.stored.get(inner) {
             Some(stored) => stored.trim_end_matches('/').to_string(),
             None => format!("{}{inner}", self.prefix),
+        };
+        match self.backend {
+            // unzip would also take a leading dash for an option.
+            Backend::Unzip if name.starts_with('-') => format!("\\{}", escape(&name, "[*?\\")),
+            Backend::Unzip => escape(&name, "[*?\\"),
+            Backend::Tar(_) if self.libarchive => escape(&name, "[*?\\^$"),
+            Backend::Tar(_) => name,
         }
+    }
+
+    /// Every pattern needed to extract `inner` whole. A hard link can only be
+    /// made next to the member holding its bytes, so those of a directory bring
+    /// along the targets that lie outside it.
+    fn patterns(&self, inner: &str, is_directory: bool) -> Vec<String> {
+        let mut patterns = vec![self.pattern(inner)];
+        if !is_directory {
+            return patterns;
+        }
+        // Naming a directory makes tar extract everything under it; unzip has to
+        // be asked for that.
+        if matches!(self.backend, Backend::Unzip) {
+            patterns[0].push_str("/*");
+        }
+        let prefix = format!("{inner}/");
+        let targets: BTreeSet<&String> = self
+            .links
+            .iter()
+            .filter(|(link, target)| link.starts_with(&prefix) && !target.starts_with(&prefix))
+            .map(|(_, target)| target)
+            .collect();
+        patterns.extend(targets.into_iter().map(|target| self.pattern(target)));
+        patterns
     }
 
     // MARK: - Building the tree
@@ -487,13 +550,27 @@ fn normalise(stored: &str) -> String {
 
 // MARK: - unzip
 
+/// How to name the archive itself to unzip, which takes that for a pattern too:
+/// `x[1].zip` would open a neighbouring `x1.zip`. Backslashes do not help here,
+/// one-character sets do. Only the last component is matched.
+fn unzip_archive(path: &str) -> String {
+    let name: String = paths::last_component(path)
+        .chars()
+        .map(|ch| match ch {
+            '[' | '*' | '?' => format!("[{ch}]"),
+            _ => ch.to_string(),
+        })
+        .collect();
+    paths::join(&paths::deleting_last_component(path), &name)
+}
+
 /// Parse `unzip -l` output into entries.
 fn zip_listing(zip: &str) -> Option<Vec<Entry>> {
-    let (status, data) = run(&["unzip", "-l", zip])?;
-    if status != 0 {
+    let output = run(&["unzip", "-l", &unzip_archive(zip)])?;
+    if !Backend::Unzip.succeeded(&output) {
         return None;
     }
-    let text = String::from_utf8_lossy(&data).into_owned();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
 
     let lines: Vec<&str> = text.split('\n').collect();
     // The header row fixes where the variable-width Name column begins.
@@ -540,12 +617,18 @@ fn zip_listing(zip: &str) -> Option<Vec<Entry>> {
 
 /// Parse `tar -tvf` output into entries.
 fn tar_listing(program: &str, archive: &str) -> Option<Vec<Entry>> {
-    let (status, data) = run(&[program, "-tvf", archive])?;
-    if status != 0 {
+    let output = run(&[program, "-tvf", archive])?;
+    if !output.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&data).into_owned();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
     Some(text.split('\n').filter_map(parse_tar_line).collect())
+}
+
+/// Whether `program` is the libarchive tar rather than the GNU one.
+fn is_libarchive(program: &str) -> bool {
+    run(&[program, "--version"])
+        .is_some_and(|output| String::from_utf8_lossy(&output.stdout).contains("libarchive"))
 }
 
 /// Parse one verbose tar listing line. Two layouts exist and both are matched:
@@ -586,21 +669,65 @@ fn parse_tar_line(line: &str) -> Option<Entry> {
         'h' => {
             let mut halves = stored.splitn(2, " link to ");
             let name = halves.next().unwrap_or(stored);
-            let target = halves.next().map(|t| normalise(t.trim_matches('\'')));
+            let target = halves
+                .next()
+                .map(|t| normalise(&unescape(t.trim_matches('\''))));
             (name, target)
         }
         _ => (stored, None),
     };
 
+    let stored = unescape(stored);
+
     Some(Entry {
-        inner: normalise(stored),
+        inner: normalise(&stored),
         // Only tar's own members carry a trailing separator; libarchive lists a
         // directory in a `.rar` without one, so the mode decides as well.
         is_dir: type_char == 'd' || stored.ends_with('/'),
-        stored: stored.to_string(),
+        stored,
         size,
         link_to,
     })
+}
+
+/// A member name as stored, from the form both tars print: a backslash is
+/// doubled, and a byte they consider unprintable (outside a UTF-8 locale, every
+/// non-ASCII one) becomes `\n` or `\320`.
+fn unescape(name: &str) -> String {
+    let mut out: Vec<u8> = Vec::with_capacity(name.len());
+    let mut rest = name.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        rest = tail;
+        if byte != b'\\' {
+            out.push(byte);
+            continue;
+        }
+        let simple = match tail.first() {
+            Some(b'\\') => Some(b'\\'),
+            Some(b'a') => Some(0x07),
+            Some(b'b') => Some(0x08),
+            Some(b't') => Some(b'\t'),
+            Some(b'n') => Some(b'\n'),
+            Some(b'v') => Some(0x0B),
+            Some(b'f') => Some(0x0C),
+            Some(b'r') => Some(b'\r'),
+            _ => None,
+        };
+        let octal = tail
+            .get(..3)
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+        if let Some(value) = simple {
+            out.push(value);
+            rest = &tail[1..];
+        } else if let Some(value) = octal {
+            out.push(value);
+            rest = &tail[3..];
+        } else {
+            out.push(byte);
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The rest of `line` from its `index`-th whitespace-separated field onwards,
@@ -619,14 +746,50 @@ fn fields_from(line: &str, index: usize) -> Option<&str> {
 
 // MARK: - Running the tools
 
-/// Run a command via `env`, returning its exit status and captured stdout.
-/// Standard error is captured too and dropped: tool chatter (tar naming a member
-/// it could not read, unzip complaining about a glob) must never reach the TUI.
-/// The child gets no standard input either, so a tool that would prompt for an
-/// archive password fails instead of hanging the app.
-fn run(args: &[&str]) -> Option<(i32, Vec<u8>)> {
-    let output = Command::new("/usr/bin/env").args(args).output().ok()?;
-    Some((output.status.code().unwrap_or(-1), output.stdout))
+/// Run a command via `env`, capturing its output: tool chatter (tar naming a
+/// member it could not read, unzip complaining about a glob) must never reach
+/// the TUI.
+///
+/// An archive can be encrypted, and the tools ask for its password on
+/// `/dev/tty`, not on standard input — behind the TUI, where nobody sees the
+/// question and everything hangs. In a session of its own the child has no
+/// `/dev/tty`, so it falls back to standard input, which is empty, and fails.
+fn run(args: &[&str]) -> Option<Output> {
+    let mut command = Command::new("/usr/bin/env");
+    command.args(args);
+    // SAFETY: setsid is async-signal-safe and touches no memory of ours.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    command.output().ok()
+}
+
+/// Why `inner` could not be processed, as far as the tool's output tells.
+fn failure(verb: &str, inner: &str, output: Option<&Output>) -> String {
+    let name = paths::last_component(inner);
+    let complaint = output
+        .map(|o| String::from_utf8_lossy(&o.stderr).to_lowercase())
+        .unwrap_or_default();
+    if complaint.contains("password") || complaint.contains("passphrase") {
+        format!("{name} is password-protected")
+    } else {
+        format!("could not {verb} {name}")
+    }
+}
+
+/// `name` with a backslash before each of the `special` characters.
+fn escape(name: &str, special: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if special.contains(ch) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 #[cfg(test)]

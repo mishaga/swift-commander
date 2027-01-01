@@ -30,3 +30,12 @@ fn width_counts_characters_not_bytes() {
     assert_eq!(width("файл"), 4);
     assert_eq!(spaces(3), "   ");
 }
+
+#[test]
+fn control_characters_never_get_out() {
+    let name = "a\x1b[31m\n\u{9b}b";
+    for shown in [fit(name, 20), fit_tail(name, 20), rjust(name, 20)] {
+        assert_eq!(shown.trim(), "a?[31m??b");
+    }
+    assert!(!fit(name, 4).contains('\x1b') && !fit_tail(name, 7).contains('\n'));
+}

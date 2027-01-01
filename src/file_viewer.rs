@@ -1,7 +1,7 @@
 //! A read-only, scrollable text view of a single file (the F3 "view" mode).
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read};
 
 /// Sequential byte source for the viewer: a file on disk (read in chunks, never
 /// fully loaded) or an in-memory blob (e.g. a file extracted from an archive).
@@ -20,10 +20,10 @@ pub struct FileByteSource {
 }
 
 impl FileByteSource {
-    pub fn new(path: &str) -> Option<FileByteSource> {
-        let handle = File::open(path).ok()?;
+    pub fn new(path: &str) -> io::Result<FileByteSource> {
+        let handle = File::open(path)?;
         let size = handle.metadata().map(|m| m.len()).unwrap_or(0);
-        Some(FileByteSource { size, handle })
+        Ok(FileByteSource { size, handle })
     }
 }
 
@@ -134,6 +134,8 @@ pub struct FileViewer {
     /// `None` until a search matches; left untouched by a search that finds
     /// nothing.
     pub match_hit: Option<Match>,
+    /// What `match_hit` is a match of.
+    hit_query: String,
 
     source: Box<dyn ByteSource>,
 
@@ -154,6 +156,7 @@ impl FileViewer {
             wrap,
             left: 0,
             match_hit: None,
+            hit_query: String::new(),
             source,
             cache: Vec::new(),
             starts: Vec::new(),
@@ -405,51 +408,81 @@ impl FileViewer {
 
     // MARK: - Search
 
-    /// Find the next line after the current top that contains `query`
-    /// (case-insensitive) and scroll it to the top of the viewport. Scans
-    /// further into the file on demand. Returns true on a match; leaves the
-    /// position unchanged when nothing is found before EOF.
+    /// Find the next occurrence of `query` (case-insensitive) and scroll to it:
+    /// the one after the current hit when this repeats the last search, else the
+    /// first one from the top of the screen on. Scans further into the file on
+    /// demand. Returns true on a match; leaves the position unchanged when
+    /// nothing is found before EOF.
     pub fn find_forward(&mut self, query: &str, viewport: usize, cols: usize) -> bool {
         if query.is_empty() {
             return false;
         }
-        let mut index = self.top + 1;
+        let (mut line, mut from) = match self.last_hit(query, viewport, cols) {
+            Some(hit) => (hit.line, hit.start + hit.length),
+            None => (self.top, 0),
+        };
         loop {
-            self.scan(index);
-            if index >= self.cache.len() {
+            self.scan(line);
+            let Some(text) = self.cache.get(line) else {
                 return false; // EOF, no match
-            }
-            if let Some(hit) = locate(query, &self.cache[index], index) {
-                self.show_hit(hit, viewport, cols);
+            };
+            if let Some(start) = occurrences(query, text).into_iter().find(|&s| s >= from) {
+                self.show_hit(query, line, start, viewport, cols);
                 return true;
             }
-            index += 1;
+            line += 1;
+            from = 0;
         }
     }
 
-    /// Find the nearest line before the current top that contains `query`
-    /// (case-insensitive) and scroll it to the top of the viewport. Only already
-    /// scanned lines lie before `top`, so no further scanning is needed. Returns
-    /// true on a match; leaves the position unchanged otherwise.
+    /// Find the previous occurrence of `query` (case-insensitive) and scroll to
+    /// it: the one before the current hit when this repeats the last search,
+    /// else the last one above the top of the screen. Only already scanned lines
+    /// lie there, so no further scanning is needed. Returns true on a match;
+    /// leaves the position unchanged otherwise.
     pub fn find_backward(&mut self, query: &str, viewport: usize, cols: usize) -> bool {
-        if query.is_empty() || self.top == 0 {
+        if query.is_empty() {
             return false;
         }
-        let mut index = self.top;
-        while index > 0 {
-            index -= 1;
-            if let Some(hit) = locate(query, &self.cache[index], index) {
-                self.show_hit(hit, viewport, cols);
+        let (last, before) = match self.last_hit(query, viewport, cols) {
+            Some(hit) => (hit.line, hit.start),
+            None => (self.top, 0),
+        };
+        for line in (0..=last).rev() {
+            let text = self.cache.get(line).map_or("", String::as_str);
+            let found = occurrences(query, text)
+                .into_iter()
+                .rfind(|&start| line < last || start < before);
+            if let Some(start) = found {
+                self.show_hit(query, line, start, viewport, cols);
                 return true;
             }
         }
         false
     }
 
-    /// Scroll so `hit` is on screen: its line at the top, and sideways (or
+    /// The hit a repeated search continues from. Its line need not be the top
+    /// one: near the end of the file it cannot be scrolled up that far. Once it
+    /// has been scrolled off the screen, a search starts from what is there.
+    fn last_hit(&self, query: &str, viewport: usize, cols: usize) -> Option<Match> {
+        let hit = self.match_hit.filter(|_| self.hit_query == query)?;
+        self.layout(viewport, self.text_width(cols))
+            .iter()
+            .any(|&(line, _)| line == hit.line)
+            .then_some(hit)
+    }
+
+    /// Make the occurrence at `line` / `start` the current hit and scroll so it is
+    /// on screen: its line at the top, and sideways (or
     /// down through a line that wraps past the whole viewport) as needed so
     /// the matched text itself is visible, not just its line.
-    fn show_hit(&mut self, hit: Match, viewport: usize, cols: usize) {
+    fn show_hit(&mut self, query: &str, line: usize, start: usize, viewport: usize, cols: usize) {
+        let hit = Match {
+            line,
+            start,
+            length: query.chars().count(),
+        };
+        self.hit_query = query.to_string();
         let width = self.text_width(cols);
         self.top = hit.line;
         self.top_row = 0;
@@ -487,26 +520,22 @@ impl FileViewer {
     }
 }
 
-/// Locate the first case-insensitive occurrence of `query` in `line`, returning
-/// its `char` range (or `None`). Comparison folds each character individually,
-/// so the located range lines up one-to-one with what gets highlighted.
-fn locate(query: &str, line: &str, line_index: usize) -> Option<Match> {
+/// Where `query` occurs in `line`, ignoring case, as `char` offsets. Comparison
+/// folds each character individually, so a found range lines up one-to-one with
+/// what gets highlighted.
+fn occurrences(query: &str, line: &str) -> Vec<usize> {
     let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
     let haystack: Vec<char> = line.chars().map(lower).collect();
     let needle: Vec<char> = query.chars().map(lower).collect();
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
+    if needle.is_empty() {
+        return Vec::new();
     }
-    for start in 0..=(haystack.len() - needle.len()) {
-        if haystack[start..start + needle.len()] == needle[..] {
-            return Some(Match {
-                line: line_index,
-                start,
-                length: needle.len(),
-            });
-        }
-    }
-    None
+    haystack
+        .windows(needle.len())
+        .enumerate()
+        .filter(|(_, window)| *window == needle)
+        .map(|(start, _)| start)
+        .collect()
 }
 
 /// Make a line safe to print: expand tabs and replace control characters so they
@@ -517,7 +546,8 @@ fn sanitize(line: &str) -> String {
     for ch in trimmed.chars() {
         if ch == '\t' {
             out.push_str("    ");
-        } else if (ch as u32) < 0x20 || ch as u32 == 0x7F {
+        } else if ch.is_control() {
+            // C1 controls too: Latin-1 text may hold 0x9B, which means `ESC [`.
             out.push('.');
         } else {
             out.push(ch);

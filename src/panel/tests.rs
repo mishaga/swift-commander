@@ -24,6 +24,12 @@ fn archive_panel(dir: &TempDir) -> Panel {
     panel
 }
 
+/// What the viewer would show of the selected entry.
+fn view(panel: &Panel) -> Result<Option<Vec<u8>>, String> {
+    let source = panel.open_selected()?;
+    Ok(source.map(|mut source| source.read(100)))
+}
+
 #[test]
 fn cursor_stays_within_the_list() {
     let dir = TempDir::new();
@@ -154,11 +160,10 @@ fn archive_is_browsed_like_a_directory() {
     select(&mut p, "a.txt");
     assert_eq!(p.enter(), None); // files are for F3
     assert!(p.selected_display_path().ends_with("/x.tar/a.txt"));
-    assert_eq!(p.selected_file_data().as_deref(), Some(&b"A"[..]));
-    assert_eq!(p.selected_real_file_path(), None);
+    assert_eq!(view(&p), Ok(Some(b"A".to_vec())));
 
     select(&mut p, "sub");
-    assert_eq!(p.selected_file_data(), None);
+    assert_eq!(view(&p), Ok(None));
     p.enter();
     p.move_down();
     p.enter();
@@ -203,23 +208,46 @@ fn only_readable_files_can_be_viewed() {
     dir.file("locked", "");
     dir.symlink("sub", "to-sub");
     dir.symlink("nowhere", "broken");
+    tool(&dir.path(), "mkfifo", &["pipe"]);
     let mut p = Panel::new(&dir.path(), true);
 
-    for name in ["..", "sub", "to-sub", "broken"] {
+    for name in ["..", "sub", "to-sub"] {
         select(&mut p, name);
-        assert_eq!(p.selected_file_data(), None, "{name}");
-        assert_eq!(p.selected_real_file_path(), None, "{name}");
+        assert_eq!(view(&p), Ok(None), "{name}");
     }
     select(&mut p, "file");
-    assert_eq!(p.selected_file_data().as_deref(), Some(&b"text"[..]));
-    assert_eq!(p.selected_real_file_path(), Some(file.clone()));
+    assert_eq!(view(&p), Ok(Some(b"text".to_vec())));
     assert_eq!(p.selected_display_path(), file);
 
-    if !is_root() {
-        dir.chmod("locked", 0);
-        select(&mut p, "locked");
-        assert_eq!(p.selected_file_data(), None);
+    dir.chmod("locked", 0);
+    for (name, problem) in [
+        ("broken", "No such file or directory"),
+        ("pipe", "not a regular file"),
+        ("locked", "Permission denied"),
+    ] {
+        if name == "locked" && is_root() {
+            continue;
+        }
+        select(&mut p, name);
+        assert_eq!(view(&p), Err(format!("Cannot view {name}: {problem}")));
     }
+}
+
+#[test]
+fn unreadable_directory_is_not_entered() {
+    if is_root() {
+        return; // nothing is denied
+    }
+    let dir = TempDir::new();
+    dir.dir("closed");
+    dir.chmod("closed", 0);
+    let mut p = Panel::new(&dir.path(), true);
+    select(&mut p, "closed");
+    assert_eq!(
+        p.enter().as_deref(),
+        Some("Cannot open closed: Permission denied")
+    );
+    assert_eq!(p.path, dir.path());
 }
 
 #[test]

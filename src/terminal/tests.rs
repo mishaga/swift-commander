@@ -167,10 +167,26 @@ fn pending_input_is_polled_without_blocking() {
 fn failed_read_reports_a_pending_resize_once() {
     let mut term = Terminal::new();
     term.input = -1;
-    assert_eq!(term.read_key(), Key::Unknown);
+    assert_eq!(term.read_key(), Key::Eof);
     handle_window_resize(libc::SIGWINCH);
     assert_eq!(term.read_key(), Key::Resize);
-    assert_eq!(term.read_key(), Key::Unknown);
+    assert_eq!(term.read_key(), Key::Eof);
+}
+
+#[test]
+fn input_left_non_blocking_is_waited_for() {
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    let mut term = Terminal::new();
+    term.input = reader.as_raw_fd();
+    let typing = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        writer.write_all(b"x").unwrap();
+        writer
+    });
+    assert_eq!(term.read_key(), Key::Unknown); // returns once there is input
+    assert_eq!(term.read_key(), Key::Char('x'));
+    drop(typing.join().unwrap());
 }
 
 #[test]

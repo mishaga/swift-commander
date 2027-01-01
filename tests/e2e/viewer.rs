@@ -1,6 +1,6 @@
 //! F3: the file viewer.
 
-use crate::grid::YELLOW;
+use crate::grid::{RED, YELLOW};
 use crate::keys::*;
 use crate::session::Session;
 use crate::temp_dir::TempDir;
@@ -79,7 +79,7 @@ fn search_highlights_the_match() {
     sc.expect(" line 150-");
     assert!(sc.screen.shown.style_of("line-150").reverse);
 
-    // The last query is offered again; a miss stays put and says so.
+    // The last query is offered again; with no other match it says so.
     sc.press(F7);
     sc.expect("LINE-150");
     sc.press(ENTER);
@@ -127,6 +127,7 @@ fn only_readable_files_open() {
         world.dir.chmod("left/locked", 0);
         sc.select("locked");
         sc.press(F3);
+        sc.expect_status("Cannot view locked: Permission denied", RED);
     }
     assert!(!sc.screen.shown.contains(" View "));
 }

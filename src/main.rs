@@ -16,18 +16,21 @@ mod version;
 
 use app::App;
 
-/// Best-effort terminal restore if the process is terminated externally. Only
-/// async-signal-safe calls are used: a direct write and `_exit`.
+/// Give the terminal back if the process is terminated externally. Only
+/// async-signal-safe calls are used.
 extern "C" fn handle_terminate(_signal: libc::c_int) {
-    const RESTORE: &[u8] = b"\x1b[?25h\x1b[?1049l";
-    unsafe {
-        libc::write(
-            libc::STDOUT_FILENO,
-            RESTORE.as_ptr() as *const libc::c_void,
-            RESTORE.len(),
-        );
-        libc::_exit(0);
-    }
+    terminal::emergency_restore();
+    unsafe { libc::_exit(0) };
+}
+
+/// Give the terminal back before a panic is reported: on the alternate screen
+/// the message would vanish, and the shell would be left in raw mode.
+fn restore_terminal_on_panic() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        terminal::emergency_restore();
+        report(info);
+    }));
 }
 
 fn main() {
@@ -44,6 +47,8 @@ fn main() {
     unsafe {
         libc::signal(libc::SIGTERM, handle_terminate as *const () as usize);
     }
+
+    restore_terminal_on_panic();
 
     App::new().run();
 }
