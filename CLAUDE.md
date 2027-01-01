@@ -17,18 +17,37 @@ cargo build                 # debug build
 cargo build --release       # optimized build (LTO, stripped)
 cargo run                   # build & run
 ./target/debug/sc           # run the compiled debug binary directly
-cargo fmt && cargo clippy   # both are expected to stay clean
+cargo fmt && cargo clippy --all-targets   # both are expected to stay clean
+cargo test                  # unit + end-to-end tests
+cargo test --test e2e viewer::   # one group of the end-to-end tests
 ```
 
 - The app puts the terminal into **raw mode + alternate screen**, so it must run in
   a real interactive TTY. It cannot be driven by piping stdin, and a build/CI shell
   won't render it.
-- There is **no test target**. Because the UI needs a TTY, behavioural changes are
-  verified by driving the binary inside a pty (Python's `pty` module works well:
-  fork, set the window size with `TIOCSWINSZ`, write key bytes, read everything
-  back) and comparing the captured frames against the previous build. Pure logic (permission/octal math, `Text` width helpers,
-  `paths::standardizing`) is best checked by isolating it in a throwaway binary
-  rather than wiring up a test harness.
+- Behavioural changes come with tests, see *Tests* below.
+
+## Tests
+
+Two layers, with no dev-dependencies:
+
+- **Unit tests** sit next to the module they test (`src/panel.rs` → `src/panel/tests.rs`),
+  so they reach private items. Shared helpers are in `src/test_support.rs`.
+- **End-to-end tests** (`tests/e2e/`) run the real binary in a pseudo-terminal. `World`
+  gives each test its own panel directories, `HOME`, config, `TMPDIR` and `PATH` (fake
+  programs go into its `bin`); `Session` presses keys and waits; `Screen` is a small
+  terminal emulator.
+
+Things to know before changing them:
+
+- `Session::press` returns once the key's effect is fully drawn: it sends SIGWINCH and
+  waits for the *next* frame to start. Never add sleeps; use `expect*` / `wait_until`.
+- `Screen` fails a test when a frame leaves a cell unpainted or prints past the edge, so
+  every end-to-end test also checks the full-repaint and width rules below.
+- Anything that depends on environment variables or the current directory belongs in the
+  end-to-end tests: the unit tests share one process.
+- `zip`, `unzip` and `tar` must be installed. Moves across filesystems use a temporary
+  disk image on macOS and `/dev/shm` on Linux (skipped if there is no second filesystem).
 
 ## Architecture
 
@@ -182,13 +201,18 @@ keep them when touching this function.
 - `usize` arithmetic on layout values uses `saturating_sub`, so a terminal too small
   for a layout clamps to zero instead of underflowing.
 
+## PR checks (GitHub Actions)
+
+[.github/workflows/check.yml](.github/workflows/check.yml) runs on every pull request:
+`fmt`, `clippy` (warnings are errors), `test-linux` and `test-macos`. Its Rust version is
+pinned to the one release.yml builds with; bump both together.
+
 ## Releases (GitHub Actions)
 
 [.github/workflows/release.yml](.github/workflows/release.yml) is started by hand
 (`workflow_dispatch`: the *Run workflow* button, or `gh workflow run release.yml`), always
 from `main` — semantic-release releases from no other branch. Merging to `main` releases
-nothing by itself, so several PRs can go out in one release. There is no PR/check workflow
-either, so `cargo fmt` / `cargo clippy` are not enforced by CI. Five jobs:
+nothing by itself, so several PRs can go out in one release. Five jobs:
 
 1. **`semantic-release`** ([.releaserc.json](.releaserc.json)) picks the next version
    from the Conventional Commits since the last tag, the most significant one winning —
@@ -199,7 +223,7 @@ either, so `cargo fmt` / `cargo clippy` are not enforced by CI. Five jobs:
    `$GITHUB_OUTPUT` by `@semantic-release/exec`.
 2. **`build`** — a matrix of four targets (`{aarch64,x86_64}-unknown-linux-musl`,
    `{aarch64,x86_64}-apple-darwin`) cross-compiled on one Linux runner in
-   `rust:1.97-trixie` with `cargo-zigbuild`. Before building it stamps the release
+   `rust:1.101-trixie` with `cargo-zigbuild`. Before building it stamps the release
    version into `src/version.rs` and `Cargo.toml`, so the committed values are
    placeholders and need no manual bump. The two Linux targets are also packed into
    `swift-commander_<version>_<arch>.deb` by
@@ -237,7 +261,8 @@ Traps the workflow comments explain, easy to break when editing it:
   unrelated `sc` (a spreadsheet, version 7.x, also `/usr/bin/sc`) that would outrank a
   package of ours with the same name, hence `Conflicts: sc`.
 - `CARGO_ZIGBUILD_VERSION` and `ZIG_VERSION` are pinned together — cargo-zigbuild has to
-  understand the zig it drives.
+  understand the zig it drives. zig also sets the minimum macOS of the binaries (now 15),
+  which README.md and the formula's `depends_on macos:` repeat.
 
 ## Behaviour worth knowing
 

@@ -193,3 +193,6 @@ impl CopyDialog {
         }])
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -198,3 +198,6 @@ fn system_time(secs: i64, nsecs: i64) -> Option<SystemTime> {
             .checked_add(Duration::new(0, nanos))
     }
 }
+
+#[cfg(test)]
+mod tests;

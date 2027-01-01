@@ -91,3 +91,6 @@ impl MkdirDialog {
         MkdirOutcome::Confirm(paths::join(&self.parent_dir, &name))
     }
 }
+
+#[cfg(test)]
+mod tests;

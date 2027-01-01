@@ -2751,9 +2751,12 @@ fn button_row(labels: &[&str], focused: i32, inner_w: usize) -> String {
 }
 
 fn progress_bar(fraction: f64, width: usize) -> String {
-    let bar_w = width.saturating_sub(5).max(1); // leave room for " 100%"
+    let bar_w = width.saturating_sub(7).max(1); // leave room for "[", "]" and " 100%"
     let filled = ((fraction * bar_w as f64).round() as usize).min(bar_w);
     let bar = format!("[{}{}]", "#".repeat(filled), "-".repeat(bar_w - filled));
     let pct = text::rjust(&format!("{}%", (fraction * 100.0).round() as i64), 4);
     text::fit(&format!("{bar} {pct}"), width)
 }
+
+#[cfg(test)]
+mod tests;

@@ -312,3 +312,6 @@ impl CopyJob {
         self.input = None;
     }
 }
+
+#[cfg(test)]
+mod tests;

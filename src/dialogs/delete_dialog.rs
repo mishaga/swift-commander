@@ -67,3 +67,6 @@ impl DeleteDialog {
         DeleteOutcome::Stay
     }
 }
+
+#[cfg(test)]
+mod tests;

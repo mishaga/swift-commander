@@ -111,3 +111,6 @@ pub fn unique_temp_dir(prefix: &str) -> String {
 pub fn to_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
+
+#[cfg(test)]
+mod tests;

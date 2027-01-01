@@ -73,3 +73,6 @@ pub fn width(s: &str) -> usize {
 pub fn spaces(n: usize) -> String {
     " ".repeat(n)
 }
+
+#[cfg(test)]
+mod tests;

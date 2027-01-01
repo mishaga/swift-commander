@@ -35,3 +35,6 @@ pub fn compact(bytes: u64) -> String {
         format!("{value:.1}{}", UNITS[unit])
     }
 }
+
+#[cfg(test)]
+mod tests;

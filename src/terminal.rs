@@ -83,6 +83,8 @@ fn write_out(s: &str) {
 }
 
 pub struct Terminal {
+    /// Descriptor keys are read from: standard input, except in tests.
+    input: libc::c_int,
     original: libc::termios,
     pub rows: usize,
     pub cols: usize,
@@ -91,6 +93,7 @@ pub struct Terminal {
 impl Terminal {
     pub fn new() -> Self {
         Terminal {
+            input: libc::STDIN_FILENO,
             original: unsafe { std::mem::zeroed() },
             rows: 24,
             cols: 80,
@@ -245,20 +248,14 @@ impl Terminal {
 
     fn read_byte(&self) -> Option<u8> {
         let mut b: u8 = 0;
-        let n = unsafe {
-            libc::read(
-                libc::STDIN_FILENO,
-                &mut b as *mut u8 as *mut libc::c_void,
-                1,
-            )
-        };
+        let n = unsafe { libc::read(self.input, &mut b as *mut u8 as *mut libc::c_void, 1) };
         if n == 1 { Some(b) } else { None }
     }
 
     /// True if there is input pending within `timeout_ms` milliseconds.
     fn input_ready(&self, timeout_ms: i32) -> bool {
         let mut pfd = libc::pollfd {
-            fd: libc::STDIN_FILENO,
+            fd: self.input,
             events: libc::POLLIN,
             revents: 0,
         };
@@ -279,13 +276,7 @@ impl Terminal {
     /// Read and decode a single key press (blocking).
     pub fn read_key(&self) -> Key {
         let mut b: u8 = 0;
-        let n = unsafe {
-            libc::read(
-                libc::STDIN_FILENO,
-                &mut b as *mut u8 as *mut libc::c_void,
-                1,
-            )
-        };
+        let n = unsafe { libc::read(self.input, &mut b as *mut u8 as *mut libc::c_void, 1) };
         if n == 0 {
             return Key::Eof; // stdin closed
         }
@@ -521,3 +512,6 @@ fn plain_key(code: i32) -> Key {
         _ => Key::Unknown,
     }
 }
+
+#[cfg(test)]
+mod tests;

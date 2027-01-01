@@ -12,6 +12,9 @@ class Sc < Formula
   version "@VERSION@"
 
   on_macos do
+    # the minimum the release binaries are linked for, see release.yml
+    depends_on macos: :sequoia
+
     on_arm do
       url "https://github.com/mishaga/sc/releases/download/#{version}/sc-macos-arm64.tar.gz"
       sha256 "@SHA256_MACOS_ARM64@"

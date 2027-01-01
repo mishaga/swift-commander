@@ -400,3 +400,6 @@ impl Panel {
         self.selected_path().unwrap_or_else(|| self.display_path())
     }
 }
+
+#[cfg(test)]
+mod tests;

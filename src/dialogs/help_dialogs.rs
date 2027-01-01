@@ -90,3 +90,6 @@ fn handle_help(key: Key) -> HelpOutcome {
         _ => HelpOutcome::Stay,
     }
 }
+
+#[cfg(test)]
+mod tests;

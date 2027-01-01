@@ -1,0 +1,57 @@
+name: check
+
+on:
+  pull_request:
+
+# A new push to the PR makes the run for the previous one pointless.
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Keep in step with the `rust` image in release.yml. Pinned, so a new lint or
+  # formatting rule in a fresh Rust does not fail an unrelated PR.
+  RUSTUP_TOOLCHAIN: "1.101"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "${RUSTUP_TOOLCHAIN}" --profile minimal --component rustfmt
+      - run: cargo fmt --check
+
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "${RUSTUP_TOOLCHAIN}" --profile minimal --component clippy
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
+  # Both systems `sc` supports: they differ in the tar they ship, in how a
+  # terminal behaves, and in the error texts.
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "${RUSTUP_TOOLCHAIN}" --profile minimal
+      - run: cargo test --locked
+
+  test-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "${RUSTUP_TOOLCHAIN}" --profile minimal
+      - run: cargo test --locked

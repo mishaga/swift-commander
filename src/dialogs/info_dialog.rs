@@ -213,3 +213,6 @@ impl InfoDialog {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

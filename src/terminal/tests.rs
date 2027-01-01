@@ -1,0 +1,179 @@
+use std::io::Write;
+use std::os::fd::AsRawFd;
+
+use super::*;
+use crate::test_support::TempDir;
+
+/// Every key `bytes` decode to, up to the end of input. Read from a file, which
+/// is always ready, so nothing here depends on timing.
+fn decode(bytes: &[u8]) -> Vec<Key> {
+    let dir = TempDir::new();
+    let file = std::fs::File::open(dir.file("keys", bytes)).unwrap();
+    let mut term = Terminal::new();
+    term.input = file.as_raw_fd();
+    let mut keys = Vec::new();
+    loop {
+        match term.read_key() {
+            Key::Eof => return keys,
+            key => keys.push(key),
+        }
+    }
+}
+
+#[test]
+fn control_bytes() {
+    for (byte, key) in [
+        (0x00, Key::Ctrl('2')),
+        (0x01, Key::Ctrl('a')),
+        (0x08, Key::Ctrl('h')),
+        (0x09, Key::Tab),
+        (0x0A, Key::Enter),
+        (0x0D, Key::Enter),
+        (0x1A, Key::Ctrl('z')),
+        (0x1C, Key::Ctrl('4')),
+        (0x1F, Key::Ctrl('7')),
+        (0x7F, Key::Backspace),
+    ] {
+        assert_eq!(decode(&[byte]), [key], "{byte:#x}");
+    }
+}
+
+#[test]
+fn text_in_any_language() {
+    let keys: Vec<Key> = "a ~я漢🙂".chars().map(Key::Char).collect();
+    assert_eq!(decode("a ~я漢🙂".as_bytes()), keys);
+}
+
+#[test]
+fn broken_utf8_is_unknown() {
+    for bytes in [
+        &b"\x80"[..],    // a stray continuation byte
+        b"\xD0",         // cut short
+        b"\xD0a",        // not a continuation
+        b"\xED\xA0\x80", // a surrogate: well-formed bytes, no such character
+    ] {
+        assert_eq!(decode(bytes), [Key::Unknown], "{bytes:x?}");
+    }
+    assert_eq!(Terminal::new().decode_text(0x1B), Key::Unknown);
+}
+
+#[test]
+fn escape_sequences() {
+    for (bytes, key) in [
+        ("\x1b", Key::Escape),
+        ("\x1bx", Key::Escape),
+        // SS3
+        ("\x1bO", Key::Escape),
+        ("\x1bOA", Key::Up),
+        ("\x1bOB", Key::Down),
+        ("\x1bOC", Key::Right),
+        ("\x1bOD", Key::Left),
+        ("\x1bOH", Key::Home),
+        ("\x1bOF", Key::End),
+        ("\x1bOP", Key::Function(1)),
+        ("\x1bOS", Key::Function(4)),
+        ("\x1bOZ", Key::Unknown),
+        // CSI
+        ("\x1b[", Key::Unknown),
+        ("\x1b[A", Key::Up),
+        ("\x1b[B", Key::Down),
+        ("\x1b[C", Key::Right),
+        ("\x1b[D", Key::Left),
+        ("\x1b[H", Key::Home),
+        ("\x1b[F", Key::End),
+        ("\x1b[1;2A", Key::ShiftUp),
+        ("\x1b[1;2B", Key::ShiftDown),
+        ("\x1b[1;5A", Key::Up),
+        ("\x1b[1;2P", Key::Function(1)),
+        ("\x1b[Z", Key::Unknown),
+        // kitty / CSI-u
+        ("\x1b[27u", Key::Escape),
+        ("\x1b[115;5u", Key::Ctrl('s')),
+        ("\x1b[115:83;5:1u", Key::Ctrl('s')),
+        ("\x1b[u", Key::Unknown),
+        // xterm modifyOtherKeys
+        ("\x1b[27;5;51~", Key::Ctrl('3')),
+        ("\x1b[27;5;83~", Key::Ctrl('s')),
+        ("\x1b[27;1;27~", Key::Escape),
+    ] {
+        assert_eq!(decode(bytes.as_bytes()), [key], "{bytes:?}");
+    }
+}
+
+#[test]
+fn tilde_sequences() {
+    for (number, key) in [
+        (1, Key::Home),
+        (2, Key::Insert),
+        (4, Key::End),
+        (5, Key::PageUp),
+        (6, Key::PageDown),
+        (11, Key::Function(1)),
+        (12, Key::Function(2)),
+        (13, Key::Function(3)),
+        (14, Key::Function(4)),
+        (15, Key::Function(5)),
+        (17, Key::Function(6)),
+        (18, Key::Function(7)),
+        (19, Key::Function(8)),
+        (20, Key::Function(9)),
+        (21, Key::Function(10)),
+        (23, Key::Function(11)),
+        (24, Key::Function(12)),
+        (99, Key::Unknown),
+    ] {
+        assert_eq!(map_csi_tilde(&number.to_string()), key, "{number}");
+    }
+}
+
+#[test]
+fn only_plain_ctrl_combinations_mean_anything() {
+    assert_eq!(modified_key('a' as i32, 5), Key::Ctrl('a'));
+    assert_eq!(modified_key('a' as i32, 3), Key::Unknown); // Alt
+    assert_eq!(modified_key(0x44F, 5), Key::Unknown); // not ASCII
+}
+
+#[test]
+fn unmodified_reports_are_ordinary_keys() {
+    for (code, key) in [
+        (27, Key::Escape),
+        (13, Key::Enter),
+        (9, Key::Tab),
+        (127, Key::Backspace),
+        (0x44F, Key::Char('я')),
+        (0xD800, Key::Unknown),
+        (5, Key::Unknown),
+    ] {
+        assert_eq!(plain_key(code), key, "{code}");
+    }
+}
+
+#[test]
+fn pending_input_is_polled_without_blocking() {
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let mut term = Terminal::new();
+    term.input = reader.as_raw_fd();
+    assert_eq!(term.read_key_if_ready(0), None);
+    writer.write_all(b"x").unwrap();
+    assert_eq!(term.read_key_if_ready(1000), Some(Key::Char('x')));
+    // With the writer still open nothing follows these, so the decoder gives up.
+    writer.write_all(b"\x1b").unwrap();
+    assert_eq!(term.read_key(), Key::Escape);
+    writer.write_all(b"\xD0").unwrap();
+    assert_eq!(term.read_key(), Key::Unknown);
+}
+
+#[test]
+fn failed_read_reports_a_pending_resize_once() {
+    let mut term = Terminal::new();
+    term.input = -1;
+    assert_eq!(term.read_key(), Key::Unknown);
+    handle_window_resize(libc::SIGWINCH);
+    assert_eq!(term.read_key(), Key::Resize);
+    assert_eq!(term.read_key(), Key::Unknown);
+}
+
+#[test]
+fn cursor_is_addressed_by_row_then_column() {
+    assert_eq!(move_cursor(3, 14), "\x1b[3;14H");
+}

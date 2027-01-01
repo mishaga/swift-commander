@@ -23,3 +23,6 @@ pub fn validation_error(name: &str, directory: &str) -> Option<String> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests;

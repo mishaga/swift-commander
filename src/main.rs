@@ -9,6 +9,8 @@ mod file_viewer;
 mod panel;
 mod settings;
 mod terminal;
+#[cfg(test)]
+mod test_support;
 mod utils;
 mod version;
 

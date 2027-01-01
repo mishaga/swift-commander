@@ -68,3 +68,6 @@ pub fn capture(path: &str, arguments: &[&str], directory: Option<&str>) -> Optio
     let status = output.status.code().unwrap_or(-1);
     Some((status, String::from_utf8_lossy(&output.stderr).into_owned()))
 }
+
+#[cfg(test)]
+mod tests;

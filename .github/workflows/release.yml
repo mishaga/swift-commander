@@ -22,8 +22,11 @@ env:
   # the Mach-O output, which is what makes it runnable on Apple Silicon — so
   # nothing may rewrite the binary after the link (see the strip note below).
   # Both versions are pinned: cargo-zigbuild has to understand the zig it drives.
-  CARGO_ZIGBUILD_VERSION: 0.23.0
-  ZIG_VERSION: 0.16.0
+  # zig also decides the oldest macOS the binaries support (0.17 means macOS 15;
+  # MACOSX_DEPLOYMENT_TARGET has no effect). After bumping it, look at `minos` in
+  # `otool -l sc` and keep README.md and .github/homebrew/sc.rb in step.
+  CARGO_ZIGBUILD_VERSION: 0.25.1
+  ZIG_VERSION: 0.17.1
 
 
 jobs:
@@ -67,7 +70,7 @@ jobs:
     if: needs.semantic-release.outputs.version != ''
     runs-on: ubuntu-latest
     # `container` cannot read `env`, so the image is pinned right here
-    container: rust:1.97-trixie
+    container: rust:1.101-trixie
     strategy:
       fail-fast: true
       matrix:

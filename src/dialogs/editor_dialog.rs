@@ -155,3 +155,6 @@ impl EditorDialog {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

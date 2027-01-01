@@ -109,3 +109,6 @@ pub fn current_user() -> Option<String> {
 pub fn current_group() -> Option<String> {
     group_for_gid(unsafe { libc::getegid() })
 }
+
+#[cfg(test)]
+mod tests;

@@ -628,3 +628,6 @@ fn run(args: &[&str]) -> Option<(i32, Vec<u8>)> {
     let output = Command::new("/usr/bin/env").args(args).output().ok()?;
     Some((output.status.code().unwrap_or(-1), output.stdout))
 }
+
+#[cfg(test)]
+mod tests;

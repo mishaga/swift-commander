@@ -118,3 +118,6 @@ fn parse_problem(content: &str, error: &toml::de::Error) -> String {
         None => message,
     }
 }
+
+#[cfg(test)]
+mod tests;
