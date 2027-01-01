@@ -215,8 +215,8 @@ wrap_lines = false
 `default_editor` is the editor's command: `vim`, `nano`, `nvim`, `micro`,
 `emacs`, `hx`, `mcedit`, `vi`, `joe` or `kak`. Keys left out keep their defaults.
 If the file cannot be read or parsed, `sc` says so in the status bar and starts
-with the defaults; saving from the dialog then replaces it. Saving does not keep
-comments.
+with the defaults; saving from the dialog then replaces it. Saving rewrites the
+whole file, so comments and unknown keys are not kept.
 
 ## Build & run
 
@@ -265,7 +265,7 @@ docker run --rm -v "$PWD:/app" -w /app rust:1-alpine cargo build --release
 
 ## Dependencies
 
-Two direct ones:
+Three direct ones:
 
 - [`libc`](https://crates.io/crates/libc), the rust-lang project's raw POSIX
   bindings. It is needed for `termios` (raw mode), `poll`, `sigaction`
@@ -273,6 +273,8 @@ Two direct ones:
   standard library exposes.
 - [`toml`](https://crates.io/crates/toml), which reads and writes the settings
   file.
+- [`serde`](https://crates.io/crates/serde), whose derive macros map that file
+  onto the settings struct.
 
 Everything else — the terminal driver, key decoding, layout, archive browsing,
 the copy engine — is written by hand.

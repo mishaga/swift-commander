@@ -181,8 +181,8 @@ impl App {
         let (settings, problem) = Settings::load();
         App {
             term: Terminal::new(),
-            left: Panel::new(&cwd, settings.show_hidden),
-            right: Panel::new(&cwd, settings.show_hidden),
+            left: Panel::new(&cwd, settings.panels.show_hidden),
+            right: Panel::new(&cwd, settings.panels.show_hidden),
             active_is_left: true,
             running: true,
             content_rows: 1,
@@ -207,7 +207,7 @@ impl App {
             command_dialog: None,
             search_field: None,
             search_matched: true,
-            human_sizes: settings.human_sizes,
+            human_sizes: settings.panels.human_sizes,
             settings,
             show_perms: true,
             show_owner: true,
@@ -974,7 +974,7 @@ impl App {
             ));
             return;
         }
-        let command = &self.settings.default_editor;
+        let command = &self.settings.editor.default_editor;
         if !command.is_empty() {
             let problem = match editor_dialog::index_of(command) {
                 Some(index) if executable::find(command).is_some() => {
@@ -1070,9 +1070,9 @@ impl App {
                     return;
                 }
                 self.settings_dialog = None;
-                self.human_sizes = settings.human_sizes;
-                self.left.set_show_hidden(settings.show_hidden);
-                self.right.set_show_hidden(settings.show_hidden);
+                self.human_sizes = settings.panels.human_sizes;
+                self.left.set_show_hidden(settings.panels.show_hidden);
+                self.right.set_show_hidden(settings.panels.show_hidden);
                 self.settings = settings;
                 self.notice = Some(("Settings saved".to_string(), NoticeKind::Success));
             }
@@ -1428,7 +1428,11 @@ impl App {
                 return;
             };
         let path = self.active().selected_display_path();
-        self.viewer = Some(FileViewer::new(path, source, self.settings.wrap_lines));
+        self.viewer = Some(FileViewer::new(
+            path,
+            source,
+            self.settings.viewer.wrap_lines,
+        ));
     }
 
     /// Re-read both panels from disk (or their archive). Each cursor keeps its
@@ -2495,15 +2499,21 @@ fn render_settings_dialog(d: &SettingsDialog, rows: usize, cols: usize) -> Strin
         ),
         (
             SettingsFocus::ShowHidden,
-            checkbox(settings.show_hidden, "Show hidden files and directories"),
+            checkbox(
+                settings.panels.show_hidden,
+                "Show hidden files and directories",
+            ),
         ),
         (
             SettingsFocus::HumanSizes,
-            checkbox(settings.human_sizes, "Human-readable file sizes"),
+            checkbox(settings.panels.human_sizes, "Human-readable file sizes"),
         ),
         (
             SettingsFocus::WrapLines,
-            checkbox(settings.wrap_lines, "Wrap long lines in the file viewer"),
+            checkbox(
+                settings.viewer.wrap_lines,
+                "Wrap long lines in the file viewer",
+            ),
         ),
     ];
 

@@ -86,7 +86,7 @@ impl SettingsDialog {
     /// command typed into the file that is not in the list — that command,
     /// escaped so no control character can reach the terminal.
     pub fn editor_label(&self) -> String {
-        let command = &self.settings.default_editor;
+        let command = &self.settings.editor.default_editor;
         if command.is_empty() {
             return NOT_SET.to_string();
         }
@@ -104,7 +104,7 @@ impl SettingsDialog {
                 PickerOutcome::Cancel => self.picker = None,
                 PickerOutcome::Select(label) => {
                     self.picker = None;
-                    self.settings.default_editor = editor_dialog::EDITORS
+                    self.settings.editor.default_editor = editor_dialog::EDITORS
                         .iter()
                         .find(|editor| editor.label == label)
                         .map(|editor| editor.command.to_string())
@@ -130,9 +130,9 @@ impl SettingsDialog {
     fn activate(&mut self) -> SettingsOutcome {
         let settings = &mut self.settings;
         match self.focus {
-            SettingsFocus::ShowHidden => settings.show_hidden = !settings.show_hidden,
-            SettingsFocus::HumanSizes => settings.human_sizes = !settings.human_sizes,
-            SettingsFocus::WrapLines => settings.wrap_lines = !settings.wrap_lines,
+            SettingsFocus::ShowHidden => settings.panels.show_hidden = !settings.panels.show_hidden,
+            SettingsFocus::HumanSizes => settings.panels.human_sizes = !settings.panels.human_sizes,
+            SettingsFocus::WrapLines => settings.viewer.wrap_lines = !settings.viewer.wrap_lines,
             SettingsFocus::Editor => self.choose_editor(),
             SettingsFocus::Cancel => return SettingsOutcome::Cancel,
             SettingsFocus::Save => return SettingsOutcome::Save(settings.clone()),

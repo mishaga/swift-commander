@@ -5,9 +5,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 `sc` (Swift Commander) is a two-panel terminal file manager (à la Norton/Midnight
-Commander) written in Rust with **two dependencies** (`libc`, the rust-lang
-project's raw POSIX bindings, and `toml` for the settings file). It runs on macOS and Linux from a single Cargo
-binary target (`sc`, sources under `src/`). The repository lives on GitHub;
+Commander) written in Rust with **three dependencies** (`libc`, the rust-lang
+project's raw POSIX bindings, plus `toml` and `serde` for the settings file). It runs on
+macOS and Linux from a single Cargo binary target (`sc`, sources under `src/`). The repository lives on GitHub;
 releases are built by GitHub Actions (see *Releases* below).
 
 ## Commands
@@ -151,10 +151,12 @@ SIGTTIN/SIGTTOU the instant it touched the terminal, and we would hang in the wa
 F9 (`SettingsDialog`) and stored in `~/.config/swift-commander/config.toml`
 (`$XDG_CONFIG_HOME` is honoured). Only the dialog's Save writes the file: `Ctrl+H` and the
 viewer's `W` change the session state (`App::human_sizes`, `FileViewer::wrap`), which
-merely *starts* from the setting. The file is handled as a `toml::Table` rather than
-through serde derive, which avoids the proc-macro crates and lets a save carry over keys
-it does not know. Hidden entries are filtered in `Panel::reload`, so archives obey the
-setting too. To add a setting: a field + default + key constant in `settings.rs`, a
+merely *starts* from the setting. The struct mirrors the file through serde derive: one
+nested struct per section (`PanelSettings`, `EditorSettings`, `ViewerSettings`), one field
+per key, so renaming a field renames the key in users' files. `#[serde(default)]` covers
+missing keys; unknown ones are ignored on load, and a save rewrites the whole file, so
+they and any comments are dropped. Hidden entries are filtered in `Panel::reload`, so archives obey the
+setting too. To add a setting: a field + default in its section's struct in `settings.rs`, a
 focus/row in `SettingsDialog` and `render_settings_dialog`, and the README section.
 
 ### Path handling
