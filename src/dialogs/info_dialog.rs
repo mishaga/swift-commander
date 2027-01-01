@@ -6,6 +6,8 @@
 //! (`OwnerGroupSelector`). Rendering lives in `app`; this type owns the state
 //! and the keyboard behaviour.
 
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 use super::list_picker::ListPicker;
@@ -13,8 +15,8 @@ use super::text_field::TextField;
 use crate::components::file_name;
 use crate::components::owner_group_selector::OwnerGroupSelector;
 use crate::components::permissions_editor::PermissionsEditor;
+use crate::file_item::FileItem;
 use crate::terminal::Key;
-use crate::utils::paths;
 
 /// Which control currently has focus.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,6 +40,46 @@ impl InfoFocus {
             InfoFocus::Save => InfoFocus::Name,
         }
     }
+
+    fn previous(self) -> InfoFocus {
+        match self {
+            InfoFocus::Name => InfoFocus::Save,
+            InfoFocus::Owner => InfoFocus::Name,
+            InfoFocus::Group => InfoFocus::Owner,
+            InfoFocus::Perms => InfoFocus::Group,
+            InfoFocus::Cancel => InfoFocus::Perms,
+            InfoFocus::Save => InfoFocus::Cancel,
+        }
+    }
+}
+
+/// What the entry is, which the title tells.
+#[derive(Clone, Copy)]
+pub enum InfoKind {
+    File,
+    Directory,
+    Link,
+}
+
+impl InfoKind {
+    /// A symlink is one whatever it leads to, a directory included.
+    pub fn of(item: &FileItem) -> InfoKind {
+        if item.is_symlink {
+            InfoKind::Link
+        } else if item.is_dir {
+            InfoKind::Directory
+        } else {
+            InfoKind::File
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            InfoKind::File => "File info",
+            InfoKind::Directory => "Directory info",
+            InfoKind::Link => "Link info",
+        }
+    }
 }
 
 /// Result of handling a key.
@@ -46,24 +88,20 @@ pub enum InfoOutcome {
     Stay,
     /// Close, discard changes.
     Cancel,
-    /// `owner` / `group` are `Some` only when they were changed.
+    /// `perm` / `owner` / `group` are `Some` only when they were changed.
     Confirm {
-        old_path: String,
-        new_name: String,
-        perm: u32,
+        old_path: PathBuf,
+        new_name: OsString,
+        perm: Option<u32>,
         owner: Option<String>,
         group: Option<String>,
     },
 }
 
 pub struct InfoDialog {
-    pub directory: String,
-    pub original_name: String,
-    /// Kind of the entry being edited. Carried alongside the rest of its
-    /// metadata; the dialog body shows the same fields for either kind, so
-    /// nothing branches on it today.
-    #[allow(dead_code)]
-    pub is_directory: bool,
+    pub directory: PathBuf,
+    pub original_name: OsString,
+    pub kind: InfoKind,
     pub size: u64,
     /// Creation / last-modification timestamps, `None` when unavailable.
     pub created: Option<SystemTime>,
@@ -79,9 +117,9 @@ pub struct InfoDialog {
 impl InfoDialog {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        directory: &str,
-        name: &str,
-        is_directory: bool,
+        directory: impl Into<PathBuf>,
+        name: impl AsRef<OsStr>,
+        kind: InfoKind,
         size: u64,
         created: Option<SystemTime>,
         modified: Option<SystemTime>,
@@ -90,9 +128,9 @@ impl InfoDialog {
         group: &str,
     ) -> InfoDialog {
         InfoDialog {
-            directory: directory.to_string(),
-            original_name: name.to_string(),
-            is_directory,
+            directory: directory.into(),
+            original_name: name.as_ref().to_os_string(),
+            kind,
             size,
             created,
             modified,
@@ -104,8 +142,8 @@ impl InfoDialog {
         }
     }
 
-    pub fn original_path(&self) -> String {
-        paths::join(&self.directory, &self.original_name)
+    pub fn original_path(&self) -> PathBuf {
+        self.directory.join(&self.original_name)
     }
 
     /// `Some` while a user / group chooser is open on top of this dialog.
@@ -146,6 +184,10 @@ impl InfoDialog {
             }
             Key::Tab => {
                 self.focus = self.focus.next();
+                return InfoOutcome::Stay;
+            }
+            Key::ShiftTab => {
+                self.focus = self.focus.previous();
                 return InfoOutcome::Stay;
             }
             Key::Left => {
@@ -194,11 +236,12 @@ impl InfoDialog {
     }
 
     fn confirm(&mut self) -> InfoOutcome {
-        let new_name = self.field.text();
+        let new_name = self.field.name();
         // Only validate when the name actually changed: validating the unchanged
         // name would trip the "already exists" check against the entry itself.
         if new_name != self.original_name
-            && let Some(problem) = file_name::validation_error(&new_name, &self.directory)
+            && let Some(problem) =
+                file_name::rename_error(self.original_path(), &new_name, &self.directory)
         {
             self.error = Some(problem);
             self.focus = InfoFocus::Name;
@@ -207,7 +250,7 @@ impl InfoDialog {
         InfoOutcome::Confirm {
             old_path: self.original_path(),
             new_name,
-            perm: self.perms.perm,
+            perm: self.perms.changed(),
             owner: self.owner_group.changed_owner(),
             group: self.owner_group.changed_group(),
         }

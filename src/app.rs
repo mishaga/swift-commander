@@ -2,9 +2,10 @@
 //! loop.
 //!
 //! The whole event model is a single-threaded synchronous loop — no async, no
-//! threads. Each iteration: consume any pending resize → if a `CopyJob` is in
-//! flight, pump one slice of it (keeps the UI responsive and cancellable) →
-//! otherwise block on `read_key()` → `handle(key)` → `render()`.
+//! threads. Each iteration: consume any pending resize → if a `Task` (a copy, a
+//! deletion, an extraction) is in flight, work on it for a moment (keeps the UI
+//! responsive and the task cancellable) → otherwise block on `read_key()` →
+//! `handle(key)` → `render()`.
 //!
 //! Rendering is full-frame every iteration: `render_browser` rewrites every cell
 //! (both panels' rows, the status bar), then modal overlays are drawn on top
@@ -13,38 +14,46 @@
 //! stacking overlays (e.g. the `ListPicker` on top of `InfoDialog`) leaves no
 //! artifacts when the top one closes.
 
+mod render;
+
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::BufRead;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-use crate::components::owner_group_selector::OwnerGroupSelector;
-use crate::components::permissions_editor::PermissionsEditor;
 use crate::dialogs::command_dialog::{CommandDialog, CommandOutcome};
 use crate::dialogs::copy_dialog::{
     CopyDialog, CopyFocus, CopyItem, CopyMode, CopyOutcome, CopyRequest,
 };
 use crate::dialogs::copy_job::CopyJob;
-use crate::dialogs::delete_dialog::{DeleteDialog, DeleteFocus, DeleteOutcome};
-use crate::dialogs::editor_dialog::{self, EditorDialog, EditorFocus, EditorOutcome};
-use crate::dialogs::help_dialogs::{HelpOutcome, MainHelpDialog, ViewerHelpDialog};
-use crate::dialogs::info_dialog::{InfoDialog, InfoFocus, InfoOutcome};
+use crate::dialogs::delete_dialog::{DeleteDialog, DeleteOutcome};
+use crate::dialogs::delete_job::DeleteJob;
+use crate::dialogs::editor_dialog::{self, EditorDialog, EditorOutcome};
+use crate::dialogs::extract_job::ExtractJob;
+use crate::dialogs::help_dialogs::{HelpDialog, HelpOutcome};
+use crate::dialogs::info_dialog::{InfoDialog, InfoFocus, InfoKind, InfoOutcome};
+use crate::dialogs::job::{Job, Pace};
 use crate::dialogs::link_dialog::{LinkDialog, LinkFocus, LinkKind, LinkOutcome};
-use crate::dialogs::list_picker::ListPicker;
+use crate::dialogs::list_picker::{ListPicker, PickerOutcome};
 use crate::dialogs::make_file_dialog::{MakeFileDialog, MakeFileFocus, MakeFileOutcome};
 use crate::dialogs::mkdir_dialog::{MkdirDialog, MkdirFocus, MkdirOutcome};
-use crate::dialogs::settings_dialog::{SettingsDialog, SettingsFocus, SettingsOutcome};
+use crate::dialogs::settings_dialog::{SettingsDialog, SettingsOutcome};
 use crate::dialogs::text_field::TextField;
 use crate::dialogs::viewer_search_dialog::{
     Direction, SearchFocus, SearchOutcome, ViewerSearchDialog,
 };
 use crate::file_item::FileItem;
-use crate::file_viewer::{ByteSource, DataByteSource, FileByteSource, FileViewer};
+use crate::file_viewer::FileViewer;
 use crate::panel::Panel;
-use crate::settings::Settings;
-use crate::terminal::{Key, Terminal, move_cursor};
-use crate::utils::{
-    byte_size, date_format, executable, fs_util, paths, style, system_accounts, text,
-};
+use crate::settings::{ColumnSettings, Settings};
+use crate::sorting::Sorting;
+use crate::terminal::{Key, Terminal};
+use crate::utils::executable::{self, Output};
+use crate::utils::{fs_util, paths, system_accounts, text};
 
 /// Severity of a status-bar notice; picks the bar's colour (green / amber / red)
 /// so the message reads as a confirmation, a refusal, or a failure.
@@ -55,40 +64,55 @@ enum NoticeKind {
     Error,
 }
 
-fn notice_colour(kind: NoticeKind) -> &'static str {
-    match kind {
-        NoticeKind::Success => style::GREEN,
-        NoticeKind::Warning => style::AMBER,
-        NoticeKind::Error => style::RED,
+/// How long a task is worked on between two frames.
+const TASK_SLICE: Duration = Duration::from_millis(50);
+/// How long a task that waits for another program sleeps before it asks again,
+/// unless a key is pressed.
+const TASK_WAIT_MS: i32 = 10;
+
+/// An operation in progress. It takes entries of the active panel and, except for
+/// a deletion, puts them into the other one; neither can change meanwhile, as all
+/// keys go to the task.
+enum Task {
+    Copy(Box<CopyJob>),
+    Delete(DeleteJob),
+    Extract(Box<ExtractJob>),
+}
+
+impl Task {
+    fn job(&self) -> &dyn Job {
+        match self {
+            Task::Copy(job) => job.as_ref(),
+            Task::Delete(job) => job,
+            Task::Extract(job) => job.as_ref(),
+        }
+    }
+
+    fn job_mut(&mut self) -> &mut dyn Job {
+        match self {
+            Task::Copy(job) => job.as_mut(),
+            Task::Delete(job) => job,
+            Task::Extract(job) => job.as_mut(),
+        }
     }
 }
 
-/// Which optional columns a panel row shows, and whether sizes are compacted.
-/// Passed to the panel renderer so it needs nothing else from `App`.
-#[derive(Clone, Copy)]
-struct Columns {
-    perms: bool,
-    owner: bool,
-    group: bool,
-    size: bool,
-    created: bool,
-    modified: bool,
-    human_sizes: bool,
-}
-
-/// Widths of the variable columns, measured once per panel per frame.
-struct RowWidths {
-    owner: usize,
-    group: usize,
-    size: usize,
-    created: usize,
-    modified: usize,
-    inner: usize,
+/// What pasted text is typed into.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PasteTarget {
+    /// The command prompt, opened if it is not yet.
+    Command,
+    /// The focused single-line field of a dialog or the search bar.
+    Field,
+    Nothing,
 }
 
 /// Commands the prompt runs in place, each creating an entry the cursor should
 /// land on.
 const CREATE_COMMANDS: [&str; 2] = ["touch", "mkdir"];
+
+/// Characters of variables and patterns, whose meaning only the shell knows.
+const EXPANDED_BY_SHELL: [char; 5] = ['$', '*', '?', '[', '{'];
 
 pub struct App {
     term: Terminal,
@@ -97,6 +121,8 @@ pub struct App {
     active_is_left: bool,
     running: bool,
 
+    /// Whether the last frame was only a notice that the terminal is too small.
+    too_small: bool,
     /// Number of file rows currently visible in a panel — kept in sync during
     /// rendering so Page Up / Page Down can move by a screenful.
     content_rows: usize,
@@ -109,14 +135,14 @@ pub struct App {
     /// rendering; it decides where lines wrap and how far → may go.
     viewer_cols: usize,
     /// `Some` while the F1 help dialog is open over the file viewer.
-    viewer_help_dialog: Option<ViewerHelpDialog>,
+    viewer_help_dialog: Option<HelpDialog>,
     /// `Some` while the F7 search dialog is open over the file viewer.
     viewer_search_dialog: Option<ViewerSearchDialog>,
     /// Last text searched for in the viewer, pre-filled when the dialog reopens.
     last_viewer_search: String,
 
     /// `Some` while the F1 help dialog is open.
-    main_help_dialog: Option<MainHelpDialog>,
+    main_help_dialog: Option<HelpDialog>,
     /// `Some` while the F7 "new directory" dialog is open.
     mkdir_dialog: Option<MkdirDialog>,
     /// `Some` while the F8 delete confirmation is open.
@@ -131,16 +157,13 @@ pub struct App {
     link_dialog: Option<LinkDialog>,
     /// `Some` while the F9 settings dialog is open.
     settings_dialog: Option<SettingsDialog>,
+    /// `Some` while the Ctrl+O chooser of the active panel's order is open.
+    sort_picker: Option<ListPicker>,
     /// `Some` while the F5 copy / F6 move dialog is asking for a target name.
     copy_dialog: Option<CopyDialog>,
-    /// `Some` while a copy (or the copy half of a cross-filesystem move) is in
-    /// progress, driven cooperatively by the run loop.
-    copy_job: Option<CopyJob>,
-    /// Panel that receives the copy, refreshed when the job completes.
-    copy_target_is_left: Option<bool>,
-    /// Source panel of an in-progress move, refreshed when the job completes so
-    /// the moved-away entry disappears (`None` for a plain copy).
-    copy_source_is_left: Option<bool>,
+    /// `Some` while a long operation is in progress, driven cooperatively by the
+    /// run loop.
+    task: Option<Task>,
     /// `Some` while the "run command" input dialog is open (opened by typing any
     /// printable character in the browser, or empty with Ctrl+C).
     command_dialog: Option<CommandDialog>,
@@ -157,16 +180,10 @@ pub struct App {
     /// instead of the raw byte count. Starts from the setting of the same name;
     /// Ctrl+H toggles it for this session only.
     human_sizes: bool,
-    /// Which optional columns are shown in both panels, toggled with Ctrl+1
-    /// (Permission), Ctrl+2 (Owner), Ctrl+3 (Group), Ctrl+4 (Size), Ctrl+5
-    /// (Created) and Ctrl+6 (Modified). The first four are on by default; the
-    /// two date columns are off. The Name column is always shown.
-    show_perms: bool,
-    show_owner: bool,
-    show_group: bool,
-    show_size: bool,
-    show_created: bool,
-    show_modified: bool,
+    /// Which optional columns are shown in both panels (the Name column always
+    /// is). Starts from the settings; Ctrl+1 … Ctrl+6 toggle them for this
+    /// session only.
+    columns: ColumnSettings,
 
     /// Transient one-line message shown in the status bar (cleared on next key),
     /// paired with the severity that tints the bar.
@@ -175,16 +192,19 @@ pub struct App {
 
 impl App {
     pub fn new() -> App {
-        let cwd = std::env::current_dir()
-            .map(|p| fs_util::to_string(&p))
-            .unwrap_or_else(|_| "/".to_string());
+        let cwd = std::env::current_dir().unwrap_or_else(|_| "/".into());
         let (settings, problem) = Settings::load();
+        let panel = || {
+            let panels = &settings.panels;
+            Panel::new(&cwd, panels.show_hidden, panels.sorting())
+        };
         App {
             term: Terminal::new(),
-            left: Panel::new(&cwd, settings.panels.show_hidden),
-            right: Panel::new(&cwd, settings.panels.show_hidden),
+            left: panel(),
+            right: panel(),
             active_is_left: true,
             running: true,
+            too_small: false,
             content_rows: 1,
             viewer: None,
             viewer_rows: 1,
@@ -200,23 +220,22 @@ impl App {
             editor_dialog: None,
             link_dialog: None,
             settings_dialog: None,
+            sort_picker: None,
             copy_dialog: None,
-            copy_job: None,
-            copy_target_is_left: None,
-            copy_source_is_left: None,
+            task: None,
             command_dialog: None,
             search_field: None,
             search_matched: true,
             human_sizes: settings.panels.human_sizes,
+            columns: settings.panels.columns,
             settings,
-            show_perms: true,
-            show_owner: true,
-            show_group: true,
-            show_size: true,
-            show_created: false,
-            show_modified: false,
             notice: problem.map(|message| (message, NoticeKind::Warning)),
         }
+    }
+
+    /// Show `directory` in the left panel, which starts as the active one.
+    pub fn open_directory(&mut self, directory: &Path) {
+        self.left.change_directory(directory);
     }
 
     fn active(&self) -> &Panel {
@@ -251,26 +270,6 @@ impl App {
         }
     }
 
-    fn panel_mut(&mut self, is_left: bool) -> &mut Panel {
-        if is_left {
-            &mut self.left
-        } else {
-            &mut self.right
-        }
-    }
-
-    fn columns(&self) -> Columns {
-        Columns {
-            perms: self.show_perms,
-            owner: self.show_owner,
-            group: self.show_group,
-            size: self.show_size,
-            created: self.show_created,
-            modified: self.show_modified,
-            human_sizes: self.human_sizes,
-        }
-    }
-
     // MARK: - Run loop
 
     pub fn run(&mut self) {
@@ -278,6 +277,7 @@ impl App {
         self.term.enter_alt_screen();
         self.term.hide_cursor();
         self.term.enable_enhanced_keys();
+        self.term.enable_bracketed_paste();
         self.term.observe_resize();
 
         self.render();
@@ -287,8 +287,8 @@ impl App {
                 self.render();
                 continue;
             }
-            if self.copy_job.is_some() {
-                self.pump_copy();
+            if self.task.is_some() {
+                self.work();
             } else {
                 let key = self.term.read_key();
                 if key != Key::Resize {
@@ -301,77 +301,107 @@ impl App {
         }
 
         self.term.stop_observing_resize();
+        self.term.disable_bracketed_paste();
         self.term.disable_enhanced_keys();
         self.term.show_cursor();
         self.term.leave_alt_screen();
         self.term.disable_raw_mode();
     }
 
-    // MARK: - Copy
+    // MARK: - Long operations
 
-    /// Advance an in-progress copy by one slice, then poll for a cancel key.
-    fn pump_copy(&mut self) {
-        if let Some(job) = self.copy_job.as_mut() {
-            job.pump(4 * 1024 * 1024);
-        }
-        if let Some(key) = self.term.read_key_if_ready(0)
-            && (key == Key::Escape || key == Key::Enter)
-            && let Some(job) = self.copy_job.as_mut()
-        {
-            job.cancel();
-        }
-        if self
-            .copy_job
-            .as_ref()
-            .map(|j| j.is_finished)
-            .unwrap_or(false)
-        {
-            self.finish_copy();
-        }
+    /// Begin an operation. It gets its first slice at once: most are over by then
+    /// and should not flash a progress box.
+    fn start(&mut self, task: Task) {
+        self.task = Some(task);
+        self.work();
     }
 
-    fn finish_copy(&mut self) {
-        let Some(job) = self.copy_job.take() else {
+    /// Work on the task in progress for a moment. Esc or Enter cancels it, unless
+    /// there is no room to show what would be cancelled.
+    fn work(&mut self) {
+        let Some(task) = self.task.as_mut() else {
             return;
         };
-        let verb = if job.is_move { "Move" } else { "Copy" };
-        if let Some(error) = &job.error {
-            self.notice = Some((format!("{verb} failed: {error}"), NoticeKind::Error));
-        } else if job.was_cancelled {
-            self.notice = Some((format!("{verb} cancelled"), NoticeKind::Warning));
-        } else {
-            let message = if job.root_count() == 1 {
-                let name = job.dest_name();
-                if let Some(is_left) = self.copy_target_is_left {
-                    self.panel_mut(is_left).reload_selecting(&name);
-                }
-                if job.is_move {
-                    format!("Moved to {name}")
-                } else {
-                    format!("Copied to {name}")
-                }
-            } else {
-                if let Some(is_left) = self.copy_target_is_left {
-                    self.panel_mut(is_left).reload();
-                }
-                format!(
-                    "{} {} items",
-                    if job.is_move { "Moved" } else { "Copied" },
-                    job.root_count()
-                )
+        let job = task.job_mut();
+        let started = Instant::now();
+        while !job.is_finished() && started.elapsed() < TASK_SLICE {
+            let pace = job.advance();
+            if job.is_finished() {
+                break; // a key pressed by now is meant for the panels
+            }
+            let wait = match pace {
+                Pace::Busy => 0,
+                Pace::Waiting => TASK_WAIT_MS,
             };
-            self.notice = Some((message, NoticeKind::Success));
+            match self.term.read_key_if_ready(wait) {
+                Some(Key::Escape | Key::Enter) if !self.too_small => job.cancel(),
+                Some(_) => break, // it may have been a resize
+                None => {}
+            }
+        }
+        if job.is_finished() {
+            self.finish_task();
+        }
+    }
+
+    /// Report how the task ended, and show what it did in both panels: one that
+    /// stopped halfway has done something too.
+    fn finish_task(&mut self) {
+        let Some(task) = self.task.take() else {
+            return;
+        };
+        let (verb, done) = match &task {
+            Task::Copy(job) if job.is_move => ("Move", "Moved"),
+            Task::Copy(_) => ("Copy", "Copied"),
+            Task::Delete(_) => ("Delete", "Deleted"),
+            Task::Extract(_) => ("Extract", "Extracted"),
+        };
+        let (error, was_cancelled, count, name) = match &task {
+            Task::Copy(job) => (
+                &job.error,
+                job.was_cancelled,
+                job.root_count(),
+                job.dest_name(),
+            ),
+            Task::Delete(job) => (
+                &job.error,
+                job.was_cancelled,
+                job.root_count,
+                job.name.clone(),
+            ),
+            Task::Extract(job) => (
+                &job.error,
+                job.was_cancelled,
+                job.root_count,
+                job.dest_name.clone(),
+            ),
+        };
+        self.notice = Some(if let Some(error) = error {
+            (format!("{verb} failed: {error}"), NoticeKind::Error)
+        } else if was_cancelled {
+            (format!("{verb} cancelled"), NoticeKind::Warning)
+        } else {
             // The operation consumed the selection it was started from.
             self.active_mut().marked.clear();
+            let shown_name = fs_util::to_string(&name);
+            let message = match &task {
+                _ if count != 1 => format!("{done} {count} items"),
+                Task::Delete(_) => format!("{done} {shown_name}"),
+                _ => format!("{done} to {shown_name}"),
+            };
+            (message, NoticeKind::Success)
+        });
+        let succeeded = error.is_none() && !was_cancelled;
+        if succeeded && count == 1 && !matches!(task, Task::Delete(_)) {
+            self.other_mut().reload_selecting(&name);
+        } else {
+            self.other_mut().reload();
         }
-        // A move removed the source entry, so refresh the panel it came from
-        // (harmless on cancel/failure, where the source is left in place).
-        if let Some(is_left) = self.copy_source_is_left {
-            self.panel_mut(is_left).reload();
-        }
-        self.copy_target_is_left = None;
-        self.copy_source_is_left = None;
+        self.active_mut().reload();
     }
+
+    // MARK: - Copy
 
     /// The entries a copy / move / delete applies to: every marked entry in the
     /// active panel, or the one under the cursor when nothing is marked. ".."
@@ -424,12 +454,12 @@ impl App {
                 source: if in_archive {
                     panel.child_inner(&item.name)
                 } else {
-                    paths::join(&panel.path, &item.name)
+                    panel.path.join(&item.name)
                 },
                 is_dir: item.is_dir,
             })
             .collect();
-        self.copy_dialog = Some(CopyDialog::new(items, &dest_dir, mode));
+        self.copy_dialog = Some(CopyDialog::new(items, dest_dir, mode));
     }
 
     /// Open the move dialog for the marked entries (or the one under the
@@ -461,11 +491,11 @@ impl App {
             .iter()
             .map(|item| CopyItem {
                 name: item.name.clone(),
-                source: paths::join(dir, &item.name),
+                source: dir.join(&item.name),
                 is_dir: item.is_dir,
             })
             .collect();
-        self.copy_dialog = Some(CopyDialog::new(items, &dest_dir, CopyMode::Move));
+        self.copy_dialog = Some(CopyDialog::new(items, dest_dir, CopyMode::Move));
     }
 
     fn handle_copy_dialog(&mut self, key: Key) {
@@ -479,12 +509,10 @@ impl App {
             CopyOutcome::Confirm(requests) => {
                 self.copy_dialog = None;
                 match mode {
-                    CopyMode::Extract => self.perform_extract(&requests),
+                    CopyMode::Extract => self.perform_extract(requests),
                     CopyMode::Copy => {
-                        self.copy_target_is_left = Some(!self.active_is_left);
-                        let pairs: Vec<(String, String)> =
-                            requests.into_iter().map(|r| (r.source, r.dest)).collect();
-                        self.copy_job = Some(CopyJob::new(&pairs, false));
+                        let pairs = requests.into_iter().map(|r| (r.source, r.dest)).collect();
+                        self.start(Task::Copy(Box::new(CopyJob::new(pairs, false))));
                     }
                     CopyMode::Move => self.perform_move(&requests),
                 }
@@ -498,10 +526,10 @@ impl App {
     /// progress. All sources live in one directory and all dests in another, so
     /// in practice the whole set goes one way or the other.
     fn perform_move(&mut self, requests: &[CopyRequest]) {
-        let mut pending: Vec<(String, String)> = Vec::new(); // needs the copy job
-        let mut last_name = String::new();
+        let mut pending: Vec<(PathBuf, PathBuf)> = Vec::new(); // needs the copy job
+        let mut last_name = OsString::new();
         for request in requests {
-            match fs::rename(&request.source, &request.dest) {
+            match fs_util::rename_new(&request.source, &request.dest) {
                 Ok(()) => last_name = paths::last_component(&request.dest),
                 Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
                     // Different filesystems: rename can't cross them, so copy
@@ -510,7 +538,7 @@ impl App {
                 }
                 Err(e) => {
                     self.notice = Some((
-                        format!("Move failed: {}", fs_util::message(&e)),
+                        format!("Move failed: {}", fs_util::explain(&request.source, &e)),
                         NoticeKind::Error,
                     ));
                     self.active_mut().reload();
@@ -520,13 +548,12 @@ impl App {
             }
         }
         if !pending.is_empty() {
-            self.copy_target_is_left = Some(!self.active_is_left);
-            self.copy_source_is_left = Some(self.active_is_left);
-            self.copy_job = Some(CopyJob::new(&pending, true));
+            self.start(Task::Copy(Box::new(CopyJob::new(pending, true))));
             return;
         }
         if requests.len() == 1 {
-            self.notice = Some((format!("Moved to {last_name}"), NoticeKind::Success));
+            let name = fs_util::to_string(&last_name);
+            self.notice = Some((format!("Moved to {name}"), NoticeKind::Success));
             self.active_mut().reload();
             self.other_mut().reload_selecting(&last_name);
         } else {
@@ -539,43 +566,18 @@ impl App {
         }
     }
 
-    /// Unarchive the requested archive entries onto the real filesystem, then
-    /// refresh the receiving panel. Stops at the first failure — entries
-    /// extracted before it stay in place.
-    fn perform_extract(&mut self, requests: &[CopyRequest]) {
-        let failure = match &self.active().archive {
-            Some(reader) => requests
-                .iter()
-                .find_map(|r| reader.extract(&r.source, &r.dest, r.is_dir)),
-            None => return,
-        };
-        match failure {
-            Some(error) => {
-                self.notice = Some((format!("Extract failed: {error}"), NoticeKind::Error));
-                self.other_mut().reload();
-            }
-            None => {
-                if requests.len() == 1 {
-                    let name = paths::last_component(&requests[0].dest);
-                    self.notice = Some((format!("Extracted to {name}"), NoticeKind::Success));
-                    self.other_mut().reload_selecting(&name);
-                } else {
-                    self.notice = Some((
-                        format!("Extracted {} items", requests.len()),
-                        NoticeKind::Success,
-                    ));
-                    self.other_mut().reload();
-                }
-                // The operation consumed the selection it was started from.
-                self.active_mut().marked.clear();
-            }
+    /// Unarchive the requested archive entries onto the real filesystem.
+    fn perform_extract(&mut self, requests: Vec<CopyRequest>) {
+        if let Some(reader) = &self.active().archive {
+            let job = ExtractJob::new(Rc::clone(reader), requests);
+            self.start(Task::Extract(Box::new(job)));
         }
     }
 
     // MARK: - Help
 
     fn handle_main_help_dialog(&mut self, key: Key) {
-        if let Some(dialog) = self.main_help_dialog.as_ref()
+        if let Some(dialog) = self.main_help_dialog.as_mut()
             && matches!(dialog.handle(key), HelpOutcome::Close)
         {
             self.main_help_dialog = None;
@@ -595,7 +597,7 @@ impl App {
             return;
         }
         let dir = self.active().path.clone();
-        self.mkdir_dialog = Some(MkdirDialog::new(&dir));
+        self.mkdir_dialog = Some(MkdirDialog::new(dir));
     }
 
     fn handle_mkdir_dialog(&mut self, key: Key) {
@@ -613,11 +615,12 @@ impl App {
         }
     }
 
-    fn create_directory(&mut self, path: &str) {
+    fn create_directory(&mut self, path: &Path) {
         let name = paths::last_component(path);
         match fs::create_dir(path) {
             Ok(()) => {
-                self.notice = Some((format!("Created {name}"), NoticeKind::Success));
+                let shown_name = fs_util::to_string(&name);
+                self.notice = Some((format!("Created {shown_name}"), NoticeKind::Success));
                 self.active_mut().reload_selecting(&name);
             }
             Err(e) => {
@@ -651,7 +654,7 @@ impl App {
         let any_dir = operands.iter().any(|item| item.is_dir);
         let targets = operands
             .iter()
-            .map(|item| (item.name.clone(), paths::join(dir, &item.name)))
+            .map(|item| (item.name.clone(), dir.join(&item.name)))
             .collect();
         self.delete_dialog = Some(DeleteDialog::new(targets, any_dir));
     }
@@ -666,35 +669,9 @@ impl App {
             DeleteOutcome::Cancel => self.delete_dialog = None,
             DeleteOutcome::Confirm(paths) => {
                 self.delete_dialog = None;
-                self.perform_delete(&paths);
+                self.start(Task::Delete(DeleteJob::new(paths)));
             }
         }
-    }
-
-    /// Delete each path, stopping at the first failure — entries removed
-    /// before it stay removed (their marks disappear with them on reload).
-    fn perform_delete(&mut self, paths: &[String]) {
-        let mut failure: Option<String> = None;
-        for path in paths {
-            if let Err(e) = fs_util::remove_item(path) {
-                failure = Some(fs_util::message(&e));
-                break;
-            }
-        }
-        self.notice = Some(match failure {
-            Some(error) => (format!("Delete failed: {error}"), NoticeKind::Error),
-            None if paths.len() == 1 => (
-                format!("Deleted {}", paths::last_component(&paths[0])),
-                NoticeKind::Success,
-            ),
-            None => (
-                format!("Deleted {} items", paths.len()),
-                NoticeKind::Success,
-            ),
-        });
-        // Refresh both panels: the entries may have been visible in either, and
-        // reload() clamps the cursor if the active list got shorter.
-        self.refresh_panels();
     }
 
     // MARK: - File info / rename
@@ -716,10 +693,10 @@ impl App {
         }
         let directory = self.active().path.clone();
         self.info_dialog = Some(InfoDialog::new(
-            &directory,
+            directory,
             &item.name,
-            item.is_dir,
-            item.size,
+            InfoKind::of(&item),
+            item.size.unwrap_or(0),
             item.created,
             item.modified,
             item.perm,
@@ -749,49 +726,61 @@ impl App {
         }
     }
 
-    /// Apply the rename (if the name changed), the new permission bits, and any
-    /// owner / group change, then refresh both panels onto the updated entry.
+    /// Apply the rename, the new permission bits and the owner / group change —
+    /// each only if it was asked for — then refresh both panels onto the updated
+    /// entry. A symlink is changed itself, never the file it points to.
     fn apply_info(
         &mut self,
-        old_path: &str,
-        new_name: &str,
-        perm: u32,
+        old_path: &Path,
+        new_name: &OsStr,
+        perm: Option<u32>,
         owner: Option<String>,
         group: Option<String>,
     ) {
         let dir = paths::deleting_last_component(old_path);
         let old_name = paths::last_component(old_path);
-        let mut final_path = old_path.to_string();
+        let mut final_path = old_path.to_path_buf();
 
         if new_name != old_name {
-            final_path = paths::join(&dir, new_name);
-            if let Err(e) = fs_util::move_item(old_path, &final_path) {
-                self.fail_update(&e);
+            final_path = dir.join(new_name);
+            if let Err(problem) = rename(old_path, &final_path) {
+                self.fail_update(&problem);
+                self.active_mut().reload();
                 return;
             }
         }
-        if let Err(e) = fs::set_permissions(&final_path, Permissions::from_mode(perm)) {
-            self.fail_update(&e);
+        // A change of the owner or the group takes the set-id bits away, so the
+        // mode comes after it, and those bits are put back even if the mode was
+        // not touched: the dialog showed them.
+        let set_id_mode = fs::symlink_metadata(&final_path)
+            .ok()
+            .filter(|meta| !meta.is_symlink() && (owner.is_some() || group.is_some()))
+            .map(|meta| meta.permissions().mode() & 0o7777)
+            .filter(|mode| mode & 0o6000 != 0);
+        // Changing them usually needs elevated privileges, so it may fail on its
+        // own. That is reported as an error even though the rest of the update
+        // goes through.
+        let refusal = change_ownership(owner.as_deref(), group.as_deref(), &final_path);
+        if let Some(mode) = perm.or(set_id_mode)
+            && let Err(e) = fs_util::set_mode(&final_path, mode)
+        {
+            self.fail_update(&fs_util::message(&e));
+            self.active_mut().reload_selecting(new_name);
             return;
         }
-        // Owner / group are applied separately: changing them usually needs
-        // elevated privileges, so they may fail on their own after the rename
-        // and chmod above have already succeeded — report that as an error even
-        // though the rest of the update went through.
-        match change_ownership(owner.as_deref(), group.as_deref(), &final_path) {
+        match refusal {
             Some(failure) => self.notice = Some((failure, NoticeKind::Error)),
-            None => self.notice = Some((format!("Updated {new_name}"), NoticeKind::Success)),
+            None => {
+                let name = fs_util::to_string(new_name);
+                self.notice = Some((format!("Updated {name}"), NoticeKind::Success));
+            }
         }
         self.active_mut().reload_selecting(new_name);
         self.other_mut().reload();
     }
 
-    fn fail_update(&mut self, error: &std::io::Error) {
-        self.notice = Some((
-            format!("Update failed: {}", fs_util::message(error)),
-            NoticeKind::Error,
-        ));
-        self.active_mut().reload();
+    fn fail_update(&mut self, problem: &str) {
+        self.notice = Some((format!("Update failed: {problem}"), NoticeKind::Error));
         self.other_mut().reload();
     }
 
@@ -810,7 +799,7 @@ impl App {
         let owner = system_accounts::current_user().unwrap_or_else(|| "?".to_string());
         let group = system_accounts::current_group().unwrap_or_else(|| "?".to_string());
         let dir = self.active().path.clone();
-        self.make_file_dialog = Some(MakeFileDialog::new(&dir, &owner, &group));
+        self.make_file_dialog = Some(MakeFileDialog::new(dir, &owner, &group));
     }
 
     fn handle_make_file_dialog(&mut self, key: Key) {
@@ -835,13 +824,26 @@ impl App {
 
     /// Create an empty file with the chosen permissions, then apply any owner /
     /// group change and refresh both panels onto the new entry.
-    fn create_file(&mut self, path: &str, perm: u32, owner: Option<String>, group: Option<String>) {
+    fn create_file(
+        &mut self,
+        path: &Path,
+        perm: u32,
+        owner: Option<String>,
+        group: Option<String>,
+    ) {
         let name = paths::last_component(path);
+        // Owner / group usually need elevated privileges, so they may fail on
+        // their own — that is reported as an error even though the file was
+        // created. The mode comes last: such a change takes the set-id bits away.
+        let mut refusal = None;
         let created = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(path)
-            .and_then(|_| fs::set_permissions(path, Permissions::from_mode(perm)));
+            .and_then(|_| {
+                refusal = change_ownership(owner.as_deref(), group.as_deref(), path);
+                fs::set_permissions(path, Permissions::from_mode(perm))
+            });
         if let Err(e) = created {
             self.notice = Some((
                 format!("Create failed: {}", fs_util::message(&e)),
@@ -851,12 +853,12 @@ impl App {
             self.other_mut().reload();
             return;
         }
-        // Owner / group usually need elevated privileges, so they may fail on
-        // their own after the file and its mode are already in place — report
-        // that as an error even though the file was created.
-        match change_ownership(owner.as_deref(), group.as_deref(), path) {
+        match refusal {
             Some(failure) => self.notice = Some((failure, NoticeKind::Error)),
-            None => self.notice = Some((format!("Created {name}"), NoticeKind::Success)),
+            None => {
+                let shown_name = fs_util::to_string(&name);
+                self.notice = Some((format!("Created {shown_name}"), NoticeKind::Success));
+            }
         }
         self.active_mut().reload_selecting(&name);
         self.other_mut().reload();
@@ -893,7 +895,7 @@ impl App {
             &self.active().path,
             &item.name,
             item.is_dir && !item.is_symlink,
-            &self.other().path,
+            self.other().path.clone(),
         ));
     }
 
@@ -920,7 +922,7 @@ impl App {
     /// entry. A symlink stores the source's absolute path, so it keeps working
     /// wherever the link lives; a hard link fails with the OS's own message
     /// across filesystems.
-    fn create_link(&mut self, source_path: &str, link_path: &str, kind: LinkKind) {
+    fn create_link(&mut self, source_path: &Path, link_path: &Path, kind: LinkKind) {
         let name = paths::last_component(link_path);
         let result = match kind {
             LinkKind::Symlink => std::os::unix::fs::symlink(source_path, link_path),
@@ -928,7 +930,8 @@ impl App {
         };
         match result {
             Ok(()) => {
-                self.notice = Some((format!("Linked {name}"), NoticeKind::Success));
+                let shown_name = fs_util::to_string(&name);
+                self.notice = Some((format!("Linked {shown_name}"), NoticeKind::Success));
                 self.other_mut().reload_selecting(&name);
             }
             Err(e) => {
@@ -959,9 +962,6 @@ impl App {
         let Some(item) = self.active().selected_item().cloned() else {
             return;
         };
-        if item.name == ".." {
-            return;
-        }
         let Some(path) = self.active().selected_path() else {
             return;
         };
@@ -989,7 +989,7 @@ impl App {
                 NoticeKind::Error,
             ));
         }
-        self.editor_dialog = Some(EditorDialog::new(&item.name));
+        self.editor_dialog = Some(EditorDialog::new(item.display_name()));
     }
 
     fn handle_editor_dialog(&mut self, key: Key) {
@@ -1026,8 +1026,8 @@ impl App {
             return;
         };
         let name = paths::last_component(&path);
-        let mut arguments: Vec<String> = editor.args.iter().map(|a| a.to_string()).collect();
-        arguments.push(path);
+        let mut arguments: Vec<&OsStr> = editor.args.iter().map(OsStr::new).collect();
+        arguments.push(path.as_os_str());
         if !self.run_external(&program, &arguments) {
             self.notice = Some((
                 format!("Could not launch {}", editor.command),
@@ -1042,7 +1042,7 @@ impl App {
     /// exits. The TUI is suspended for the duration (and restored afterwards) so
     /// the program drives the screen and keyboard directly. Returns false if the
     /// program could not be launched.
-    fn run_external(&mut self, program: &str, arguments: &[String]) -> bool {
+    fn run_external(&mut self, program: &Path, arguments: &[&OsStr]) -> bool {
         self.term.suspend();
         let launched = executable::run(program, arguments, None);
         self.term.resume();
@@ -1071,10 +1071,38 @@ impl App {
                 }
                 self.settings_dialog = None;
                 self.human_sizes = settings.panels.human_sizes;
-                self.left.set_show_hidden(settings.panels.show_hidden);
-                self.right.set_show_hidden(settings.panels.show_hidden);
+                self.columns = settings.panels.columns;
+                for panel in [&mut self.left, &mut self.right] {
+                    panel.set_show_hidden(settings.panels.show_hidden);
+                    panel.set_sorting(settings.panels.sorting());
+                }
                 self.settings = settings;
                 self.notice = Some(("Settings saved".to_string(), NoticeKind::Success));
+            }
+        }
+    }
+
+    // MARK: - Order
+
+    /// Open the Ctrl+O chooser of the order the active panel lists its entries in,
+    /// for this session.
+    fn start_sort_picker(&mut self) {
+        let current = self.active().sorting().label();
+        self.sort_picker = Some(ListPicker::new("Sort by", Sorting::labels(), Some(current)));
+    }
+
+    fn handle_sort_picker(&mut self, key: Key) {
+        let Some(picker) = self.sort_picker.as_mut() else {
+            return;
+        };
+        match picker.handle(key) {
+            PickerOutcome::Stay => {}
+            PickerOutcome::Cancel => self.sort_picker = None,
+            PickerOutcome::Select(label) => {
+                self.sort_picker = None;
+                if let Some(sorting) = Sorting::from_label(&label) {
+                    self.active_mut().set_sorting(sorting);
+                }
             }
         }
     }
@@ -1107,7 +1135,13 @@ impl App {
                 if let Some(target) = create_target(&command) {
                     self.run_create(&command, &target);
                 } else if let Some(dir) = self.cd_target(&command) {
-                    self.perform_cd(&dir);
+                    match dir {
+                        Some(dir) => self.perform_cd(&dir),
+                        None => {
+                            let problem = "cd: no previous directory".to_string();
+                            self.notice = Some((problem, NoticeKind::Error));
+                        }
+                    }
                 } else {
                     self.run_interactive(&command);
                 }
@@ -1117,34 +1151,54 @@ impl App {
 
     /// If `command` is a `cd` invocation, the absolute directory it targets:
     /// resolved against the active panel's directory, with `~` expanded and `..`
-    /// collapsed, and a bare `cd` going home. `None` for anything else.
-    fn cd_target(&self, command: &str) -> Option<String> {
+    /// collapsed, a bare `cd` going home, and `cd -` to where the panel was before
+    /// — `Some(None)` if it was nowhere else yet. `None` for anything else, which
+    /// includes `cd dir && make`: there `cd` is only the start of a command for
+    /// the shell.
+    fn cd_target(&self, command: &str) -> Option<Option<PathBuf>> {
+        if has_operators(command) {
+            return None;
+        }
         let words = shell_words(command);
         if words.first().map(String::as_str) != Some("cd") {
             return None;
         }
-        let Some(arg) = words.get(1) else {
-            return Some(paths::home_dir());
+        let panel = self.active();
+        let plain_argument = || {
+            let mut arguments = words[1..].iter();
+            arguments.find(|word| *word != "--").map(OsString::from)
         };
-        let mut dir = paths::expanding_tilde(arg);
-        if !dir.starts_with('/') {
-            dir = paths::join(&self.active().path, &dir);
-        }
-        let standardized = paths::standardizing(&dir);
-        Some(if standardized.is_empty() {
-            "/".to_string()
+        let argument = if command.contains(EXPANDED_BY_SHELL) {
+            expanded_cd_argument(command, &panel.path).or_else(plain_argument)
         } else {
-            standardized
-        })
+            plain_argument()
+        };
+        let Some(argument) = argument.filter(|argument| !argument.is_empty()) else {
+            return Some(Some(paths::home_dir()));
+        };
+        if argument == "-" {
+            return Some(panel.previous_path.clone());
+        }
+        // An absolute target replaces the panel's directory.
+        let dir = panel.path.join(paths::expanding_tilde(argument));
+        Some(Some(paths::standardizing(dir)))
     }
 
     /// Apply a `cd` from the command prompt: point the active panel at `dir`,
     /// stepping out of an archive if it was inside one. A missing or
     /// non-directory target is refused with a notice, like the shell's own error.
-    fn perform_cd(&mut self, dir: &str) {
+    fn perform_cd(&mut self, dir: &Path) {
+        let shown = fs_util::to_string(dir);
         // `is_directory` follows symlinks, so a link to a directory works too.
         if !fs_util::is_directory(dir) {
-            self.notice = Some((format!("cd: no such directory: {dir}"), NoticeKind::Error));
+            self.notice = Some((format!("cd: no such directory: {shown}"), NoticeKind::Error));
+            return;
+        }
+        if let Err(e) = fs::read_dir(dir) {
+            self.notice = Some((
+                format!("cd: {shown}: {}", fs_util::message(&e)),
+                NoticeKind::Error,
+            ));
             return;
         }
         self.active_mut().change_directory(dir);
@@ -1155,7 +1209,7 @@ impl App {
     /// entry. A failure surfaces the command's own stderr in the status bar.
     fn run_create(&mut self, command: &str, target: &str) {
         let directory = self.active().path.clone();
-        let Some((status, stderr)) =
+        let Some(Output { status, stderr, .. }) =
             executable::capture("/bin/sh", &["-c", command], Some(&directory))
         else {
             self.notice = Some(("Could not run command".to_string(), NoticeKind::Error));
@@ -1186,16 +1240,14 @@ impl App {
         self.term.suspend();
         self.term.write(&format!("\x1b[1msc$\x1b[0m {command}\n\n"));
         let directory = self.active().path.clone();
-        let launched = executable::run(
-            "/bin/sh",
-            &["-c".to_string(), command.to_string()],
-            Some(&directory),
-        );
+        let launched = executable::run("/bin/sh", &["-c", command], Some(&directory));
         let footer = if launched {
             "\n\x1b[7m Press Enter to return to sc \x1b[0m"
         } else {
             "\n\x1b[7m Could not run command — press Enter \x1b[0m"
         };
+        // Enter might not end the line in the mode the command has left behind.
+        self.term.restore_modes();
         self.term.write(footer);
         // Cooked mode is restored by suspend(); this waits for Enter.
         let mut line = String::new();
@@ -1210,7 +1262,18 @@ impl App {
     // MARK: - Key dispatch
 
     fn handle(&mut self, key: Key) {
-        if self.copy_dialog.is_some() {
+        // The terminal is gone, whatever is open: no dialog could ever be closed.
+        if key == Key::Eof {
+            self.running = false;
+        } else if self.too_small {
+            // Nobody sees what the other keys would do.
+            if key == Key::Function(10) {
+                self.running = false;
+            }
+        } else if key == Key::Paste {
+            let text = self.term.take_paste();
+            self.paste(&text);
+        } else if self.copy_dialog.is_some() {
             self.handle_copy_dialog(key);
         } else if self.mkdir_dialog.is_some() {
             self.handle_mkdir_dialog(key);
@@ -1226,6 +1289,8 @@ impl App {
             self.handle_link_dialog(key);
         } else if self.settings_dialog.is_some() {
             self.handle_settings_dialog(key);
+        } else if self.sort_picker.is_some() {
+            self.handle_sort_picker(key);
         } else if self.main_help_dialog.is_some() {
             self.handle_main_help_dialog(key);
         } else if self.viewer_help_dialog.is_some() {
@@ -1240,6 +1305,67 @@ impl App {
             self.handle_search(key);
         } else {
             self.handle_browser(key);
+        }
+    }
+
+    /// Type pasted `text` into the focused text field, or into a new command
+    /// prompt when only the panels are open. It never acts as keys: a line break
+    /// in it must not run a command, nor a space mark a file.
+    fn paste(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        // A copied line usually brings its line break along.
+        let text = text.trim_end_matches('\n');
+        let target = self.paste_target();
+        if text.is_empty() || target == PasteTarget::Nothing {
+            return;
+        }
+        if target == PasteTarget::Command && self.command_dialog.is_none() {
+            self.notice = None;
+            self.start_command_dialog("");
+        }
+        for ch in text.chars() {
+            // The shell takes several lines as they are, and Enter runs them
+            // all. Names and search queries are a single line.
+            let keep = target == PasteTarget::Command || !ch.is_control();
+            self.handle(Key::Char(if keep { ch } else { ' ' }));
+        }
+    }
+
+    /// Where pasted text goes. Asks the dialogs in the same order as `handle`.
+    fn paste_target(&self) -> PasteTarget {
+        let in_field = if let Some(d) = &self.copy_dialog {
+            d.focus == CopyFocus::Field
+        } else if let Some(d) = &self.mkdir_dialog {
+            d.focus == MkdirFocus::Field
+        } else if self.delete_dialog.is_some() {
+            false
+        } else if let Some(d) = &self.info_dialog {
+            d.focus == InfoFocus::Name
+        } else if let Some(d) = &self.make_file_dialog {
+            d.focus == MakeFileFocus::Name
+        } else if self.editor_dialog.is_some() {
+            false
+        } else if let Some(d) = &self.link_dialog {
+            d.focus == LinkFocus::Name
+        } else if self.settings_dialog.is_some()
+            || self.sort_picker.is_some()
+            || self.main_help_dialog.is_some()
+            || self.viewer_help_dialog.is_some()
+        {
+            false
+        } else if let Some(d) = &self.viewer_search_dialog {
+            d.focus == SearchFocus::Field
+        } else if self.viewer.is_some() {
+            false
+        } else if self.command_dialog.is_none() && self.search_field.is_some() {
+            true
+        } else {
+            return PasteTarget::Command;
+        };
+        if in_field {
+            PasteTarget::Field
+        } else {
+            PasteTarget::Nothing
         }
     }
 
@@ -1284,7 +1410,7 @@ impl App {
             // is the other printable character that never reaches the command
             // prompt. It must stay above the Key::Char catch-all.
             Key::Char('*') => self.active_mut().invert_marks(),
-            Key::Function(1) => self.main_help_dialog = Some(MainHelpDialog),
+            Key::Function(1) => self.main_help_dialog = Some(HelpDialog::main()),
             Key::Function(2) => self.start_info_dialog(),
             Key::Function(3) => self.open_viewer(),
             Key::Function(4) => self.start_edit(),
@@ -1296,19 +1422,14 @@ impl App {
             Key::Ctrl('s') => self.start_search(),
             Key::Ctrl('c') => self.start_command_dialog(""),
             Key::Ctrl('h') => self.human_sizes = !self.human_sizes,
-            Key::Ctrl('1') => self.show_perms = !self.show_perms,
-            Key::Ctrl('2') => self.show_owner = !self.show_owner,
-            Key::Ctrl('3') => self.show_group = !self.show_group,
-            Key::Ctrl('4') => self.show_size = !self.show_size,
-            Key::Ctrl('5') => self.show_created = !self.show_created,
-            Key::Ctrl('6') => self.show_modified = !self.show_modified,
+            Key::Ctrl('o') => self.start_sort_picker(),
+            Key::Ctrl(digit @ '1'..='6') => self.columns.toggle(digit as usize - '1' as usize),
             Key::Function(5) => self.start_copy_dialog(),
             Key::Function(6) => self.start_move_dialog(),
             Key::Function(7) => self.start_mkdir_dialog(),
             Key::Function(8) => self.start_delete_dialog(),
             Key::Function(9) => self.start_settings_dialog(),
             Key::Function(10) => self.running = false,
-            Key::Eof => self.running = false,
             // Typing goes straight into the command prompt, pre-filled with the
             // character that opened it.
             Key::Char(ch) => self.start_command_dialog(&ch.to_string()),
@@ -1324,9 +1445,8 @@ impl App {
         let (rows, cols) = (self.viewer_rows, self.viewer_cols);
         match key {
             Key::Function(10) | Key::Escape => self.viewer = None, // back to the panels
-            Key::Function(1) => self.viewer_help_dialog = Some(ViewerHelpDialog),
+            Key::Function(1) => self.viewer_help_dialog = Some(HelpDialog::viewer()),
             Key::Function(7) => self.start_viewer_search(),
-            Key::Eof => self.running = false,
             _ => {
                 let Some(viewer) = self.viewer.as_mut() else {
                     return;
@@ -1350,7 +1470,7 @@ impl App {
     }
 
     fn handle_viewer_help_dialog(&mut self, key: Key) {
-        if let Some(dialog) = self.viewer_help_dialog.as_ref()
+        if let Some(dialog) = self.viewer_help_dialog.as_mut()
             && matches!(dialog.handle(key), HelpOutcome::Close)
         {
             self.viewer_help_dialog = None;
@@ -1392,10 +1512,12 @@ impl App {
         let Some(viewer) = self.viewer.as_mut() else {
             return;
         };
+        // The viewer leaves out what does not show, so it must not be looked for.
+        let query: String = query.chars().filter_map(text::printable).collect();
         let found = if direction == Direction::Next {
-            viewer.find_forward(query, rows, cols)
+            viewer.find_forward(&query, rows, cols)
         } else {
-            viewer.find_backward(query, rows, cols)
+            viewer.find_backward(&query, rows, cols)
         };
         self.notice = if found {
             None
@@ -1406,27 +1528,25 @@ impl App {
 
     /// Open the selected entry in the text viewer, but only if it is a file.
     /// Real files are read lazily from disk; files inside an archive are served
-    /// from the bytes already extracted. Directories and symlinks pointing to
-    /// directories are ignored.
+    /// from the bytes extracted from it. Directories and symlinks pointing to
+    /// directories are refused with a notice; a file that cannot be read is
+    /// reported.
     fn open_viewer(&mut self) {
-        let Some(item) = self.active().selected_item() else {
-            return;
-        };
-        if item.name == ".." || item.is_dir {
-            return;
-        }
-        let source: Box<dyn ByteSource> =
-            if let Some(real_path) = self.active().selected_real_file_path() {
-                match FileByteSource::new(&real_path) {
-                    Some(source) => Box::new(source),
-                    None => return,
-                }
-            } else if let Some(data) = self.active().selected_file_data() {
-                // Archive entry.
-                Box::new(DataByteSource::new(data))
-            } else {
+        let source = match self.active().open_selected() {
+            Ok(Some(source)) => source,
+            Ok(None) => {
+                self.notice = self.active().selected_item().map(|item| {
+                    let name = item.display_name();
+                    let problem = format!("Cannot view {name}: it is a directory");
+                    (problem, NoticeKind::Warning)
+                });
                 return;
-            };
+            }
+            Err(problem) => {
+                self.notice = Some((problem, NoticeKind::Error));
+                return;
+            }
+        };
         let path = self.active().selected_display_path();
         self.viewer = Some(FileViewer::new(
             path,
@@ -1435,10 +1555,8 @@ impl App {
         ));
     }
 
-    /// Re-read both panels from disk (or their archive). Each cursor keeps its
-    /// position by index (clamped if the list got shorter), so after a delete it
-    /// lands on the entry that shifted up into the slot. Picks up changes made
-    /// outside `sc`.
+    /// Re-read both panels from disk (or their archive), picking up changes made
+    /// outside `sc`. Each cursor stays on its entry, see `Panel::reload`.
     fn refresh_panels(&mut self) {
         self.left.reload();
         self.right.reload();
@@ -1483,279 +1601,39 @@ impl App {
             }
         }
     }
-
-    // MARK: - Rendering
-
-    fn render(&mut self) {
-        self.term.update_size();
-        let rows = self.term.rows;
-        let cols = self.term.cols;
-
-        if rows < 6 || cols < 30 {
-            self.term
-                .present(&format!("{}Terminal too small", move_cursor(1, 1)));
-            return;
-        }
-
-        let mut frame = if self.viewer.is_some() {
-            self.render_viewer(rows, cols)
-        } else {
-            self.render_browser(rows, cols)
-        };
-
-        // Modal overlays draw on top of the panels.
-        if let Some(dialog) = self.copy_dialog.as_ref() {
-            frame += &render_copy_dialog(dialog, rows, cols);
-        } else if let Some(dialog) = self.mkdir_dialog.as_ref() {
-            frame += &render_mkdir_dialog(dialog, rows, cols);
-        } else if let Some(dialog) = self.delete_dialog.as_ref() {
-            frame += &render_delete_dialog(dialog, rows, cols);
-        } else if let Some(dialog) = self.info_dialog.as_mut() {
-            frame += &render_info_dialog(dialog, rows, cols);
-            if let Some(picker) = dialog.picker_mut() {
-                frame += &render_list_picker(picker, rows, cols);
-            }
-        } else if let Some(dialog) = self.make_file_dialog.as_mut() {
-            frame += &render_make_file_dialog(dialog, rows, cols);
-            if let Some(picker) = dialog.picker_mut() {
-                frame += &render_list_picker(picker, rows, cols);
-            }
-        } else if let Some(dialog) = self.editor_dialog.as_ref() {
-            frame += &render_editor_dialog(dialog, rows, cols);
-        } else if let Some(dialog) = self.link_dialog.as_ref() {
-            frame += &render_link_dialog(dialog, rows, cols);
-        } else if let Some(dialog) = self.settings_dialog.as_mut() {
-            frame += &render_settings_dialog(dialog, rows, cols);
-            if let Some(picker) = dialog.picker.as_mut() {
-                frame += &render_list_picker(picker, rows, cols);
-            }
-        } else if let Some(dialog) = self.main_help_dialog.as_ref() {
-            frame += &render_help_box("Help", dialog.entries(), rows, cols);
-        } else if let Some(dialog) = self.viewer_help_dialog.as_ref() {
-            frame += &render_help_box("File viewer help", dialog.entries(), rows, cols);
-        } else if let Some(dialog) = self.viewer_search_dialog.as_ref() {
-            frame += &render_viewer_search_dialog(dialog, rows, cols);
-        } else if let Some(job) = self.copy_job.as_ref() {
-            frame += &render_copy_progress(job, rows, cols);
-        }
-
-        self.term.present(&frame);
-    }
-
-    fn render_browser(&mut self, rows: usize, cols: usize) -> String {
-        let panel_top = 1;
-        let panel_height = rows - 1; // rows above the status bar
-        let left_width = cols / 2;
-        let right_width = cols - left_width;
-        let columns = self.columns();
-        let active_is_left = self.active_is_left;
-
-        let (mut left_lines, left_rows) = render_panel(
-            &mut self.left,
-            left_width,
-            panel_height,
-            active_is_left,
-            columns,
-        );
-        let (mut right_lines, right_rows) = render_panel(
-            &mut self.right,
-            right_width,
-            panel_height,
-            !active_is_left,
-            columns,
-        );
-        self.content_rows = if active_is_left {
-            left_rows
-        } else {
-            right_rows
-        };
-
-        // An inline prompt (the search bar or the command prompt) replaces the
-        // active panel's bottom border while open. At most one is open at a time.
-        let active_width = if active_is_left {
-            left_width
-        } else {
-            right_width
-        };
-        let inner_width = active_width.saturating_sub(2).max(1);
-        let prompt = if let Some(field) = self.search_field.as_ref() {
-            Some(input_border(
-                " Search: ",
-                field,
-                inner_width,
-                !self.search_matched,
-            ))
-        } else {
-            self.command_dialog
-                .as_ref()
-                .map(|dialog| input_border(" Command: ", &dialog.field, inner_width, false))
-        };
-        if let Some(bar) = prompt {
-            let lines = if active_is_left {
-                &mut left_lines
-            } else {
-                &mut right_lines
-            };
-            if let Some(last) = lines.last_mut() {
-                *last = bar;
-            }
-        }
-
-        let mut frame = String::new();
-        for r in 0..panel_height {
-            let l = left_lines.get(r).map(String::as_str).unwrap_or("");
-            let rr = right_lines.get(r).map(String::as_str).unwrap_or("");
-            frame.push_str(&move_cursor(panel_top + r, 1));
-            frame.push_str(l);
-            frame.push_str(rr);
-        }
-
-        frame.push_str(&move_cursor(rows, 1));
-        frame.push_str(&self.status_bar(cols));
-        frame
-    }
-
-    fn status_bar(&self, width: usize) -> String {
-        const HINT: &str = " F1 Help  F10 Quit ";
-        let info = if let Some((notice, _)) = self.notice.as_ref() {
-            format!(" {notice}")
-        } else {
-            match self.active().selected_item() {
-                Some(item) if item.is_symlink => {
-                    format!(" → {}", item.link_target.as_deref().unwrap_or(&item.name))
-                }
-                _ => String::new(),
-            }
-        };
-        let avail = width.saturating_sub(text::width(HINT));
-        let content = format!("{}{HINT}", text::fit(&info, avail));
-        // A notice tints the whole bar to match its severity; under reverse the
-        // colour shows as the bar's background, which reads as success / alert.
-        let colour = self
-            .notice
-            .as_ref()
-            .map(|(_, kind)| notice_colour(*kind))
-            .unwrap_or("");
-        format!(
-            "{}{colour}{}{}",
-            style::REVERSE,
-            text::fit(&content, width),
-            style::RESET
-        )
-    }
-
-    // MARK: - Viewer rendering
-
-    fn render_viewer(&mut self, rows: usize, cols: usize) -> String {
-        let content_height = rows.saturating_sub(2).max(1); // minus header and status bars
-        self.viewer_rows = content_height;
-        self.viewer_cols = cols;
-
-        let Some(viewer) = self.viewer.as_mut() else {
-            return String::new();
-        };
-        // Scan only as far as this viewport needs, and clamp the scroll offset.
-        viewer.prepare(content_height, cols);
-
-        // Header bar with the file path.
-        let mut frame = format!(
-            "{}{}{}{}",
-            move_cursor(1, 1),
-            style::REVERSE,
-            text::fit(&format!(" View  {}", viewer.path), cols),
-            style::RESET
-        );
-
-        // File body with line numbers (width grows as more lines are scanned).
-        // The viewer hands over each row already cut to the wrap / horizontal
-        // scroll state; a wrapped line's continuation rows get a blank gutter.
-        // The current search hit is reverse-highlighted on its row(s). Rows
-        // past the end of the file are blank.
-        let num_w = viewer.number_width();
-        let body_rows = viewer.rows(content_height, cols);
-        for i in 0..content_height {
-            let body = match body_rows.get(i) {
-                Some(row) => {
-                    let gutter = match row.number {
-                        Some(n) => text::rjust(&n.to_string(), num_w),
-                        None => text::spaces(num_w),
-                    };
-                    let full = format!("{gutter}  {}", row.text);
-                    match row.hit {
-                        Some((start, length)) => {
-                            highlighted_line(&full, cols, num_w + 2 + start, length)
-                        }
-                        None => text::fit(&full, cols),
-                    }
-                }
-                None => text::fit("", cols),
-            };
-            frame.push_str(&move_cursor(2 + i, 1));
-            frame.push_str(&body);
-        }
-
-        // Status bar: position plus key hints. The total is only known once the
-        // file has been fully scanned; until then show "+" and a byte
-        // percentage. A transient notice (e.g. a failed search) replaces the
-        // position and tints the bar to match its severity.
-        let p = viewer.position(content_height, cols);
-        let total = if p.complete {
-            p.loaded.to_string()
-        } else {
-            format!("{}+", p.loaded)
-        };
-        // The `W` hint doubles as the wrap indicator; when scrolled sideways
-        // the first visible column is shown, so blank rows (lines shorter than
-        // the offset) do not read as the end of the file.
-        let hint = if viewer.wrap {
-            " F1 Help  F7 Search  W Unwrap  F10 Quit "
-        } else {
-            " F1 Help  F7 Search  W Wrap  F10 Quit "
-        };
-        let column = if viewer.left > 0 {
-            format!("  col {}", viewer.left + 1)
-        } else {
-            String::new()
-        };
-        let (info, colour) = match self.notice.as_ref() {
-            Some((notice, kind)) => (format!(" {notice}"), notice_colour(*kind)),
-            None => (
-                format!(
-                    " line {}-{}/{total}  {}%{column}",
-                    p.first, p.last, p.percent
-                ),
-                "",
-            ),
-        };
-        let avail = cols.saturating_sub(text::width(hint));
-        frame.push_str(&move_cursor(rows, 1));
-        frame.push_str(style::REVERSE);
-        frame.push_str(colour);
-        frame.push_str(&text::fit(
-            &format!("{}{hint}", text::fit(&info, avail)),
-            cols,
-        ));
-        frame.push_str(style::RESET);
-
-        frame
-    }
 }
 
-// MARK: - Ownership
+// MARK: - Renaming and ownership
+
+/// Rename an entry. In one directory that is always instant, except that a layered
+/// filesystem (of a container) may treat a directory from a lower layer like one
+/// on another disk; then it is copied.
+fn rename(old: &Path, new: &Path) -> Result<(), String> {
+    match fs_util::rename_new(old, new) {
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            let mut job = CopyJob::new(vec![(old.to_path_buf(), new.to_path_buf())], true);
+            while !job.is_finished {
+                job.advance();
+            }
+            job.error.map_or(Ok(()), Err)
+        }
+        result => result.map_err(|e| fs_util::message(&e)),
+    }
+}
 
 /// Apply an owner / group change to `path`, resolving names to ids. Returns
 /// `None` on success (or when nothing changed), or a message describing why it
 /// could not be applied.
-fn change_ownership(owner: Option<&str>, group: Option<&str>, path: &str) -> Option<String> {
+fn change_ownership(owner: Option<&str>, group: Option<&str>, path: &Path) -> Option<String> {
     let uid = owner.and_then(system_accounts::uid_for_user);
     let gid = group.and_then(system_accounts::gid_for_group);
     if uid.is_none() && gid.is_none() {
         return None;
     }
-    let c_path = std::ffi::CString::new(path).ok()?;
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
     // -1 leaves that half of the ownership untouched.
     let result = unsafe {
-        libc::chown(
+        libc::lchown(
             c_path.as_ptr(),
             uid.unwrap_or(libc::uid_t::MAX),
             gid.unwrap_or(libc::gid_t::MAX),
@@ -1817,6 +1695,41 @@ fn shell_words(command: &str) -> Vec<String> {
     words
 }
 
+/// What `cd` is given in `command` once the shell has expanded variables and
+/// patterns: nothing if that is empty, and `None` if the shell refuses. The command
+/// runs as it is, but with a `cd` that only prints its argument.
+fn expanded_cd_argument(command: &str, directory: &Path) -> Option<OsString> {
+    const PRINTING_CD: &str = r#"cd() { [ "$1" = -- ] && shift; printf %s "$1"; }"#;
+    let script = format!("{PRINTING_CD}\n{command}");
+    let output = executable::capture("/bin/sh", &["-c", &script], Some(directory))?;
+    (output.status == 0).then(|| OsString::from_vec(output.stdout))
+}
+
+/// Whether the shell would see more than one plain command in `command`: an
+/// unquoted separator, pipe, redirection, subshell or substitution.
+fn has_operators(command: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars();
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            (Some('\''), '\'') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => {
+                chars.next(); // escaped, whatever it is
+            }
+            (Some(q), _) if ch == q => quote = None,
+            // Double quotes do not stop a substitution.
+            (Some(_), '`') => return true,
+            (Some(_), '$') if chars.as_str().starts_with('(') => return true,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')' | '`') => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// The display name of a browser key whose command acts on a single entry
 /// (info, view, edit, link), or `None` for every other key. `handle_browser`
 /// refuses these while several entries are marked.
@@ -1833,8 +1746,12 @@ fn single_entry_command(key: Key) -> Option<&'static str> {
 /// If `command` is a `touch` or `mkdir` invocation, the path it creates (the
 /// last non-flag argument, so `touch -t STAMP file` and `mkdir -m 700 dir` still
 /// resolve) — used to run it in place and select the result. `None` for anything
-/// else.
+/// else, which includes `mkdir x && make`: the rest may take long, print, or ask
+/// something, so it needs the terminal.
 fn create_target(command: &str) -> Option<String> {
+    if has_operators(command) {
+        return None;
+    }
     let words = shell_words(command);
     let first = words.first()?;
     if !CREATE_COMMANDS.contains(&first.as_str()) {
@@ -1853,909 +1770,12 @@ fn create_target(command: &str) -> Option<String> {
 /// or the last component of an absolute or upward-escaping one — that entry may
 /// not be visible in the panel at all, in which case the selection is a no-op
 /// and the cursor stays put.
-fn selectable_name(target: &str) -> String {
+fn selectable_name(target: &str) -> OsString {
     let clean = paths::standardizing(target); // `~` and `./` resolved
-    if !clean.starts_with('/')
-        && let Some(head) = clean.split('/').find(|p| !p.is_empty())
-        && head != ".."
-    {
-        return head.to_string();
+    match clean.components().next() {
+        Some(Component::Normal(first)) => first.to_os_string(),
+        _ => paths::last_component(&clean),
     }
-    paths::last_component(&clean)
-}
-
-// MARK: - Panel rendering
-
-/// Render one panel into `height` lines, each exactly `width` columns wide.
-/// Returns the lines and the number of file rows shown (which the caller uses to
-/// keep Page Up / Page Down in sync).
-fn render_panel(
-    panel: &mut Panel,
-    width: usize,
-    height: usize,
-    active: bool,
-    columns: Columns,
-) -> (Vec<String>, usize) {
-    let inner_width = width.saturating_sub(2).max(1);
-    let inner_height = height.saturating_sub(2).max(1);
-    let file_rows = inner_height.saturating_sub(1).max(1); // one row is the column header
-
-    // Keep the cursor visible by adjusting the scroll offset.
-    if panel.selected_index < panel.scroll_offset {
-        panel.scroll_offset = panel.selected_index;
-    }
-    if panel.selected_index >= panel.scroll_offset + file_rows {
-        panel.scroll_offset = panel.selected_index - file_rows + 1;
-    }
-
-    // Size column shows raw bytes, or compact human-readable values when the
-    // Ctrl+H toggle is on.
-    let size_text = |bytes: u64| {
-        if columns.human_sizes {
-            byte_size::compact(bytes)
-        } else {
-            bytes.to_string()
-        }
-    };
-
-    // Column widths adapt to the content (capped so the name still fits); the
-    // date columns are a fixed width (timestamps and their headers fit).
-    let widths = RowWidths {
-        owner: panel
-            .items
-            .iter()
-            .map(|i| text::width(&i.owner))
-            .max()
-            .unwrap_or(5)
-            .clamp(5, 10),
-        group: panel
-            .items
-            .iter()
-            .map(|i| text::width(&i.group))
-            .max()
-            .unwrap_or(5)
-            .clamp(5, 10),
-        size: panel
-            .items
-            .iter()
-            .map(|i| text::width(&size_text(i.size)))
-            .max()
-            .unwrap_or(4)
-            .clamp(4, 12),
-        created: "Created".len().max(date_format::WIDTH),
-        modified: "Modified".len().max(date_format::WIDTH),
-        inner: inner_width,
-    };
-
-    let mut lines: Vec<String> = Vec::with_capacity(height);
-
-    // Top border, with the path embedded as a title.
-    lines.push(style_border(
-        &border_top(&panel.display_path(), inner_width),
-        active,
-    ));
-
-    // Column header.
-    let header = compose_row(
-        "T",
-        "Permission",
-        "Owner",
-        "Group",
-        "Size",
-        "Created",
-        "Modified",
-        "Name",
-        &widths,
-        columns,
-    );
-    lines.push(format!("│{}{header}{}│", style::BOLD, style::RESET));
-
-    // File rows.
-    for row in 0..file_rows {
-        let index = panel.scroll_offset + row;
-        match panel.items.get(index) {
-            Some(item) => {
-                let content = compose_row(
-                    item.indicator(),
-                    &item.permissions(),
-                    &item.owner,
-                    &item.group,
-                    &size_text(item.size),
-                    &date_format::compact(item.created),
-                    &date_format::compact(item.modified),
-                    &item.name,
-                    &widths,
-                    columns,
-                );
-                // Selection attribute and entry colour stack; on a selected
-                // (reversed) row the colour becomes the highlight background.
-                let attr = if index == panel.selected_index {
-                    if active {
-                        style::REVERSE
-                    } else {
-                        style::UNDERLINE
-                    }
-                } else {
-                    ""
-                };
-                // A marked entry is yellow, which outranks the kind colour (on
-                // the cursor row, reverse turns it into a yellow highlight).
-                let colour = if panel.marked.contains(&item.name) {
-                    style::AMBER
-                } else {
-                    colour_for(item)
-                };
-                let styled = if attr.is_empty() && colour.is_empty() {
-                    content
-                } else {
-                    format!("{attr}{colour}{content}{}", style::RESET)
-                };
-                lines.push(format!("│{styled}│"));
-            }
-            None => lines.push(format!("│{}│", text::spaces(inner_width))),
-        }
-    }
-
-    // Bottom border.
-    lines.push(style_border(
-        &format!("└{}┘", "─".repeat(inner_width)),
-        active,
-    ));
-    (lines, file_rows)
-}
-
-fn border_top(path: &str, inner_width: usize) -> String {
-    let mut dashes: Vec<String> = vec!["─".to_string(); inner_width];
-    let label: Vec<char> = format!(" {} ", text::fit_tail(path, inner_width.saturating_sub(4)))
-        .chars()
-        .collect();
-    if inner_width > label.len() + 1 {
-        for (i, ch) in label.iter().enumerate() {
-            dashes[1 + i] = ch.to_string();
-        }
-    }
-    format!("┌{}┐", dashes.concat())
-}
-
-fn style_border(s: &str, active: bool) -> String {
-    if active {
-        format!("{}{s}{}", style::BOLD, style::RESET)
-    } else {
-        s.to_string()
-    }
-}
-
-/// Bottom-border replacement for the active panel while an inline prompt (the
-/// search bar or the command prompt) is open: `label` plus the editable strip,
-/// sitting on the panel's bottom edge between the corners. The label turns red
-/// when `alert` is set (a search query that matched nothing). The result is
-/// exactly `inner_width + 2` visible columns (corners included).
-fn input_border(label: &str, field: &TextField, inner_width: usize, alert: bool) -> String {
-    let label_w = text::width(label);
-    if inner_width <= label_w {
-        // Too narrow for a field — fall back to a plain (bold) border.
-        return style_border(&format!("└{}┘", "─".repeat(inner_width)), true);
-    }
-    // The strip is fitted/styled by TextField (underlined cells read as the
-    // "______" input line); the label is sized first, then coloured.
-    let label_styled = format!(
-        "{}{label}{}",
-        if alert { style::RED } else { style::BOLD },
-        style::RESET
-    );
-    let strip = field.render(inner_width - label_w, true);
-    format!(
-        "{}└{}{label_styled}{strip}{}┘{}",
-        style::BOLD,
-        style::RESET,
-        style::BOLD,
-        style::RESET
-    )
-}
-
-/// Foreground colour for an entry, or "" for the terminal's default: blue for a
-/// symlink (red when broken), purple for an archive, green for an executable.
-fn colour_for(item: &FileItem) -> &'static str {
-    if item.is_symlink {
-        return if item.link_broken {
-            style::RED
-        } else {
-            style::BLUE
-        };
-    }
-    if item.is_archive() {
-        return style::PURPLE;
-    }
-    if item.is_executable() {
-        return style::GREEN;
-    }
-    ""
-}
-
-/// Build one columnar row (indicator · permissions · owner · group · size ·
-/// created · modified · name) and clamp it to exactly `widths.inner` display
-/// columns. The Permission, Owner, Group, Size, Created and Modified columns are
-/// each dropped when their toggle is off.
-#[allow(clippy::too_many_arguments)]
-fn compose_row(
-    indicator: &str,
-    perms: &str,
-    owner: &str,
-    group: &str,
-    size: &str,
-    created: &str,
-    modified: &str,
-    name: &str,
-    widths: &RowWidths,
-    columns: Columns,
-) -> String {
-    let mut raw = format!("{indicator} ");
-    if columns.perms {
-        raw.push_str(perms);
-        raw.push(' ');
-    }
-    if columns.owner {
-        raw.push_str(&text::pad(owner, widths.owner));
-        raw.push(' ');
-    }
-    if columns.group {
-        raw.push_str(&text::pad(group, widths.group));
-        raw.push(' ');
-    }
-    if columns.size {
-        raw.push_str(&text::rjust(size, widths.size));
-        raw.push(' ');
-    }
-    if columns.created {
-        raw.push_str(&text::pad(created, widths.created));
-        raw.push(' ');
-    }
-    if columns.modified {
-        raw.push_str(&text::pad(modified, widths.modified));
-        raw.push(' ');
-    }
-    raw.push_str(name);
-    text::fit(&raw, widths.inner)
-}
-
-/// Fit `line` to `width` columns, then reverse-highlight the visible portion of
-/// the character range [from, from+length). The escapes wrap the already sized
-/// text (per the width-accounting rule); an off-screen range is a no-op.
-fn highlighted_line(line: &str, width: usize, from: usize, length: usize) -> String {
-    let fitted: Vec<char> = text::fit(line, width).chars().collect(); // exactly `width` chars
-    let lo = from;
-    let hi = (from + length).min(fitted.len());
-    if lo >= hi {
-        return fitted.into_iter().collect();
-    }
-    let head: String = fitted[..lo].iter().collect();
-    let mid: String = fitted[lo..hi].iter().collect();
-    let tail: String = fitted[hi..].iter().collect();
-    format!("{head}{}{mid}{}{tail}", style::REVERSE, style::RESET)
-}
-
-// MARK: - Modal overlays
-
-fn render_copy_dialog(d: &CopyDialog, rows: usize, cols: usize) -> String {
-    let width = cols.saturating_sub(6).clamp(44, 64);
-    let inner_w = width - 2;
-
-    let mut body: Vec<String> = Vec::new();
-    if d.is_multi() {
-        body.push(text::fit(
-            &format!(" {} {} items", d.verb(), d.items.len()),
-            inner_w,
-        ));
-    } else {
-        let item = &d.items[0];
-        let what = if item.is_dir { "directory" } else { "file" };
-        body.push(text::fit(
-            &format!(" {} {what} \"{}\"", d.verb(), item.name),
-            inner_w,
-        ));
-    }
-    body.push(text::fit_tail(&format!(" to {}", d.dest_dir), inner_w));
-    body.push(text::spaces(inner_w));
-    // The name field only exists for a single entry — a marked set keeps its
-    // own names.
-    if !d.is_multi() {
-        body.push(format!(
-            " {} ",
-            d.field.render(inner_w - 2, d.focus == CopyFocus::Field)
-        ));
-        body.push(text::spaces(inner_w));
-    }
-    body.push(error_line(d.error.as_deref(), inner_w));
-    let focused = match d.focus {
-        CopyFocus::Cancel => 0,
-        CopyFocus::Copy => 1,
-        CopyFocus::Field => -1,
-    };
-    body.push(button_row(&["Cancel", d.verb()], focused, inner_w));
-
-    box_overlay(d.verb(), &body, width, rows, cols)
-}
-
-/// Shared body for the help modals: a `key  description` table sized to its
-/// widest row, with a single `[ OK ]` button. Used by the browser (F1) and the
-/// file viewer (F1) help dialogs.
-fn render_help_box(title: &str, entries: &[(&str, &str)], rows: usize, cols: usize) -> String {
-    let key_w = entries
-        .iter()
-        .map(|(k, _)| text::width(k))
-        .max()
-        .unwrap_or(0);
-    let max_row = entries
-        .iter()
-        .map(|(_, d)| 1 + key_w + 2 + text::width(d))
-        .max()
-        .unwrap_or(20);
-    let width = (max_row + 3).max(44).min(cols.saturating_sub(4));
-    let inner_w = width.saturating_sub(2);
-
-    let mut body: Vec<String> = Vec::new();
-    for (key, description) in entries {
-        body.push(text::fit(
-            &format!(" {}  {description}", text::pad(key, key_w)),
-            inner_w,
-        ));
-    }
-    body.push(text::spaces(inner_w));
-    body.push(button_row(&["OK"], 0, inner_w));
-
-    box_overlay(title, &body, width, rows, cols)
-}
-
-fn render_mkdir_dialog(d: &MkdirDialog, rows: usize, cols: usize) -> String {
-    let width = cols.saturating_sub(6).clamp(44, 64);
-    let inner_w = width - 2;
-
-    let mut body: Vec<String> = Vec::new();
-    body.push(text::fit(" New directory in:", inner_w));
-    body.push(text::fit_tail(&format!(" {}", d.parent_dir), inner_w));
-    body.push(text::spaces(inner_w));
-    body.push(format!(
-        " {} ",
-        d.field.render(inner_w - 2, d.focus == MkdirFocus::Field)
-    ));
-    body.push(text::spaces(inner_w));
-    body.push(error_line(d.error.as_deref(), inner_w));
-    let focused = match d.focus {
-        MkdirFocus::Cancel => 0,
-        MkdirFocus::Create => 1,
-        MkdirFocus::Field => -1,
-    };
-    body.push(button_row(&["Cancel", "Create"], focused, inner_w));
-
-    box_overlay("New Directory", &body, width, rows, cols)
-}
-
-fn render_delete_dialog(d: &DeleteDialog, rows: usize, cols: usize) -> String {
-    let width = cols.saturating_sub(6).clamp(44, 64);
-    let inner_w = width - 2;
-    let multi = d.targets.len() > 1;
-
-    let mut body: Vec<String> = Vec::new();
-    if multi {
-        body.push(text::fit(
-            &format!(" Delete {} items", d.targets.len()),
-            inner_w,
-        ));
-    } else {
-        let what = if d.is_directory { "directory" } else { "file" };
-        body.push(text::fit(&format!(" Delete {what}:"), inner_w));
-        body.push(text::fit_tail(&format!("   {}", d.targets[0].0), inner_w));
-    }
-    body.push(text::spaces(inner_w));
-    let warning = match (multi, d.is_directory) {
-        (true, true) => " This removes them and all their contents.",
-        (false, true) => " This removes it and all its contents.",
-        (_, false) => " This cannot be undone.",
-    };
-    body.push(text::fit(warning, inner_w));
-    body.push(text::spaces(inner_w));
-    let focused = if d.focus == DeleteFocus::Cancel { 0 } else { 1 };
-    body.push(button_row(&["Cancel", "Delete"], focused, inner_w));
-
-    box_overlay("Delete", &body, width, rows, cols)
-}
-
-fn render_info_dialog(d: &InfoDialog, rows: usize, cols: usize) -> String {
-    let width = cols.saturating_sub(6).clamp(48, 72);
-    let inner_w = width - 2;
-    const LABEL_W: usize = 8; // widest label: "Modified"
-
-    let label = |t: &str| format!(" {} ", text::pad(t, LABEL_W));
-
-    let mut body: Vec<String> = Vec::new();
-
-    // Containing directory (path may be long, so keep its tail).
-    body.push(text::fit_tail(
-        &format!("{}{}", label("Dir"), d.directory),
-        inner_w,
-    ));
-
-    // Name — editable text field, padded to the full inner width.
-    let name_prefix = label("Name");
-    let field_w = inner_w.saturating_sub(text::width(&name_prefix) + 1).max(1);
-    body.push(format!(
-        "{name_prefix}{} ",
-        d.field.render(field_w, d.focus == InfoFocus::Name)
-    ));
-
-    // Owner and group — each a selectable segment; Space opens a chooser.
-    body.push(owner_group_line(
-        &d.owner_group,
-        &label("Owner"),
-        d.focus == InfoFocus::Owner,
-        d.focus == InfoFocus::Group,
-        inner_w,
-    ));
-
-    // Permissions — editable rwx strip plus the octal value. Space toggles the
-    // bit under the caret.
-    body.push(perms_line(
-        &d.perms,
-        &label("Mode"),
-        d.focus == InfoFocus::Perms,
-        inner_w,
-    ));
-
-    // Size, then the creation / modification timestamps ("-" when unknown).
-    body.push(text::fit(
-        &format!(
-            "{}{} bytes ({})",
-            label("Size"),
-            d.size,
-            byte_size::human(d.size)
-        ),
-        inner_w,
-    ));
-    body.push(text::fit(
-        &format!("{}{}", label("Created"), date_format::compact(d.created)),
-        inner_w,
-    ));
-    body.push(text::fit(
-        &format!("{}{}", label("Modified"), date_format::compact(d.modified)),
-        inner_w,
-    ));
-
-    body.push(text::spaces(inner_w));
-    body.push(error_line(d.error.as_deref(), inner_w));
-    let focused = match d.focus {
-        InfoFocus::Cancel => 0,
-        InfoFocus::Save => 1,
-        _ => -1,
-    };
-    body.push(button_row(&["Cancel", "Save"], focused, inner_w));
-
-    box_overlay("File info", &body, width, rows, cols)
-}
-
-fn render_make_file_dialog(d: &MakeFileDialog, rows: usize, cols: usize) -> String {
-    let width = cols.saturating_sub(6).clamp(48, 72);
-    let inner_w = width - 2;
-    const LABEL_W: usize = 5; // "Dir", "Name", "Owner", "Mode"
-
-    let label = |t: &str| format!(" {} ", text::pad(t, LABEL_W));
-
-    let mut body: Vec<String> = Vec::new();
-
-    // Containing directory (path may be long, so keep its tail).
-    body.push(text::fit_tail(
-        &format!("{}{}", label("Dir"), d.parent_dir),
-        inner_w,
-    ));
-
-    // Name — editable text field, padded to the full inner width.
-    let name_prefix = label("Name");
-    let field_w = inner_w.saturating_sub(text::width(&name_prefix) + 1).max(1);
-    body.push(format!(
-        "{name_prefix}{} ",
-        d.field.render(field_w, d.focus == MakeFileFocus::Name)
-    ));
-
-    // Owner and group — each a selectable segment; Space opens a chooser.
-    body.push(owner_group_line(
-        &d.owner_group,
-        &label("Owner"),
-        d.focus == MakeFileFocus::Owner,
-        d.focus == MakeFileFocus::Group,
-        inner_w,
-    ));
-
-    // Permissions — editable rwx strip plus the octal value.
-    body.push(perms_line(
-        &d.perms,
-        &label("Mode"),
-        d.focus == MakeFileFocus::Perms,
-        inner_w,
-    ));
-
-    body.push(text::spaces(inner_w));
-    body.push(error_line(d.error.as_deref(), inner_w));
-    let focused = match d.focus {
-        MakeFileFocus::Cancel => 0,
-        MakeFileFocus::Create => 1,
-        _ => -1,
-    };
-    body.push(button_row(&["Cancel", "Create"], focused, inner_w));
-
-    box_overlay("New File", &body, width, rows, cols)
-}
-
-/// The Ctrl+L link dialog: what is linked and where, the name field, the
-/// `Symlink` / `Hard link` radio row, and `[ Cancel ]` / `[ Create ]`.
-fn render_link_dialog(d: &LinkDialog, rows: usize, cols: usize) -> String {
-    let width = cols.saturating_sub(6).clamp(48, 72);
-    let inner_w = width - 2;
-    const LABEL_W: usize = 4; // "Name", "Type"
-
-    let label = |t: &str| format!(" {} ", text::pad(t, LABEL_W));
-
-    let mut body: Vec<String> = Vec::new();
-    body.push(text::fit(
-        &format!(" Link to \"{}\"", d.source_name),
-        inner_w,
-    ));
-    body.push(text::fit_tail(&format!(" in {}", d.dest_dir), inner_w));
-    body.push(text::spaces(inner_w));
-
-    // Name — editable text field, padded to the full inner width.
-    let name_prefix = label("Name");
-    let field_w = inner_w.saturating_sub(text::width(&name_prefix) + 1).max(1);
-    body.push(format!(
-        "{name_prefix}{} ",
-        d.field.render(field_w, d.focus == LinkFocus::Name)
-    ));
-
-    // Link type — a radio pair; the chosen option is reversed while the row
-    // has focus. Styling wraps already-sized text, so the line is padded by
-    // hand to `inner_w` visible columns.
-    let type_prefix = label("Type");
-    let mut line = type_prefix.clone();
-    let mut visible = text::width(&type_prefix);
-    for (i, kind) in [LinkKind::Symlink, LinkKind::Hard].into_iter().enumerate() {
-        if i > 0 {
-            line.push_str("   ");
-            visible += 3;
-        }
-        let option = format!(
-            "({}) {}",
-            if kind == d.kind { '•' } else { ' ' },
-            kind.label()
-        );
-        visible += text::width(&option);
-        if kind == d.kind && d.focus == LinkFocus::Kind {
-            line.push_str(&format!("{}{option}{}", style::REVERSE, style::RESET));
-        } else {
-            line.push_str(&option);
-        }
-    }
-    line.push_str(&text::spaces(inner_w.saturating_sub(visible)));
-    body.push(line);
-
-    body.push(text::spaces(inner_w));
-    body.push(error_line(d.error.as_deref(), inner_w));
-    let focused = match d.focus {
-        LinkFocus::Cancel => 0,
-        LinkFocus::Create => 1,
-        _ => -1,
-    };
-    body.push(button_row(&["Cancel", "Create"], focused, inner_w));
-
-    box_overlay("Link", &body, width, rows, cols)
-}
-
-fn render_editor_dialog(d: &EditorDialog, rows: usize, cols: usize) -> String {
-    let width = cols.saturating_sub(6).clamp(44, 64);
-    let inner_w = width - 2;
-
-    let mut body: Vec<String> = Vec::new();
-    body.push(text::fit(" Open in editor:", inner_w));
-    body.push(text::fit_tail(&format!("   {}", d.file_name), inner_w));
-    body.push(text::spaces(inner_w));
-
-    // The editor list: the current row is reversed while the list has focus,
-    // underlined when focus has moved to the buttons (so the choice stays
-    // visible). Each row is fitted first, then styling wraps the sized text.
-    for (i, editor) in editor_dialog::EDITORS.iter().enumerate() {
-        let row = text::fit(&format!("   {}", editor.label), inner_w);
-        if i == d.index {
-            let attr = if d.focus == EditorFocus::List {
-                style::REVERSE
-            } else {
-                style::UNDERLINE
-            };
-            body.push(format!("{attr}{row}{}", style::RESET));
-        } else {
-            body.push(row);
-        }
-    }
-
-    body.push(text::spaces(inner_w));
-    let focused = match d.focus {
-        EditorFocus::Cancel => 0,
-        EditorFocus::Edit => 1,
-        EditorFocus::List => -1,
-    };
-    body.push(button_row(&["Cancel", "Edit"], focused, inner_w));
-
-    box_overlay("Edit file", &body, width, rows, cols)
-}
-
-/// The F9 settings dialog: one row per setting, the focused one reversed, and
-/// `[ Cancel ]` / `[ Save ]`.
-fn render_settings_dialog(d: &SettingsDialog, rows: usize, cols: usize) -> String {
-    let width = cols.saturating_sub(6).clamp(44, 64);
-    let inner_w = width - 2;
-
-    let checkbox = |on: bool, label: &str| format!(" [{}] {label}", if on { 'x' } else { ' ' });
-    let settings = &d.settings;
-    let settings_rows = [
-        (
-            SettingsFocus::Editor,
-            format!(" Default editor: {}", d.editor_label()),
-        ),
-        (
-            SettingsFocus::ShowHidden,
-            checkbox(
-                settings.panels.show_hidden,
-                "Show hidden files and directories",
-            ),
-        ),
-        (
-            SettingsFocus::HumanSizes,
-            checkbox(settings.panels.human_sizes, "Human-readable file sizes"),
-        ),
-        (
-            SettingsFocus::WrapLines,
-            checkbox(
-                settings.viewer.wrap_lines,
-                "Wrap long lines in the file viewer",
-            ),
-        ),
-    ];
-
-    let mut body: Vec<String> = vec![text::spaces(inner_w)];
-    for (focus, row) in settings_rows {
-        // A blank line sets the panel and the viewer settings apart.
-        if matches!(focus, SettingsFocus::ShowHidden | SettingsFocus::WrapLines) {
-            body.push(text::spaces(inner_w));
-        }
-        let row = text::fit(&row, inner_w);
-        body.push(if focus == d.focus {
-            format!("{}{row}{}", style::REVERSE, style::RESET)
-        } else {
-            row
-        });
-    }
-    body.push(text::spaces(inner_w));
-    body.push(error_line(d.error.as_deref(), inner_w));
-    let focused = match d.focus {
-        SettingsFocus::Cancel => 0,
-        SettingsFocus::Save => 1,
-        _ => -1,
-    };
-    body.push(button_row(&["Cancel", "Save"], focused, inner_w));
-
-    box_overlay("Settings", &body, width, rows, cols)
-}
-
-/// One `owner : group` line, each side a focusable segment (reversed when
-/// focused, underlined otherwise). `label` is the already-padded prefix and is
-/// counted in the width math; the segments carry styling, so the line is padded
-/// by hand to `inner_w` visible columns.
-fn owner_group_line(
-    sel: &OwnerGroupSelector,
-    label: &str,
-    owner_focused: bool,
-    group_focused: bool,
-    inner_w: usize,
-) -> String {
-    let segment = |s: &str, focused: bool| {
-        format!(
-            "{}{s}{}",
-            if focused {
-                style::REVERSE
-            } else {
-                style::UNDERLINE
-            },
-            style::RESET
-        )
-    };
-    let line = format!(
-        "{label}{} : {}",
-        segment(&sel.owner, owner_focused),
-        segment(&sel.group, group_focused)
-    );
-    let visible = text::width(label) + text::width(&sel.owner) + 3 + text::width(&sel.group);
-    format!("{line}{}", text::spaces(inner_w.saturating_sub(visible)))
-}
-
-/// One permissions line: the `rwxrwxrwx` strip plus the octal value. The strip
-/// carries styling, so the line is padded by hand to `inner_w` columns.
-fn perms_line(ed: &PermissionsEditor, label: &str, focused: bool, inner_w: usize) -> String {
-    let tail = format!("  {}", ed.octal());
-    let visible = text::width(label) + 9 + text::width(&tail);
-    format!(
-        "{label}{}{tail}{}",
-        ed.render(focused),
-        text::spaces(inner_w.saturating_sub(visible))
-    )
-}
-
-fn render_list_picker(p: &mut ListPicker, rows: usize, cols: usize) -> String {
-    let width = cols.saturating_sub(10).clamp(28, 44);
-    let inner_w = width - 2;
-    let visible = p.items.len().max(1).min(rows.saturating_sub(6).max(3));
-    p.visible_rows = visible;
-
-    // Keep the highlighted row in view.
-    if p.index < p.scroll_offset {
-        p.scroll_offset = p.index;
-    }
-    if p.index >= p.scroll_offset + visible {
-        p.scroll_offset = p.index - visible + 1;
-    }
-
-    let mut body: Vec<String> = Vec::new();
-    for r in 0..visible {
-        let idx = p.scroll_offset + r;
-        match p.items.get(idx) {
-            Some(item) => {
-                let row = text::fit(&format!(" {item}"), inner_w);
-                if idx == p.index {
-                    body.push(format!("{}{row}{}", style::REVERSE, style::RESET));
-                } else {
-                    body.push(row);
-                }
-            }
-            None => body.push(text::spaces(inner_w)),
-        }
-    }
-    let title = p.title.clone();
-    box_overlay(&title, &body, width, rows, cols)
-}
-
-fn render_copy_progress(j: &CopyJob, rows: usize, cols: usize) -> String {
-    let width = cols.saturating_sub(6).clamp(44, 64);
-    let inner_w = width - 2;
-
-    let mut body: Vec<String> = Vec::new();
-    body.push(text::fit_tail(&format!(" {}", j.current_name), inner_w));
-    body.push(text::spaces(inner_w));
-    body.push(format!(" {} ", progress_bar(j.fraction(), inner_w - 2)));
-    body.push(text::fit(
-        &format!(
-            " {} of {}",
-            byte_size::human(j.copied_bytes),
-            byte_size::human(j.total_bytes)
-        ),
-        inner_w,
-    ));
-    body.push(text::spaces(inner_w));
-    body.push(button_row(&["Cancel"], 0, inner_w));
-
-    box_overlay("Copying", &body, width, rows, cols)
-}
-
-/// The file-viewer search modal (F7): an editable line plus `[ Prev ]`,
-/// `[ Next ]` and `[ Close ]`. Enter runs Next, Esc closes.
-fn render_viewer_search_dialog(d: &ViewerSearchDialog, rows: usize, cols: usize) -> String {
-    let width = cols.saturating_sub(6).clamp(44, 64);
-    let inner_w = width - 2;
-    const LABEL: &str = " Find: ";
-
-    let mut body: Vec<String> = Vec::new();
-    let field_w = inner_w.saturating_sub(text::width(LABEL) + 1).max(1);
-    body.push(format!(
-        "{LABEL}{} ",
-        d.field.render(field_w, d.focus == SearchFocus::Field)
-    ));
-    body.push(text::spaces(inner_w));
-    let focused = match d.focus {
-        SearchFocus::Prev => 0,
-        SearchFocus::Next => 1,
-        SearchFocus::Close => 2,
-        SearchFocus::Field => -1,
-    };
-    body.push(button_row(&["Prev", "Next", "Close"], focused, inner_w));
-
-    box_overlay("Search", &body, width, rows, cols)
-}
-
-/// The dialogs' error row: the message in bold, or a blank line when there is
-/// none. Either way exactly `inner_w` visible columns.
-fn error_line(error: Option<&str>, inner_w: usize) -> String {
-    match error {
-        Some(error) => format!(
-            "{}{}{}",
-            style::BOLD,
-            text::fit(&format!(" ! {error}"), inner_w),
-            style::RESET
-        ),
-        None => text::spaces(inner_w),
-    }
-}
-
-/// Draw a titled, centred box whose `body` lines are already exactly
-/// `width - 2` visible columns wide (they may contain styling escapes).
-fn box_overlay(title: &str, body: &[String], width: usize, rows: usize, cols: usize) -> String {
-    let inner_w = width.saturating_sub(2);
-    let box_h = body.len() + 2;
-    let top = rows.saturating_sub(box_h) / 2 + 1;
-    let left = cols.saturating_sub(width) / 2 + 1;
-
-    let mut out = style::RESET.to_string();
-    out.push_str(&move_cursor(top, left));
-    out.push_str(style::BOLD);
-    out.push('┌');
-    out.push_str(&title_dashes(title, inner_w));
-    out.push('┐');
-    out.push_str(style::RESET);
-    for (i, line) in body.iter().enumerate() {
-        out.push_str(&move_cursor(top + 1 + i, left));
-        out.push_str(style::BOLD);
-        out.push('│');
-        out.push_str(style::RESET);
-        out.push_str(line);
-        out.push_str(style::BOLD);
-        out.push('│');
-        out.push_str(style::RESET);
-    }
-    out.push_str(&move_cursor(top + 1 + body.len(), left));
-    out.push_str(style::BOLD);
-    out.push('└');
-    out.push_str(&"─".repeat(inner_w));
-    out.push('┘');
-    out.push_str(style::RESET);
-    out
-}
-
-fn title_dashes(title: &str, inner_w: usize) -> String {
-    let label = format!(" {title} ");
-    let label_w = text::width(&label);
-    if label_w >= inner_w {
-        return "─".repeat(inner_w);
-    }
-    format!("{label}{}", "─".repeat(inner_w - label_w))
-}
-
-/// A centred row of `[ label ]` buttons, the one at `focused` reversed (pass -1
-/// for none). Result is exactly `inner_w` visible columns.
-fn button_row(labels: &[&str], focused: i32, inner_w: usize) -> String {
-    const GAP: usize = 4;
-    let plain_w: usize = labels.iter().map(|l| text::width(l) + 4).sum(); // "[ " + label + " ]"
-    let total_w = plain_w + GAP * labels.len().saturating_sub(1);
-    let left_pad = inner_w.saturating_sub(total_w) / 2;
-    let right_pad = inner_w.saturating_sub(left_pad + total_w);
-    let rendered: Vec<String> = labels
-        .iter()
-        .enumerate()
-        .map(|(i, label)| {
-            let button = format!("[ {label} ]");
-            if i as i32 == focused {
-                format!("{}{button}{}", style::REVERSE, style::RESET)
-            } else {
-                button
-            }
-        })
-        .collect();
-    format!(
-        "{}{}{}",
-        text::spaces(left_pad),
-        rendered.join(&text::spaces(GAP)),
-        text::spaces(right_pad)
-    )
-}
-
-fn progress_bar(fraction: f64, width: usize) -> String {
-    let bar_w = width.saturating_sub(7).max(1); // leave room for "[", "]" and " 100%"
-    let filled = ((fraction * bar_w as f64).round() as usize).min(bar_w);
-    let bar = format!("[{}{}]", "#".repeat(filled), "-".repeat(bar_w - filled));
-    let pct = text::rjust(&format!("{}%", (fraction * 100.0).round() as i64), 4);
-    text::fit(&format!("{bar} {pct}"), width)
 }
 
 #[cfg(test)]

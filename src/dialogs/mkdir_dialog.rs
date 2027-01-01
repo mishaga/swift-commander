@@ -2,10 +2,12 @@
 //! Buttons: `[ Cancel ]` (also Esc) and `[ Create ]` (also Enter). Uses the
 //! shared `TextField` for input; rendering lives in `app`.
 
+use std::ffi::OsString;
+use std::path::PathBuf;
+
 use super::text_field::TextField;
 use crate::components::file_name;
 use crate::terminal::Key;
-use crate::utils::paths;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MkdirFocus {
@@ -22,33 +24,41 @@ impl MkdirFocus {
             MkdirFocus::Create => MkdirFocus::Field,
         }
     }
+
+    fn previous(self) -> MkdirFocus {
+        match self {
+            MkdirFocus::Field => MkdirFocus::Create,
+            MkdirFocus::Cancel => MkdirFocus::Field,
+            MkdirFocus::Create => MkdirFocus::Cancel,
+        }
+    }
 }
 
 pub enum MkdirOutcome {
     Stay,
     Cancel,
-    Confirm(String),
+    Confirm(PathBuf),
 }
 
 pub struct MkdirDialog {
-    pub parent_dir: String,
+    pub parent_dir: PathBuf,
     pub field: TextField,
     pub focus: MkdirFocus,
     pub error: Option<String>,
 }
 
 impl MkdirDialog {
-    pub fn new(parent_dir: &str) -> MkdirDialog {
+    pub fn new(parent_dir: impl Into<PathBuf>) -> MkdirDialog {
         MkdirDialog {
-            parent_dir: parent_dir.to_string(),
+            parent_dir: parent_dir.into(),
             field: TextField::new(""),
             focus: MkdirFocus::Field,
             error: None,
         }
     }
 
-    pub fn name(&self) -> String {
-        self.field.text()
+    pub fn name(&self) -> OsString {
+        self.field.name()
     }
 
     pub fn handle(&mut self, key: Key) -> MkdirOutcome {
@@ -63,6 +73,10 @@ impl MkdirDialog {
             }
             Key::Tab => {
                 self.focus = self.focus.next();
+                return MkdirOutcome::Stay;
+            }
+            Key::ShiftTab => {
+                self.focus = self.focus.previous();
                 return MkdirOutcome::Stay;
             }
             Key::Left if self.focus != MkdirFocus::Field => {
@@ -88,7 +102,7 @@ impl MkdirDialog {
             self.focus = MkdirFocus::Field;
             return MkdirOutcome::Stay;
         }
-        MkdirOutcome::Confirm(paths::join(&self.parent_dir, &name))
+        MkdirOutcome::Confirm(self.parent_dir.join(&name))
     }
 }
 

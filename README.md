@@ -74,17 +74,29 @@ The binaries are ad-hoc signed, not notarized with an Apple Developer ID.
   - **created** / **modified** — timestamps (hidden by default)
   - **filename**
 - A `..` entry for stepping up one directory (the current `.` is hidden).
-- Archives browse like directories: press `Enter` on a `.zip`, on the tar family
-  (`.tar`, `.tar.gz` / `.tgz`, `.tar.bz2` / `.tbz2`, `.tar.xz` / `.txz`,
-  `.tar.zst`, …), or on a `.rar` / `.7z`, and the panel steps inside it. `F3`
+- Archives browse like directories: press `Enter` on a `.zip` (or `.jar`, `.war`,
+  `.ear`), on the tar family (`.tar`, `.tar.gz` / `.tgz`, `.tar.bz2` / `.tbz2`,
+  `.tar.xz` / `.txz`, `.tar.zst`, …), on a `.rar`, `.7z`, `.deb`, `.rpm`, `.cab`,
+  `.cpio`, `.ar` or `.xar`, and the panel steps inside it. A single compressed file
+  (`.gz`, `.bz2`, `.xz`, `.zst`, `.lz4`, `.lz`, `.lzma`, `.Z`) opens as an archive
+  with one file in it, whose size is not known until it is unpacked. `F3`
   views a file within, `F5` extracts an entry to the other panel, and `..` at the
   archive root steps back out. Archives are read-only.
   Reading is delegated to system tools rather than to a bundled decompressor:
-  `unzip` for ZIP and `tar` for everything else. `.rar` and `.7z` need a
+  `unzip` for ZIP, `tar` for most others, and `gzip`, `xz` and so on for a single
+  compressed file. `.rar`, `.7z` and the rest outside the tar family need a
   libarchive-backed `tar` — which is what macOS ships; on Linux install
-  `bsdtar` (Debian/Ubuntu: `libarchive-tools`). When no tool can read a format,
+  `bsdtar` (Debian/Ubuntu: `libarchive-tools`). It also reads the Russian names in
+  old ZIP files made on Windows (CP866). Password-protected files are refused. When no tool can read a format,
   `Enter` says so in the status bar instead of doing nothing.
-- Directories are listed before files; both groups are sorted by name.
+- Directories (and symlinks to them) are listed before files. Both are sorted by
+  name, or, after `Ctrl+O`, by extension, size or date, in either direction; each
+  panel has its own order. Numbers in names go by their value: `file2` comes before
+  `file10`.
+- Copying, moving to another disk, deleting and extracting show their progress when
+  they take long, and `Esc` cancels them.
+- A panel whose directory is deleted moves to the nearest one above it.
+- File names may be in any script, and need not even be valid UTF-8.
 - Multi-selection: `Space` (or `Insert`, or `Shift+↓`) marks the entry under
   the cursor — shown in yellow — and steps down, so holding it sweeps a range;
   `Shift+↑` marks while stepping up; `*` inverts the marks (so with nothing
@@ -92,13 +104,28 @@ The binaries are ad-hoc signed, not notarized with an Apple Developer ID.
   copy, `F6` move and `F8` delete act on the whole marked set (each entry keeps
   its own name); with nothing marked they act on the cursor entry as usual.
   Marks are cleared by navigating away.
+- Copying keeps permissions, timestamps, extended attributes (Finder tags among
+  them) and access control lists, as far as the target disk supports them, and never
+  overwrites anything. Moving to another disk also keeps the owner, where that is
+  permitted, and deletes the original only once the copy is safely stored. If
+  some entry cannot be read, or is a pipe, socket or device, nothing is copied.
 - A status bar at the bottom.
 - Mostly relies on the terminal's own colour scheme — layout uses only
   reverse/bold/underline attributes, so it inherits your background and text
   colour (e.g. black background, grey text). A few foreground colours are added
   for meaning: green for executable files, purple for archives, blue for
-  symlinks (red when the link is broken), yellow for marked entries, and a red
-  status bar when a notice is shown.
+  symlinks (red when the link is broken), yellow for marked entries. A message
+  colours the status bar: green for success, yellow for a refusal, red for an
+  error.
+
+## Usage
+
+```sh
+sc               # both panels in the current directory
+sc ~/Downloads   # the left panel in ~/Downloads
+sc --help
+sc --version
+```
 
 ## Keys
 
@@ -118,6 +145,7 @@ The binaries are ad-hoc signed, not notarized with an Apple Developer ID.
 | `Ctrl+R`            | Refresh / reload both panels                  |
 | `Ctrl+C`            | Open an empty command prompt (see below)      |
 | `Ctrl+H`            | Toggle human-readable file sizes              |
+| `Ctrl+O`            | Choose the order of the entries               |
 | `Ctrl+1` … `Ctrl+6` | Toggle Perm/Owner/Group/Size/Created/Modified |
 | `Ctrl+T`            | Create a file (name, mode, owner)             |
 | `Ctrl+L`            | Symlink / hard link into the other panel      |
@@ -147,6 +175,20 @@ through as an escape sequence, but `Ctrl+3` keeps its legacy byte `0x1B` — the
 exact byte the `Esc` key sends, leaving the two impossible to tell apart. Level
 2 reports modified keys as escape sequences even when a legacy code exists.
 
+### Dialogs and text fields
+
+| Key                   | Action                                      |
+|-----------------------|---------------------------------------------|
+| `Tab` / `Shift+Tab`   | Go to the next / previous control           |
+| `←` / `→`             | Move by a letter                            |
+| `Ctrl+←` / `Ctrl+→`   | Move by a word                              |
+| `Home` / `Ctrl+A`     | Jump to the start                           |
+| `End` / `Ctrl+E`      | Jump to the end                             |
+| `Backspace`           | Erase the letter before the cursor          |
+| `Delete`              | Erase the letter under the cursor           |
+
+The editing keys work in the command prompt and the search bar too.
+
 ### Run command
 
 Typing any printable character (except `Space` and `*`, which select) opens a
@@ -157,20 +199,28 @@ that prompts, such as `sudo apt upgrade` or `docker system prune`, as well as
 full-screen tools. `sc` suspends while the command runs and waits for Enter
 afterwards so you can read the output, then refreshes both panels.
 
+Pasted text goes into the prompt too and waits for Enter, even if it has several
+lines (shown with `↵` between them); Enter then runs them all. This needs a
+terminal with bracketed paste, which nearly all have.
+
 A few commands are special-cased: `touch` and `mkdir` need no terminal, so
 they run in place (no suspend, no extra Enter) and the cursor moves to the
 created entry; `cd` would change nothing in a subshell, so instead the active
 panel navigates to the directory (`~` is expanded, relative paths resolve
-against the panel, and a bare `cd` goes home).
+against the panel, variables and patterns work as in the shell, a bare `cd` goes
+home and `cd -` returns to the previous directory). `cd dir && make` and the like go
+to the shell as a whole and leave the panel where it is; so do `mkdir dir && …`
+and `touch file; …`, which get the terminal like any other command.
 
 ### File viewer (F3)
 
 `F3` opens the selected file in a read-only, scrollable text view with line
-numbers. It only opens files — directories and symlinks pointing to a
-directory are ignored. Tabs are expanded and control characters are replaced so
+numbers. It only opens files, not directories or symlinks pointing to a
+directory. Tabs are expanded and control characters are replaced so
 binary files don't corrupt the display. Long lines are cut at the right edge
 (marked with `~`) and read with `←` / `→`; `W` wraps them onto further rows
-instead.
+instead. A line longer than 16 KB is shown in pieces, one under another, with the
+number only on the first. Bytes that are not valid UTF-8 are shown as Latin-1.
 
 | Key             | Action                                              |
 |-----------------|-----------------------------------------------------|
@@ -179,7 +229,7 @@ instead.
 | `Home` / `End`  | Jump to the start / end of the file                 |
 | `←` / `→`       | Scroll sideways through long lines (when not wrapped) |
 | `W`             | Toggle line wrapping                                |
-| `F7`            | Search — jump to next / previous match              |
+| `F7`            | Search — repeat to jump to the next / previous match |
 | `F1`            | Show the file-viewer help                           |
 | `F10` / `Esc`   | Close the viewer and return to the panels           |
 
@@ -188,11 +238,15 @@ instead.
 `F9` opens the settings dialog. `Tab` or `↑` / `↓` move between the rows,
 `Space` or `Enter` changes the focused one, and nothing applies until `Save`.
 
+- **Sort entries by** — the order both panels start in; `Ctrl+O` picks another for one
+  panel and the current session.
 - **Default editor** — what `F4` opens files in. With `Not set`, `F4` asks each
   time; it also asks when the chosen editor is not installed.
 - **Show hidden files and directories** — entries whose name starts with a dot.
-- **Human-readable file sizes** — `Ctrl+H` still flips this, for the current
-  session only.
+- **Human-readable file sizes** — otherwise in bytes, unless that takes more than 12
+  digits; `Ctrl+H` still flips this, for the current session only.
+- **Show the column …** — the columns shown at the start; `Ctrl+1` … `Ctrl+6` still
+  flip them for the session.
 - **Wrap long lines in the file viewer** — how files open; `W` still flips it for
   the file being viewed.
 
@@ -204,6 +258,16 @@ is created by the first `Save`; these are the defaults:
 [panels]
 show_hidden = true
 human_sizes = true
+sort_by = "name"
+sort_reversed = false
+
+[panels.columns]
+permissions = true
+owner = true
+group = true
+size = true
+created = false
+modified = false
 
 [editor]
 default_editor = ""
@@ -212,6 +276,8 @@ default_editor = ""
 wrap_lines = false
 ```
 
+`sort_by` is `name`, `extension`, `size`, `modified` or `created`. Names go from A to
+Z, sizes and dates from the largest and the newest, unless `sort_reversed` is set.
 `default_editor` is the editor's command: `vim`, `nano`, `nvim`, `micro`,
 `emacs`, `hx`, `mcedit`, `vi`, `joe` or `kak`. Keys left out keep their defaults.
 If the file cannot be read or parsed, `sc` says so in the status bar and starts
@@ -284,3 +350,7 @@ Three direct ones:
 
 Everything else — the terminal driver, key decoding, layout, archive browsing,
 the copy engine — is written by hand.
+
+## License
+
+[MIT](LICENSE)

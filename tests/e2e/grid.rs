@@ -1,5 +1,7 @@
 //! What a terminal shows: a grid of styled cells.
 
+use crate::screen::WIDE_REST;
+
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct Style {
     pub reverse: bool,
@@ -45,7 +47,8 @@ impl Grid {
     }
 
     pub fn line(&self, row: usize) -> String {
-        self.cells[row].iter().map(|c| c.ch).collect()
+        let chars = self.cells[row].iter().map(|c| c.ch);
+        chars.filter(|&ch| ch != WIDE_REST).collect()
     }
 
     pub fn text(&self) -> String {

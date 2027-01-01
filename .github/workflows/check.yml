@@ -2,6 +2,8 @@ name: check
 
 on:
   pull_request:
+  # release.yml runs the same checks before it releases anything
+  workflow_call:
 
 # A new push to the PR makes the run for the previous one pointless.
 concurrency:

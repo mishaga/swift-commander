@@ -85,16 +85,36 @@ fn escape_sequences() {
         ("\x1b[1;2B", Key::ShiftDown),
         ("\x1b[1;5A", Key::Up),
         ("\x1b[1;2P", Key::Function(1)),
-        ("\x1b[Z", Key::Unknown),
+        ("\x1b[1;5C", Key::CtrlRight),
+        ("\x1b[1;5D", Key::CtrlLeft),
+        ("\x1b[1;2C", Key::Right),
+        ("\x1b[1;3D", Key::Left),
+        ("\x1b[Z", Key::ShiftTab),
+        ("\x1b[3~", Key::Delete),
         // kitty / CSI-u
         ("\x1b[27u", Key::Escape),
         ("\x1b[115;5u", Key::Ctrl('s')),
         ("\x1b[115:83;5:1u", Key::Ctrl('s')),
+        ("\x1b[9;2u", Key::ShiftTab),
+        ("\x1b[9;5u", Key::Unknown), // Ctrl+Tab
         ("\x1b[u", Key::Unknown),
+        ("\x1b[57414u", Key::Enter),   // on the keypad
+        ("\x1b[57430u", Key::Unknown), // a media key
+        // … with Caps Lock (64) and Num Lock (128) on
+        ("\x1b[27;129u", Key::Escape),
+        ("\x1b[27;193u", Key::Escape),
+        ("\x1b[115;133u", Key::Ctrl('s')),
+        ("\x1b[115;69u", Key::Ctrl('s')),
+        ("\x1b[115;131u", Key::Unknown), // Alt
+        ("\x1b[1;130A", Key::ShiftUp),
+        ("\x1b[1;129B", Key::Down),
+        ("\x1b[1;133D", Key::CtrlLeft),
+        ("\x1b[9;130u", Key::ShiftTab),
         // xterm modifyOtherKeys
         ("\x1b[27;5;51~", Key::Ctrl('3')),
         ("\x1b[27;5;83~", Key::Ctrl('s')),
         ("\x1b[27;1;27~", Key::Escape),
+        ("\x1b[27;2;9~", Key::ShiftTab),
     ] {
         assert_eq!(decode(bytes.as_bytes()), [key], "{bytes:?}");
     }
@@ -105,6 +125,7 @@ fn tilde_sequences() {
     for (number, key) in [
         (1, Key::Home),
         (2, Key::Insert),
+        (3, Key::Delete),
         (4, Key::End),
         (5, Key::PageUp),
         (6, Key::PageDown),
@@ -167,13 +188,63 @@ fn pending_input_is_polled_without_blocking() {
 fn failed_read_reports_a_pending_resize_once() {
     let mut term = Terminal::new();
     term.input = -1;
-    assert_eq!(term.read_key(), Key::Unknown);
+    assert_eq!(term.read_key(), Key::Eof);
     handle_window_resize(libc::SIGWINCH);
     assert_eq!(term.read_key(), Key::Resize);
-    assert_eq!(term.read_key(), Key::Unknown);
+    assert_eq!(term.read_key(), Key::Eof);
+}
+
+#[test]
+fn input_left_non_blocking_is_waited_for() {
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    let mut term = Terminal::new();
+    term.input = reader.as_raw_fd();
+    let typing = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        writer.write_all(b"x").unwrap();
+        writer
+    });
+    assert_eq!(term.read_key(), Key::Unknown); // returns once there is input
+    assert_eq!(term.read_key(), Key::Char('x'));
+    drop(typing.join().unwrap());
 }
 
 #[test]
 fn cursor_is_addressed_by_row_then_column() {
     assert_eq!(move_cursor(3, 14), "\x1b[3;14H");
+}
+
+#[test]
+fn pasted_text_is_one_key() {
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let mut term = Terminal::new();
+    term.input = reader.as_raw_fd();
+    writer
+        .write_all("\x1b[200~ls\rя\x1b[A\x1b[201~x\x1b[201~\x1b[200~cut".as_bytes())
+        .unwrap();
+    drop(writer);
+    assert_eq!(term.read_key(), Key::Paste);
+    assert_eq!(term.take_paste(), "ls\rя\x1b[A");
+    assert_eq!(term.take_paste(), "");
+    assert_eq!(term.read_key(), Key::Char('x'));
+    assert_eq!(term.read_key(), Key::Unknown); // an end without a start
+    assert_eq!(term.read_key(), Key::Eof); // the end never came
+}
+
+#[test]
+fn paste_arriving_in_pieces_is_waited_for() {
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    let mut term = Terminal::new();
+    term.input = reader.as_raw_fd();
+    writer.write_all(b"\x1b[200~a").unwrap();
+    let pasting = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        writer.write_all(b"b\x1b[201~").unwrap();
+        writer
+    });
+    assert_eq!(term.read_key(), Key::Paste);
+    assert_eq!(term.take_paste(), "ab");
+    drop(pasting.join().unwrap());
 }

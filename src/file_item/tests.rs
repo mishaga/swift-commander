@@ -2,24 +2,23 @@ use super::*;
 use crate::test_support::TempDir;
 
 fn item(name: &str, perm: u32) -> FileItem {
-    let mut item = FileItem::make(name, "/sc-no-such-path");
+    let mut item = FileItem::make(name.into(), Path::new("/sc-no-such-path"));
     item.perm = perm;
     item
 }
 
 #[test]
-fn listing_puts_the_parent_and_directories_first() {
+fn listing_has_everything_and_the_parent() {
     let dir = TempDir::new();
     dir.file("b", "");
     dir.file("A", "");
     dir.file("c", "");
     dir.dir("z");
     dir.dir("Y");
-    let names: Vec<_> = FileItem::list(&dir.path())
-        .into_iter()
-        .map(|i| i.name)
-        .collect();
-    assert_eq!(names, ["..", "Y", "z", "A", "b", "c"]);
+    let items = FileItem::list(dir.path());
+    let mut names: Vec<_> = items.iter().map(FileItem::display_name).collect();
+    names.sort();
+    assert_eq!(names, ["..", "A", "Y", "b", "c", "z"]);
 }
 
 #[test]
@@ -39,25 +38,31 @@ fn metadata_is_read_without_following_links() {
     dir.chmod("file", 0o750);
     dir.symlink("file", "good");
     dir.symlink("nowhere", "broken");
-    let items = FileItem::list(&dir.path());
+    let items = FileItem::list(dir.path());
     let get = |name: &str| items.iter().find(|i| i.name == name).unwrap();
 
     let file = get("file");
-    assert_eq!((file.size, file.perm), (5, 0o750));
+    assert_eq!((file.size, file.perm), (Some(5), 0o750));
     assert!(file.created.is_some() && file.modified.is_some());
     assert_eq!(Some(&file.owner), system_accounts::current_user().as_ref());
     assert_eq!(file.link_target, None);
 
     assert!(get("good").is_symlink && !get("good").link_broken);
-    assert_eq!(get("good").link_target.as_deref(), Some("file"));
+    assert_eq!(get("good").link_target.as_deref(), Some(Path::new("file")));
     assert!(get("broken").link_broken);
+
+    dir.dir("sub");
+    dir.symlink("sub", "to-dir");
+    let items = FileItem::list(dir.path());
+    let leading: Vec<_> = items.iter().filter(|i| i.leads_to_dir()).collect();
+    assert_eq!(leading.len(), 3); // "..", "sub" and the link
 }
 
 #[test]
 fn vanished_entry_has_placeholders() {
     let item = item("x", 0);
     assert_eq!((item.owner.as_str(), item.group.as_str()), ("?", "?"));
-    assert_eq!(item.size, 0);
+    assert_eq!(item.size, Some(0));
     assert!(item.modified.is_none());
 }
 
@@ -84,6 +89,7 @@ fn indicator_and_permissions_show_the_kind() {
 fn only_regular_files_are_executables_or_archives() {
     let mut i = item("x.TAR.GZ", 0o755);
     assert!(i.is_executable() && i.is_archive());
+    assert!(item("x.jar", 0).is_archive() && item("x.gz", 0).is_archive());
     assert!(!item("x.txt", 0o644).is_executable());
     assert!(!item("x.txt", 0o644).is_archive());
     i.is_dir = true;

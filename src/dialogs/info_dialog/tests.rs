@@ -1,8 +1,18 @@
 use super::*;
-use crate::test_support::TempDir;
+use crate::test_support::{TempDir, lock_accounts};
 
 fn dialog(directory: &str) -> InfoDialog {
-    InfoDialog::new(directory, "a", false, 1, None, None, 0o644, "root", "sc-g")
+    InfoDialog::new(
+        directory,
+        "a",
+        InfoKind::File,
+        1,
+        None,
+        None,
+        0o644,
+        "root",
+        "sc-g",
+    )
 }
 
 fn stay(d: &mut InfoDialog, key: Key) {
@@ -24,8 +34,8 @@ fn unchanged_entry_confirms_without_validation() {
     else {
         panic!("not confirmed");
     };
-    assert_eq!((old_path, new_name.as_str()), (dir.join("a"), "a"));
-    assert_eq!((perm, owner, group), (0o644, None, None));
+    assert_eq!((old_path, new_name), (dir.join("a").into(), "a".into()));
+    assert_eq!((perm, owner, group), (None, None, None));
 }
 
 #[test]
@@ -56,6 +66,7 @@ fn space_and_enter_toggle_the_permission_bit() {
 
 #[test]
 fn space_and_enter_open_the_choosers() {
+    let _accounts = lock_accounts();
     for (focus, title) in [
         (InfoFocus::Owner, "Select user"),
         (InfoFocus::Group, "Select group"),
@@ -104,4 +115,20 @@ fn tab_cycles_and_cancel_works_from_button_and_escape() {
     d.focus = Cancel;
     stay(&mut d, Key::Char('x'));
     assert!(matches!(d.handle(Key::Enter), InfoOutcome::Cancel));
+}
+
+#[test]
+fn shift_tab_cycles_backwards() {
+    let mut d = dialog("/");
+    for expected in [
+        InfoFocus::Save,
+        InfoFocus::Cancel,
+        InfoFocus::Perms,
+        InfoFocus::Group,
+        InfoFocus::Owner,
+        InfoFocus::Name,
+    ] {
+        assert!(matches!(d.handle(Key::ShiftTab), InfoOutcome::Stay));
+        assert!(d.focus == expected);
+    }
 }

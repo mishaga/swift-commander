@@ -4,7 +4,7 @@ use crate::test_support::TempDir;
 #[test]
 fn enter_confirms_the_typed_name() {
     let dir = TempDir::new();
-    let mut d = MkdirDialog::new(&dir.path());
+    let mut d = MkdirDialog::new(dir.path());
     d.handle(Key::Char('n'));
     assert!(matches!(d.handle(Key::Enter), MkdirOutcome::Confirm(p) if p == dir.join("n")));
 }
@@ -12,7 +12,7 @@ fn enter_confirms_the_typed_name() {
 #[test]
 fn bad_name_is_reported_until_it_is_edited() {
     let dir = TempDir::new();
-    let mut d = MkdirDialog::new(&dir.path());
+    let mut d = MkdirDialog::new(dir.path());
     d.focus = MkdirFocus::Create;
     assert!(matches!(d.handle(Key::Enter), MkdirOutcome::Stay));
     assert!(d.error.is_some() && d.focus == MkdirFocus::Field);
@@ -44,4 +44,13 @@ fn focus_moves_with_tab_and_sideways_on_the_buttons() {
         assert!(d.focus == expected, "{key:?}");
     }
     assert_eq!(d.name(), ""); // typing on a button goes nowhere
+}
+
+#[test]
+fn shift_tab_cycles_backwards() {
+    let mut d = MkdirDialog::new("/");
+    for expected in [MkdirFocus::Create, MkdirFocus::Cancel, MkdirFocus::Field] {
+        assert!(matches!(d.handle(Key::ShiftTab), MkdirOutcome::Stay));
+        assert!(d.focus == expected);
+    }
 }

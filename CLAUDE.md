@@ -23,8 +23,8 @@ cargo test --test e2e viewer::   # one group of the end-to-end tests
 ```
 
 - The app puts the terminal into **raw mode + alternate screen**, so it must run in
-  a real interactive TTY. It cannot be driven by piping stdin, and a build/CI shell
-  won't render it.
+  a real interactive TTY: it refuses to start when stdin or stdout is anything else.
+  `src/arguments.rs` reads the command line (`sc [DIRECTORY]`, `--help`, `--version`).
 - Behavioural changes come with tests, see *Tests* below.
 
 ## Tests
@@ -40,6 +40,8 @@ Two layers, with no dev-dependencies:
 
 Things to know before changing them:
 
+- The app gets the pseudo-terminal as its controlling terminal, so Ctrl+C and `/dev/tty`
+  work as in real life.
 - `Session::press` returns once the key's effect is fully drawn: it sends SIGWINCH and
   waits for the *next* frame to start. Never add sleeps; use `expect*` / `wait_until`.
 - `Screen` fails a test when a frame leaves a cell unpainted or prints past the edge, so
@@ -54,9 +56,15 @@ Things to know before changing them:
 ### Single-threaded synchronous render loop
 
 `App::run()` ([src/app.rs](src/app.rs)) is the whole event model — no async, no
-threads. Each iteration: consume any pending resize → if a `CopyJob` is in flight,
-`pump` one slice of it (keeps the UI responsive and cancellable) → otherwise block on
+threads. Each iteration: consume any pending resize → if a `Task` is in flight, work on
+it for up to 50 ms (keeps the UI responsive and the task cancellable) → otherwise block on
 `term.read_key()` → `handle(key)` → `render()`.
+
+A `Task` is a copy, a deletion or an extraction; each implements `Job`
+([src/dialogs/job.rs](src/dialogs/job.rs)). `App::start` gives a new one its first slice at
+once, so that a short operation never flashes a progress box, and `App::work` looks for a
+cancel key after every `advance()` — hence a step must stay small. Nothing that may take
+long (removing a tree, walking one, waiting for a tool) belongs outside a job.
 
 Rendering is **full-frame every iteration**: `render_browser` rewrites every cell
 (both panels' rows, status bar), then modal overlays are drawn on top with
@@ -68,15 +76,25 @@ every cell being repainted each frame. This is why stacking overlays (e.g. the
 
 Every dialog is a small type in `src/dialogs/` that owns its own state + keyboard
 behaviour and returns an outcome enum from `handle()`; **`app` owns all rendering**
-(the `render_*` free functions at the bottom of `app.rs`) and applies the outcome.
+(in `src/app/render.rs` and its submodules) and applies the outcome.
 `App::handle()` dispatches to whichever dialog is active in a fixed priority order.
 
-To add a dialog, touch these five places: an `Option<XDialog>` field on `App`, a branch in
-`handle()`, a branch in the `render()` overlay chain, a `start_x`/`handle_x` pair, and a
-key binding in `handle_browser`. `InfoDialog` is the richest example — it nests a
+To add a dialog, touch these six places: an `Option<XDialog>` field on `App`, a branch in
+`handle()`, one in `paste_target()` (same order), a branch in the `render()` overlay chain
+with its `render_x` in `render/dialogs.rs`, a `start_x`/`handle_x` pair, and a key binding
+in `handle_browser`. `Tab` and `Shift+Tab` walk the focus in opposite orders. `InfoDialog` is the richest example — it nests a
 `ListPicker` sub-modal (the owner/group choosers) and routes keys to it while open.
 
-The render functions are **free functions, not methods**. That is deliberate: the
+Below 30×6 only a notice is drawn, and every key but `F10` is ignored (`App::too_small`).
+Dialogs must fit any terminal from there up: take the width from `overlay::dialog_width`.
+`box_overlay` shows only the part of a too tall body around the focused line, which it finds
+by `style::REVERSE`, so the focused control must be the first thing drawn reversed.
+
+[src/app/render.rs](src/app/render.rs) assembles the frame; `render/panel.rs` draws one
+panel, `render/viewer.rs` the F3 viewer, `render/dialogs.rs` the dialogs, and
+`render/overlay.rs` holds what those share (the box, button rows, list scrolling).
+
+The dialogs' render functions are **free functions, not methods**. That is deliberate: the
 overlay chain needs `&mut` on one dialog while reading other parts of `App`, and
 `move_cursor` is a free function for the same reason. Taking the dialog by
 reference keeps those borrows disjoint.
@@ -89,6 +107,15 @@ tracking the location inside it while `path` stays on the containing directory).
 a recognised archive swaps the panel into archive mode; `..` at the archive root swaps it
 back.
 
+Names and paths are `OsString` / `PathBuf` throughout, since a name need not be UTF-8; they
+become text only to be shown (`fs_util::to_string`, `FileItem::display_name`) — never make a
+path out of that text. `TextField` keeps such bytes too: `name()` is the exact content,
+`text()` what it looks like.
+
+`Panel::reload` is where entries are filtered and ordered (`Sorting`,
+[src/sorting.rs](src/sorting.rs)); the listings themselves come in no particular order. It
+also leaves a directory or an archive that is gone.
+
 Most mutating operations guard on `active().archive.is_none()` (you can't write into an
 archive). The exception is **F5 copy**: when the source panel is inside an archive it
 becomes an *extract/unarchive* into the other (real) panel — see `CopyMode::Extract`.
@@ -99,12 +126,40 @@ extraction to a temp dir) instead of taking any decompression dependency.
 Which tool is decided once, when the archive is opened, by `Kind::of` on the *suffix*
 (sniffing content would mean opening every file the cursor lands on) and then by probing:
 the first candidate program that is installed **and** whose listing succeeds wins. `unzip`
-handles `.zip`; `tar` handles the tar family; `.rar` / `.7z` need a libarchive-backed tar,
+handles `.zip` and the Java formats, with `bsdtar` taking over when the listing has garbled names (the `unzip`
+of macOS destroys non-ASCII ones); `tar` handles the tar family; `.rar`, `.7z`, `.deb` and the like need a libarchive-backed tar,
 which is what macOS ships as `tar` and Linux usually installs as `bsdtar` — hence the
 candidate lists in `Kind::backends`, and `Kind::required` for the "install X" notice when
 nothing can read the file. Failing to open reports through `OpenFailure`, which
 `Panel::enter` turns into a status-bar message (`NotArchive` stays silent — Enter on an
-ordinary file is not an open-the-archive gesture).
+ordinary file is not an open-the-archive gesture). `Kind::of` also decides what is coloured
+as an archive, so the two cannot disagree.
+
+A single compressed file (`Kind::Filter`: `.gz`, `.xz`, …) is an archive with one member of
+unknown size (`FileItem::size` is `None`), read by its own tool from standard input.
+`bsdcat` stands in only when that tool is missing: it passes garbage through as it is.
+
+ZIP names in CP866 (old Russian Windows) are recognised by `zip_names`, which reads the
+central directory itself, because the tools have to be told the character set. They then get
+`--options hdrcharset=CP866` (or `unzip -O`, where supported) and a UTF-8 `LC_ALL`, without
+which bsdtar on Linux fails.
+
+`Extraction` runs the tool alongside the app, into a directory of its own, and guesses the
+progress from the files that have appeared. Dropping it kills the whole process group (GNU
+tar has a decompressor working for it) and removes the directory.
+
+Archives are untrusted input, and four rules keep the tools in check:
+
+- **Member names go to a tool only through `ArchiveReader::pattern`.** `unzip` and
+  libarchive match them as globs (`a[1].txt` would find `a1.txt`), GNU tar literally, so
+  the escaping depends on the tool. tar also gets `--` in front of them: a member may be
+  called `--to-command=…`, which GNU tar would run.
+- **Tools run in a session of their own** (`setsid` in `command`): they ask for passwords on
+  `/dev/tty`, not on stdin, and would hang the UI waiting for an answer.
+- **The exit status counts** as well as what materialised: a member with a bad checksum is
+  written out all the same. `unzip` status 1 is only a warning. A failed extraction leaves
+  nothing behind.
+- **Names are printed escaped** by both tars (`\\`, `\320`); `unescape` undoes that.
 
 Three things about tar shape the code and are easy to regress:
 
@@ -128,27 +183,52 @@ Three things about tar shape the code and are easy to regress:
 `style` ([src/utils/style.rs](src/utils/style.rs)) is mostly **terminal attributes**
 (reverse/bold/underline) so the user's own colour scheme shows through; only a few
 sparse foreground colours carry meaning (green = executable, purple = archive, blue =
-symlink / red = broken symlink, red status bar = a notice). Entry colour is decided in
+symlink / red = broken symlink; a notice turns the status bar green, yellow or red, see
+`NoticeKind`). Entry colour is decided in
 `colour_for()`, driven by `FileItem` flags (`is_executable()`, `is_archive()`,
 `is_symlink`/`link_broken`).
 
-**Critical layout rule:** all width math counts `char`s and assumes the string
-contains *no* ANSI escape sequences. `text` ([src/utils/text.rs](src/utils/text.rs))
+**Critical layout rule:** all width math counts terminal columns (`text::width`, never
+`chars().count()`: CJK and emoji take two, combining marks none; the tables are in
+`utils/char_width.rs`) and assumes the string contains *no* ANSI escape sequences. `text` ([src/utils/text.rs](src/utils/text.rs))
 helpers (`fit`, `fit_tail`, `pad`, `rjust`) operate on visible text only. Always fit/pad
 **first** and wrap colour/attribute escapes **around** the already-sized string — never
 inject escapes before measuring. Dialog body lines must each be exactly `inner_w` visible
 columns; lines that contain styling (text fields, the perms strip, owner/group segments)
-are padded by hand to compensate.
+are padded by hand to compensate. These helpers also replace control characters and drop
+the ones that only affect their neighbours (joiners, direction overrides), because a
+file name may contain an escape sequence: never print a name that has not gone through one
+of them (or `text::printable`).
 
 ### Lazy file handling
 
 - `FileViewer` ([src/file_viewer.rs](src/file_viewer.rs)) reads through a `ByteSource`
   (`FileByteSource` = lazy file handle, never fully loaded; `DataByteSource` = in-memory
   bytes extracted from an archive) and scans lines on demand, only as far as the current
-  viewport needs.
-- `CopyJob` ([src/dialogs/copy_job.rs](src/dialogs/copy_job.rs)) scans the source tree
-  up front into a flat op list (so total bytes are known) then copies in bounded slices
-  driven by the run loop, allowing a progress bar and a cancel key mid-copy.
+  viewport needs. A line over `MAX_LINE` bytes is cut into several cached `Line`s, so that a
+  file without line breaks is not read whole: an index into the cache is not a line number
+  (`Line::number` is). Bytes that are not UTF-8 are shown as Latin-1 one by one.
+- `CopyJob` ([src/dialogs/copy_job.rs](src/dialogs/copy_job.rs)) first scans the source
+  tree into a flat op list (so total bytes are known), then copies, then, for a move, removes
+  the sources — all in bounded slices, in which every op costs something, so that a
+  million empty files do not count as no work. It never skips
+  and never overwrites: an entry that cannot be read (or is a pipe or a device) fails the
+  job before anything is written, since a move would then delete it, and destinations are
+  created exclusively. Paths inside it are `PathBuf`s, as names need not be UTF-8.
+  Directory modes and timestamps are applied last (`Op::StampDir`). A move flushes every
+  copy, and fails if that does, before the first source is removed.
+- `Removal` ([src/utils/removal.rs](src/utils/removal.rs)) deletes a tree entry by entry,
+  relative to open directories, so that a directory swapped for a symlink meanwhile is not
+  followed.
+
+Whether a name is free is a question for `fs_util::entry_exists`, not `Path::exists`: the
+latter follows symlinks, so a broken one looks like a free name and gets written through.
+Even so the name may be taken a moment later, so entries are renamed with
+`fs_util::rename_new`, never with `fs::rename`, which replaces what is there.
+
+`metadata::copy` ([src/utils/metadata.rs](src/utils/metadata.rs)) gives a copy the mode,
+timestamps, extended attributes and ACL of its original, and the owner if it is a move. The
+order matters: `chown` clears set-id bits, so the mode comes after it (F2 too).
 
 ### Cross-platform & terminal
 
@@ -159,31 +239,39 @@ SIGWINCH is installed **without `SA_RESTART`** on purpose so a resize interrupts
 blocking `read()` (`read_key()` then returns `Key::Resize` and the frame repaints)
 instead of being deferred to the next keypress.
 
+**Bracketed paste** is on: the terminal wraps pasted text in `CSI 200 ~` … `CSI 201 ~`,
+which `read_key()` returns as one `Key::Paste` (the text itself comes from `take_paste`, as
+`Key` is `Copy`). `App::paste` types it into the focused field, or into a command prompt
+it opens, and never lets it act as keys: otherwise each line break would run a command.
+
 `Executable::run` uses `std::process::Command`, which keeps the child in *our*
 process group — the terminal's foreground group — so a full-screen editor can drive
 the terminal directly. (Do not add `process_group()`: the child would be stopped by
 SIGTTIN/SIGTTOU the instant it touched the terminal, and we would hang in the wait.)
+Sharing the group means Ctrl+C in the child signals us too, so `Terminal::suspend` installs
+an empty SIGINT/SIGQUIT handler — not `SIG_IGN`, which the child would inherit.
 
 ### Settings
 
 `Settings` ([src/settings.rs](src/settings.rs)) is the persistent configuration edited by
 F9 (`SettingsDialog`) and stored in `~/.config/swift-commander/config.toml`
-(`$XDG_CONFIG_HOME` is honoured). Only the dialog's Save writes the file: `Ctrl+H` and the
-viewer's `W` change the session state (`App::human_sizes`, `FileViewer::wrap`), which
+(`$XDG_CONFIG_HOME` is honoured). Only the dialog's Save writes the file: `Ctrl+H`, `Ctrl+O`, `Ctrl+1` … `Ctrl+6` and the
+viewer's `W` change the session state (`App::human_sizes`, the order of each `Panel`,
+`App::columns`, `FileViewer::wrap`), which
 merely *starts* from the setting. The struct mirrors the file through serde derive: one
 nested struct per section (`PanelSettings`, `EditorSettings`, `ViewerSettings`), one field
 per key, so renaming a field renames the key in users' files. `#[serde(default)]` covers
 missing keys; unknown ones are ignored on load, and a save rewrites the whole file, so
 they and any comments are dropped. Hidden entries are filtered in `Panel::reload`, so archives obey the
 setting too. To add a setting: a field + default in its section's struct in `settings.rs`, a
-focus/row in `SettingsDialog` and `render_settings_dialog`, and the README section.
+focus (and its place in `ORDER`) in `SettingsDialog`, a row in `render_settings_dialog`, and the README section.
 
 ### Path handling
 
 `paths::standardizing` ([src/utils/paths.rs](src/utils/paths.rs)) normalises paths
 with two deliberate surprises: `..` in an **absolute** path is resolved *through
 symlinks*, while in a relative path it is left alone; and a leading `/private` is
-dropped when the shortened path exists (which is what makes the panel show `/tmp/x`,
+dropped when the shortened path leads to the same place (which is what makes the panel show `/tmp/x`,
 not `/private/tmp/x`, on macOS). Both behaviours are user-visible in the panel title —
 keep them when touching this function.
 
@@ -197,31 +285,36 @@ keep them when touching this function.
   crate.
 - Keys are bound in `App::handle_browser`; the F-key map, the in-app help list
   (`dialogs::help_dialogs::MAIN_ENTRIES`) and the README key table should stay in sync
-  when bindings change.
+  when bindings change. The keys of text fields and dialogs are only in the README.
 - `usize` arithmetic on layout values uses `saturating_sub`, so a terminal too small
   for a layout clamps to zero instead of underflowing.
 
 ## PR checks (GitHub Actions)
 
-[.github/workflows/check.yml](.github/workflows/check.yml) runs on every pull request:
+[.github/workflows/check.yml](.github/workflows/check.yml) runs on every pull request, and before every release:
 `fmt`, `clippy` (warnings are errors), `test-linux` and `test-macos`. Its Rust version is
-pinned to the one release.yml builds with; bump both together.
+pinned to the one release.yml builds with, and `rust-version` in `Cargo.toml` names the same
+one, as no older compiler is tested; bump all three together.
 
 ## Releases (GitHub Actions)
 
 [.github/workflows/release.yml](.github/workflows/release.yml) is started by hand
 (`workflow_dispatch`: the *Run workflow* button, or `gh workflow run release.yml`), always
 from `main` — semantic-release releases from no other branch. Merging to `main` releases
-nothing by itself, so several PRs can go out in one release. Five jobs:
+nothing by itself, so several PRs can go out in one release. Seven jobs; nothing is
+tagged before everything is tested and built:
 
-1. **`semantic-release`** ([.releaserc.json](.releaserc.json)) picks the next version
+1. **`version`** is a dry run of semantic-release ([.releaserc.json](.releaserc.json)),
+   which picks the next version
    from the Conventional Commits since the last tag, the most significant one winning —
    breaking change or type `release` → major, `feat` → minor, anything else → patch.
    Commits with scope `no-release` do not count towards the version; if there are no
    others, there is no release (and so no build). Tags are bare `X.Y.Z`, no `v` prefix.
    The version reaches the other jobs as the step output `version`, written to
-   `$GITHUB_OUTPUT` by `@semantic-release/exec`.
-2. **`build`** — a matrix of four targets (`{aarch64,x86_64}-unknown-linux-musl`,
+   `$GITHUB_OUTPUT` by `@semantic-release/exec` (`verifyReleaseCmd`, the last step a dry
+   run still executes a command for).
+2. **`check`** runs check.yml.
+3. **`build`** — a matrix of four targets (`{aarch64,x86_64}-unknown-linux-musl`,
    `{aarch64,x86_64}-apple-darwin`) cross-compiled on one Linux runner in
    `rust:1.101-trixie` with `cargo-zigbuild`. Before building it stamps the release
    version into `src/version.rs` and `Cargo.toml`, so the committed values are
@@ -229,16 +322,19 @@ nothing by itself, so several PRs can go out in one release. Five jobs:
    `swift-commander_<version>_<arch>.deb` by
    [.github/debian/build-deb.sh](.github/debian/build-deb.sh) from the
    [control template](.github/debian/control).
-3. **`publish`** attaches all four `sc-<os>-<arch>.tar.gz` and both `.deb` to the GitHub
+4. **`semantic-release`** pushes the tag and creates the GitHub release. It fails if the
+   version would not be the one that was built (`EXPECTED_VERSION`), or if `main` has
+   moved on meanwhile: then start the workflow again.
+5. **`publish`** attaches all four `sc-<os>-<arch>.tar.gz` and both `.deb` to the GitHub
    release in one go, so a release never carries only some platforms.
-4. **`homebrew`** renders [.github/homebrew/sc.rb](.github/homebrew/sc.rb) (version +
+6. **`homebrew`** renders [.github/homebrew/sc.rb](.github/homebrew/sc.rb) (version +
    the sha256 of each tarball, hashed from the release itself) and pushes it to
    `Formula/sc.rb` in the `mishaga/homebrew-tap` repository, so users install with
    `brew install mishaga/tap/sc`. Pushing to another repository needs the
    `HOMEBREW_TAP_TOKEN` secret (a fine-grained PAT, Contents read & write on the tap
    only). Change the formula in the template here, never in the tap — every release
    overwrites it. Renaming or adding a release asset means updating the template too.
-5. **`apt`** downloads the release's `.deb` files, turns them into a signed APT repository
+7. **`apt`** downloads the release's `.deb` files, turns them into a signed APT repository
    with [.github/debian/build-repo.sh](.github/debian/build-repo.sh) (`apt-ftparchive`,
    one suite `stable`, component `main`) and deploys it to GitHub Pages at
    `https://mishaga.github.io/sc`. The site is rebuilt from scratch every release and
@@ -266,7 +362,7 @@ Traps the workflow comments explain, easy to break when editing it:
 
 ## Behaviour worth knowing
 
-**Archive formats.** `sc` enters `.zip`, the tar family, `.rar` and `.7z` (see the
+**Archive formats.** `sc` enters everything `Kind::of` knows (see the
 archive section above), all through one code path:
 
 - Member names are normalised for browsing — a leading `./` is stripped and `..`
@@ -286,11 +382,11 @@ the marks (select all when nothing is marked; `..` stays unmarkable); while any 
 are marked, F5 / F6 / F8 act on the marked set instead of the cursor, each entry keeping
 its own name (the copy/move dialog shows a count and no rename field). Marks live per
 panel (`Panel::marked`, a set of names valid only for the current location — cleared on
-any navigation, pruned on reload) and `CopyJob` carries multiple top-level roots,
+any navigation, pruned on reload, which also keeps the cursor on its entry by name) and `CopyJob` carries multiple top-level roots,
 cancel/failure removing only the partially-written destination.
 
 **Viewer line wrapping and sideways scrolling.** By default the viewer cuts lines at the
-right edge; `←` / `→` scroll sideways one character at a time (never past the end of the
+right edge; `←` / `→` scroll sideways one column at a time (never past the end of the
 longest visible line; the status bar shows `col N` while scrolled) and `W` toggles
 wrapping onto continuation rows with a blank gutter. `FileViewer` tracks a sub-row inside
 the top line so a line longer than the whole screen still scrolls through, hands the app
@@ -306,7 +402,8 @@ when a legacy code exists, so `Ctrl`+letter and `Ctrl+2/4/5/6` arrive as
 `CSI 27;5;<code> ~` instead of raw control bytes; `read_key()` decodes both, and
 `plain_key()` covers the unmodified reports (notably `Esc`) that a terminal may also
 route through the escape format at this level. Every binding has to work in all three
-encodings — escape-sequence, kitty CSI-u, and legacy control byte.
+encodings — escape-sequence, kitty CSI-u, and legacy control byte. kitty also reports Caps
+Lock and Num Lock as modifiers, so compare modifiers only after `without_locks`.
 
 **OS error wording.** Error notices that come from the OS show the `strerror` text
 ("Permission denied"), not a localized message. This affects the `Create failed` /

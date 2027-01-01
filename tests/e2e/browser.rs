@@ -2,7 +2,8 @@
 
 use crate::grid::{BLUE, GREEN, PURPLE, RED, YELLOW};
 use crate::keys::*;
-use crate::world::World;
+use crate::session::Session;
+use crate::world::{COLS, ROWS, World};
 
 #[test]
 fn cursor_moves_and_pages() {
@@ -171,4 +172,123 @@ fn unbound_keys_do_nothing() {
     let before = sc.screen.shown.text();
     sc.press_all(&[F12, LEFT, RIGHT, "\x1b[99~"]);
     assert_eq!(sc.screen.shown.text(), before);
+}
+
+#[test]
+fn escape_sequences_in_names_are_not_obeyed() {
+    let world = World::new(&["a\x1b[2Jb\nc"]);
+    let mut sc = world.start();
+    sc.expect_left("a?[2Jb?c");
+    sc.press_all(&[DOWN, F2]);
+    sc.expect("File info");
+    assert!(!sc.screen.raw.windows(4).any(|w| w == b"\x1b[2J"));
+}
+
+#[test]
+fn cursor_follows_its_entry_when_the_list_changes() {
+    let world = World::new(&["b", "c"]);
+    let mut sc = world.start();
+    sc.select("b");
+    world.dir.file("left/a", "");
+    sc.press(&ctrl('r'));
+    sc.expect_left(" a ");
+    sc.expect_selected("b");
+}
+
+#[test]
+fn list_fills_the_panel_when_the_window_grows() {
+    let names: Vec<String> = (10..80).map(|i| format!("f{i}")).collect();
+    let world = World::new(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut sc = world.start();
+    sc.resize(20, COLS);
+    sc.press(END);
+    sc.expect_selected("f79");
+    assert!(!sc.screen.shown.half(true).contains("f63"));
+    sc.resize(ROWS, COLS);
+    sc.expect_left("f44"); // 36 rows fit
+    sc.expect_selected("f79");
+}
+
+#[test]
+fn help_scrolls_when_it_does_not_fit() {
+    let world = World::new(&[]);
+    let mut sc = Session::start(world.command(), 24, 80);
+    sc.press(F1);
+    sc.expect("[ OK ]");
+    sc.expect("1-20 of ");
+    sc.press(PAGE_DOWN);
+    sc.expect("[ OK ]");
+    assert!(!sc.screen.shown.contains("1-20 of "));
+    sc.press_all(&[HOME, END, ENTER]);
+    sc.expect_gone("[ OK ]");
+}
+
+/// `Screen` checks that nothing is printed past the edge.
+#[test]
+fn dialogs_fit_a_narrow_terminal() {
+    let world = World::new(&["a"]);
+    for (rows, cols) in [(24, 36), (6, 30)] {
+        let mut sc = Session::start(world.command(), rows, cols);
+        sc.press(DOWN);
+        for key in [
+            F1,
+            F2,
+            F4,
+            F5,
+            F6,
+            F7,
+            F8,
+            F9,
+            &ctrl('t'),
+            &ctrl('l'),
+            &ctrl('o'),
+        ] {
+            sc.press(key);
+            sc.expect("└");
+            sc.press(TAB);
+            sc.press(ESC);
+        }
+        sc.press_all(&[F3, F7]);
+        sc.expect("[ Close ]");
+        sc.press(ESC);
+    }
+}
+
+#[test]
+fn order_is_chosen_for_one_panel() {
+    let world = World::new(&["small"]);
+    world.dir.file("left/tiny", "1");
+    world.dir.file("left/vast", vec![b'x'; 4000]);
+    let mut sc = world.start();
+    sc.select("small");
+    sc.press(&ctrl('o'));
+    sc.expect("Size, largest first");
+    sc.press_all(&[DOWN, DOWN, DOWN, DOWN, ENTER]);
+    sc.expect_selected("small"); // the cursor stays on its entry
+    sc.press(UP);
+    sc.expect_selected("tiny");
+    sc.press(TAB);
+    sc.press_all(&[DOWN, DOWN]);
+    sc.expect_selected("tiny"); // the other panel is still in order of names
+
+    sc.press_all(&[&ctrl('o'), ESC]);
+    sc.expect_gone("Sort by");
+}
+
+#[test]
+fn wide_and_combining_characters_keep_the_columns() {
+    let world = World::new(&["中文字符.txt", "и\u{306}о\u{308}.txt", "😀", "plain"]);
+    let mut sc = Session::start(world.command(), 24, 40);
+    for digit in '1'..='4' {
+        sc.press(&ctrl(digit));
+    }
+    sc.expect("中文字符.txt");
+    for (row, cells) in sc.screen.shown.cells[1..22].iter().enumerate() {
+        for col in [0, 19, 20, 39] {
+            assert_eq!(cells[col].ch, '│', "{row}:{col}");
+        }
+    }
+    sc.select("中文");
+    sc.press(F2);
+    sc.expect("中文字符.txt");
 }

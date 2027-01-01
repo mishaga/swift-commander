@@ -8,6 +8,9 @@ fn missing_keys_get_the_defaults() {
     let settings: Settings = toml::from_str("[panels]\nhuman_sizes = false\nnew = 1").unwrap();
     assert!(settings.panels.show_hidden && !settings.panels.human_sizes);
     assert_eq!(settings.editor.default_editor, "");
+    assert_eq!(settings.panels.sorting(), Sorting::default());
+    let settings: Settings = toml::from_str("[panels.columns]\nowner = false").unwrap();
+    assert!(!settings.panels.columns.owner && settings.panels.columns.group);
     assert!(!settings.viewer.wrap_lines);
 }
 
@@ -17,9 +20,14 @@ fn settings_survive_a_round_trip() {
     settings.panels.show_hidden = false;
     settings.editor.default_editor = "nano".to_string();
     settings.viewer.wrap_lines = true;
+    settings.panels.sort_by = SortKey::Size;
+    settings.panels.sort_reversed = true;
+    settings.panels.columns.modified = true;
     let read: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
     assert!(!read.panels.show_hidden && read.panels.human_sizes && read.viewer.wrap_lines);
     assert_eq!(read.editor.default_editor, "nano");
+    assert_eq!(read.panels.sorting(), settings.panels.sorting());
+    assert_eq!(read.panels.columns, settings.panels.columns);
 }
 
 #[test]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::lock_accounts;
 
 #[test]
 fn nothing_is_changed_at_first() {
@@ -10,6 +11,7 @@ fn nothing_is_changed_at_first() {
 
 #[test]
 fn chosen_owner_and_group_are_reported_as_changes() {
+    let _accounts = lock_accounts();
     let mut selector = OwnerGroupSelector::new("sc-nobody", "sc-nogroup");
 
     selector.choose_owner();
@@ -34,6 +36,7 @@ fn chosen_owner_and_group_are_reported_as_changes() {
 
 #[test]
 fn chooser_opens_on_the_current_value_and_escape_keeps_it() {
+    let _accounts = lock_accounts();
     let mut selector = OwnerGroupSelector::new("root", "wheel");
     selector.choose_owner();
     let picker = selector.picker.as_ref().unwrap();

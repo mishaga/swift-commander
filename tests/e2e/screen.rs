@@ -94,7 +94,8 @@ impl Screen {
             [0x1b, b'[', params @ .., last] => {
                 self.control(std::str::from_utf8(params).unwrap(), *last)
             }
-            _ => self.print(std::str::from_utf8(token).unwrap_or("?")),
+            [0x1b, ..] => {}                                           // broken off
+            _ => self.print(std::str::from_utf8(token).unwrap_or("")), // or half a character
         }
     }
 
@@ -125,22 +126,52 @@ impl Screen {
         }
         let settled = self.frames > self.resized_at;
         for ch in text.chars() {
+            let width = char_width(ch);
+            if width == 0 {
+                // It goes onto the character before it. A cell holds only one,
+                // so that is all there is to check.
+                assert!(self.col > 0, "{ch:?} has nothing to sit on");
+                continue;
+            }
+            if width == 2 {
+                self.put(WIDE_REST, settled, 1);
+            }
+            self.put(ch, settled, 0);
+            self.col += width;
+        }
+    }
+
+    fn put(&mut self, ch: char, settled: bool, offset: usize) {
+        {
+            let col = self.col + offset;
             let cell = self
                 .grid
                 .cells
                 .get_mut(self.row)
-                .and_then(|row| row.get_mut(self.col));
+                .and_then(|row| row.get_mut(col));
             match cell {
                 Some(cell) => {
                     cell.ch = ch;
                     cell.style = self.style;
                     cell.frame = self.frames;
                 }
-                None if settled => panic!("{ch:?} printed at {}:{}", self.row, self.col),
+                None if settled => panic!("{ch:?} printed at {}:{col}", self.row),
                 None => {}
             }
-            self.col += 1;
         }
+    }
+}
+
+/// What the second cell of a wide character holds.
+pub const WIDE_REST: char = '\0';
+
+/// Columns a character takes, as far as the tests go.
+fn char_width(ch: char) -> usize {
+    match ch {
+        '\u{300}'..='\u{36F}' => 0,
+        '\u{1100}'..='\u{115F}' | '\u{2E80}'..='\u{A4CF}' | '\u{AC00}'..='\u{D7A3}' => 2,
+        '\u{FF01}'..='\u{FF60}' | '\u{1F300}'..='\u{1FAFF}' => 2,
+        _ => 1,
     }
 }
 
@@ -152,16 +183,29 @@ fn token(bytes: &[u8]) -> Option<usize> {
         return None;
     }
     let length = match bytes[0] {
+        0x1b if bytes.get(1) == Some(&0x1b) => 1,
         0x1b => {
-            3 + bytes
-                .get(2..)?
-                .iter()
-                .position(|b| (0x40..0x7f).contains(b))?
+            let rest = bytes.get(2..)?;
+            let ends = |b: &u8| (0x40..0x7f).contains(b) || *b == 0x1b;
+            let end = rest.iter().position(ends)?;
+            // Another escape breaks an unfinished sequence off: the app was
+            // killed in the middle of writing it.
+            end + if rest[end] == 0x1b { 2 } else { 3 }
         }
         0xC0..=0xDF => 2,
         0xE0..=0xEF => 3,
         0xF0..=0xF7 => 4,
         _ => 1,
+    };
+    // The same may happen to a character.
+    let broken_off = bytes
+        .iter()
+        .skip(1)
+        .take(length - 1)
+        .position(|&b| b == 0x1b);
+    let length = match broken_off {
+        Some(at) if bytes[0] != 0x1b => at + 1,
+        _ => length,
     };
     (bytes.len() >= length).then_some(length)
 }

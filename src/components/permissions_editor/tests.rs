@@ -31,3 +31,13 @@ fn render_reverses_the_caret_only_when_focused() {
     assert!(editor.render(true).starts_with(style::REVERSE));
     assert!(!editor.render(false).contains(style::REVERSE));
 }
+
+#[test]
+fn only_a_different_mode_counts_as_changed() {
+    let mut editor = PermissionsEditor::new(0o644);
+    assert_eq!(editor.changed(), None);
+    editor.toggle();
+    assert_eq!(editor.changed(), Some(0o244));
+    editor.toggle();
+    assert_eq!(editor.changed(), None);
+}

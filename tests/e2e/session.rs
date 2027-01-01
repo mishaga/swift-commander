@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
@@ -49,6 +50,21 @@ fn window(rows: usize, cols: usize) -> libc::winsize {
 impl Session {
     /// Start `command` in a terminal of its own and wait for the first frame.
     pub fn start(mut command: Command, rows: usize, cols: usize) -> Session {
+        // Make it the controlling terminal, as it is in real life: without one
+        // Ctrl+C signals nobody, and /dev/tty is not there to ask a password on.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0);
+                Ok(())
+            });
+        }
+        Session::start_uncontrolled(command, rows, cols)
+    }
+
+    /// Like `start`, but the terminal is not the controlling one, so losing it
+    /// sends no SIGHUP: the app has to notice by itself.
+    pub fn start_uncontrolled(mut command: Command, rows: usize, cols: usize) -> Session {
         let (master, slave) = open_pty(rows, cols);
         command
             .stdin(slave.try_clone().unwrap())
@@ -113,6 +129,11 @@ impl Session {
         assert_eq!(unsafe { libc::ioctl(fd, libc::TIOCSWINSZ as _, &size) }, 0);
         self.refresh();
         self.refresh(); // the first frame may still have been of the old size
+    }
+
+    /// Close the terminal under the app.
+    pub fn hang_up(&mut self) {
+        self.master = File::open("/dev/null").unwrap();
     }
 
     pub fn signal(&self, signal: libc::c_int) {
@@ -260,6 +281,9 @@ impl Drop for Session {
             assert!(self.wait_for_exit().success());
         }
         let _ = self.child.kill();
+        // An exiting session leader waits for its output to be read, which nobody
+        // is going to do; closing the terminal releases it.
+        self.hang_up();
         let _ = self.child.wait();
     }
 }

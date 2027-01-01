@@ -21,19 +21,42 @@ fn shown(viewer: &mut FileViewer) -> Vec<String> {
 #[test]
 fn file_source_reads_in_chunks() {
     let dir = TempDir::new();
-    let mut source = FileByteSource::new(&dir.file("a", "hello")).unwrap();
+    let mut source = FileByteSource::new(dir.file("a", "hello")).unwrap();
     assert_eq!(source.size(), 5);
-    assert_eq!(source.read(3), b"hel");
-    assert_eq!(source.read(3), b"lo");
-    assert!(source.read(3).is_empty());
+    assert_eq!(source.read(3).unwrap(), b"hel");
+    assert_eq!(source.read(3).unwrap(), b"lo");
+    assert!(source.read(3).unwrap().is_empty());
 }
 
 #[test]
 fn file_source_survives_unreadable_files() {
     let dir = TempDir::new();
-    assert!(FileByteSource::new(&dir.join("none")).is_none());
+    assert!(FileByteSource::new(dir.join("none")).is_err());
     // A directory opens, but reading it is an error.
-    assert!(FileByteSource::new(&dir.path()).unwrap().read(3).is_empty());
+    assert!(FileByteSource::new(dir.path()).unwrap().read(3).is_err());
+}
+
+#[test]
+fn failed_read_is_not_taken_for_the_end() {
+    struct Failing(DataByteSource);
+    impl ByteSource for Failing {
+        fn size(&self) -> u64 {
+            100
+        }
+        fn read(&mut self, count: usize) -> io::Result<Vec<u8>> {
+            match self.0.read(count)? {
+                data if data.is_empty() => Err(io::Error::from_raw_os_error(libc::EIO)),
+                data => Ok(data),
+            }
+        }
+    }
+    let source = Failing(DataByteSource::new(b"one\ntwo".to_vec()));
+    let mut v = FileViewer::new(String::new(), Box::new(source), false);
+    assert_eq!(shown(&mut v), ["one", "two"]);
+    assert_eq!(v.problem.take().as_deref(), Some("Input/output error"));
+    assert!(!v.position(VIEWPORT, COLS).complete);
+    shown(&mut v); // it is reported once
+    assert_eq!(v.problem, None);
 }
 
 #[test]
@@ -44,9 +67,84 @@ fn control_characters_are_made_printable() {
 
 #[test]
 fn bytes_that_are_not_utf8_are_shown_as_latin1() {
-    let source = DataByteSource::new(vec![0xE9, b'!']);
+    let source = DataByteSource::new(vec![0xE9, b'!', 0x9B]);
     let mut v = FileViewer::new(String::new(), Box::new(source), false);
-    assert_eq!(shown(&mut v), ["é!"]);
+    assert_eq!(shown(&mut v), ["é!."]);
+}
+
+#[test]
+fn damaged_byte_does_not_spoil_its_line() {
+    // A stray byte, and a character that lacks its last byte.
+    let source = DataByteSource::new(b"\xD0\xB6\xFF\xD0\xB6 \xE4\xB8!".to_vec());
+    let mut v = FileViewer::new(String::new(), Box::new(source), false);
+    assert_eq!(shown(&mut v), ["жÿж ä¸!"]);
+}
+
+#[test]
+fn file_without_line_breaks_is_not_read_whole() {
+    let mut v = viewer(&"x".repeat(CHUNK_SIZE * 4), false);
+    assert_eq!(v.pos, CHUNK_SIZE as u64);
+    let p = v.position(VIEWPORT, COLS);
+    assert_eq!((p.first, p.last, p.loaded, p.complete), (1, 1, 1, false));
+
+    v.scroll_to_end(VIEWPORT, COLS);
+    let p = v.position(VIEWPORT, COLS);
+    assert_eq!((p.first, p.last, p.loaded, p.percent), (1, 1, 1, 100));
+}
+
+#[test]
+fn pieces_of_a_cut_line_share_its_number() {
+    let mut v = viewer(&format!("{}yz\nnext", "x".repeat(MAX_LINE)), false);
+    assert_eq!(shown(&mut v)[1..], ["yz", "next"]);
+    let rows = v.rows(VIEWPORT, COLS);
+    let numbers: Vec<_> = rows.iter().map(|r| r.number).collect();
+    assert_eq!(numbers, [Some(1), None, Some(2)]);
+    assert_eq!(v.starts, [0, MAX_LINE as u64, MAX_LINE as u64 + 3]);
+}
+
+#[test]
+fn line_is_cut_between_characters_and_before_no_line_break() {
+    let filler = "x".repeat(MAX_LINE - 1);
+    let mut v = viewer(&format!("{filler}жz"), false);
+    assert!(shown(&mut v)[0].ends_with("xж"));
+    assert_eq!(shown(&mut v)[1], "z");
+    for end in ["\n", "\r\n"] {
+        let mut v = viewer(&format!("{filler}x{end}next"), false);
+        assert_eq!(shown(&mut v)[1..], ["next"]);
+    }
+    // Only the line break swallows a `\r`.
+    let mut v = viewer(&format!("{filler}x\rz"), false);
+    assert!(shown(&mut v)[0].ends_with("x."));
+    // Nothing but the insides of characters is cut all the same.
+    let source = DataByteSource::new(vec![0xBF; MAX_LINE * 2]);
+    let mut v = FileViewer::new(String::new(), Box::new(source), false);
+    assert_eq!(shown(&mut v)[0].chars().count(), MAX_LINE + MAX_OVERRUN);
+}
+
+#[test]
+fn search_finds_text_across_a_cut() {
+    let filler = "x".repeat(MAX_LINE - 2);
+    for wrap in [false, true] {
+        let mut v = viewer(&format!("{filler}abABab\nab\n\n\n"), wrap);
+        let mut hits = Vec::new();
+        while v.find_forward("aba", VIEWPORT, COLS) {
+            v.prepare(VIEWPORT, COLS);
+            let hit = v.match_hit.unwrap();
+            hits.push((hit.line, hit.start));
+        }
+        // The next match would share a letter with this one.
+        assert_eq!(hits, [(0, MAX_LINE - 2)]);
+        assert_eq!(v.hit_in(0), Some((MAX_LINE - 2, MAX_LINE + 1)));
+        assert_eq!(v.hit_in(1), Some((0, 1)));
+        assert_eq!(v.hit_in(2), None);
+
+        v.scroll_to_end(VIEWPORT, COLS);
+        assert!(v.find_backward("xabab", VIEWPORT, COLS));
+        assert_eq!(
+            v.match_hit.map(|h| (h.line, h.start)),
+            Some((0, MAX_LINE - 3))
+        );
+    }
 }
 
 #[test]
@@ -150,6 +248,8 @@ fn sideways_scrolling_stops_at_the_longest_line() {
 fn search_goes_both_ways_ignoring_case() {
     let mut v = viewer("Foo\nbar\nfoo\nbar\nFOO\n\n\n", false);
     assert!(v.find_forward("foo", VIEWPORT, COLS));
+    assert_eq!(v.top, 0); // the first line counts too
+    assert!(v.find_forward("foo", VIEWPORT, COLS));
     assert_eq!(v.top, 2);
     assert!(v.find_forward("foo", VIEWPORT, COLS));
     assert_eq!(v.top, 4);
@@ -189,4 +289,70 @@ fn hit_is_scrolled_into_view_down_a_wrapped_line() {
     let rows = v.rows(VIEWPORT, COLS);
     assert_eq!(rows[2].hit, Some((0, 6)));
     assert_eq!(rows[0].hit, None);
+}
+
+#[test]
+fn search_goes_on_where_the_screen_cannot_follow() {
+    let mut v = viewer("1\n2\n3\nx x\nx", false);
+    let mut hits = Vec::new();
+    while v.find_forward("x", VIEWPORT, COLS) {
+        v.prepare(VIEWPORT, COLS);
+        assert_eq!(v.top, 2); // the last screenful
+        let hit = v.match_hit.unwrap();
+        hits.push((hit.line, hit.start));
+    }
+    assert_eq!(hits, [(3, 0), (3, 2), (4, 0)]);
+    while v.find_backward("x", VIEWPORT, COLS) {
+        v.prepare(VIEWPORT, COLS);
+        let hit = v.match_hit.unwrap();
+        hits.push((hit.line, hit.start));
+    }
+    assert_eq!(hits[3..], [(3, 2), (3, 0)]);
+
+    // Once the hit is off the screen, the search starts from what is shown.
+    v.scroll_to_top();
+    v.find_forward("3", VIEWPORT, COLS);
+    v.find_forward("x", VIEWPORT, COLS);
+    assert_eq!(v.match_hit.map(|h| (h.line, h.start)), Some((3, 0)));
+}
+
+#[test]
+fn wide_characters_wrap_whole() {
+    let mut v = viewer("中文字符中文字符\n", true);
+    assert_eq!(shown(&mut v), ["中文字符中", "文字符", ""]);
+    let mut v = viewer("a中文字符中文字符\n", true);
+    assert_eq!(shown(&mut v), ["a中文字符", "中文字符", ""]);
+    assert!(v.find_forward("文字符\n".trim(), VIEWPORT, COLS));
+    assert_eq!(v.rows(VIEWPORT, COLS)[0].hit, Some((2, 3)));
+}
+
+#[test]
+fn combining_marks_take_no_room() {
+    let line = "и\u{306}".repeat(10);
+    let mut v = viewer(&format!("{line}\n"), true);
+    assert_eq!(shown(&mut v), [line.as_str(), ""]);
+}
+
+#[test]
+fn sideways_scrolling_counts_columns() {
+    let mut v = viewer("中文0123456789\n0123456789abcd", false);
+    v.scroll_right(VIEWPORT, COLS);
+    assert_eq!(shown(&mut v), [" 文0123456789", "123456789abcd"]);
+    v.scroll_right(VIEWPORT, COLS);
+    assert_eq!(shown(&mut v), ["文0123456789", "23456789abcd"]);
+    for _ in 0..5 {
+        v.scroll_right(VIEWPORT, COLS);
+    }
+    assert_eq!(v.left, 4);
+}
+
+#[test]
+fn hit_behind_wide_characters_is_scrolled_into_view() {
+    let mut v = viewer(&format!("{}hit", "中".repeat(9)), false);
+    assert!(v.find_forward("hit", VIEWPORT, COLS));
+    let row = &v.rows(VIEWPORT, COLS)[0];
+    let (start, length) = row.hit.unwrap();
+    assert!(text::width(&row.text) <= 10);
+    let hit: String = row.text.chars().skip(start).take(length).collect();
+    assert_eq!(hit, "hit");
 }

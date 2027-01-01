@@ -22,6 +22,20 @@ fn prompt_opens_by_typing_and_closes_with_escape() {
 }
 
 #[test]
+fn prompt_is_edited_with_the_keys_of_a_shell() {
+    let world = World::new(&[]);
+    let mut sc = world.start();
+    sc.type_text("ouch one-two");
+    // In both forms a terminal may send Ctrl+A in.
+    sc.press_all(&["\x01", "t", CTRL_RIGHT, CTRL_RIGHT, DELETE, "_"]);
+    sc.expect_left("Command: touch one_two");
+    sc.press_all(&[&ctrl('e'), "3", CTRL_LEFT, "X", &ctrl('a'), DELETE, "t"]);
+    sc.expect_left("Command: touch one_Xtwo3");
+    sc.press(ENTER);
+    sc.expect_status("Created one_Xtwo3", GREEN);
+}
+
+#[test]
 fn command_gets_the_terminal_and_its_input() {
     let world = World::new(&[]);
     let mut sc = world.start();
@@ -49,7 +63,8 @@ fn touch_and_mkdir_run_in_place() {
     sc.expect_selected("deep");
     sc.command("mkdir deep");
     sc.expect_status(": File exists", RED);
-    sc.command("touch x; exit 3");
+    world.program("touch", "exit 3"); // fails without a word
+    sc.command("touch x");
     sc.expect_status("Command failed (exit 3)", RED);
 }
 
@@ -71,6 +86,46 @@ fn cd_moves_the_panel() {
 }
 
 #[test]
+fn cd_understands_the_shell() {
+    let world = World::new(&["some dir/", "$odd/"]);
+    let mut command = world.command();
+    command.env("PLACE", world.dir.join("right"));
+    let mut sc = Session::start(command, ROWS, COLS);
+    sc.command("cd -");
+    sc.expect_status("cd: no previous directory", RED);
+    for (command, title) in [
+        ("cd $HOME", "/home "),
+        ("cd -", "/left "),
+        ("cd some*", "/left/some dir "),
+        ("cd ..", "/left "),
+        ("cd -- some\\ dir", "/left/some dir "),
+        ("cd \"$PLACE\"", "/right "),
+        ("cd ../left/'$odd'", "/left/$odd "),
+        ("cd $SC_NO_SUCH_VARIABLE", "/home "),
+    ] {
+        sc.command(command);
+        sc.expect_left(title);
+    }
+    sc.press(BACKSPACE); // moving by keys counts as well
+    sc.command("cd -");
+    sc.expect_left("/home ");
+    sc.command("cd no*");
+    sc.expect_status("/home/no*", RED);
+}
+
+#[test]
+fn enter_works_after_a_command_that_broke_the_terminal() {
+    let world = World::new(&["a"]);
+    let mut sc = world.start();
+    sc.type_text("stty raw -echo");
+    let from = sc.screen.raw.len();
+    sc.send(ENTER);
+    sc.wait_for_output(from, PROMPT);
+    sc.press("\r");
+    sc.expect_left("/left ");
+}
+
+#[test]
 fn bare_cd_works_without_a_home_variable() {
     let world = World::new(&[]);
     let mut command = world.command();
@@ -89,6 +144,9 @@ fn commands_cannot_run_in_a_vanished_directory() {
     sc.command("touch x");
     sc.expect_status("Could not run command", RED);
 
+    let world = World::new(&[]);
+    let mut sc = world.start();
+    std::fs::remove_dir(world.dir.join("left")).unwrap();
     sc.type_text("ls");
     let from = sc.screen.raw.len();
     sc.send(ENTER);
@@ -163,8 +221,101 @@ fn directories_are_not_edited() {
     let world = World::new(&["dir/"]);
     let mut sc = world.start();
     sc.press(F4); // on ".."
-    sc.expect_gone("Open in editor:");
+    sc.expect_status("Could not open dir in file editor", YELLOW);
     sc.select("dir");
+    sc.expect_gone("Could not open");
     sc.press(F4);
     sc.expect_status("Could not open dir in file editor", YELLOW);
+}
+
+#[test]
+fn interrupting_a_command_leaves_the_app_running() {
+    let world = World::new(&[]);
+    let mut sc = world.start();
+    // `read` is built in: dash loses an interrupt that comes while it is starting
+    // a program.
+    sc.type_text("echo started; read x; touch finished");
+    let from = sc.screen.raw.len();
+    sc.send(ENTER);
+    sc.wait_for_output(from, "started\r\n");
+    sc.send("\x03");
+    sc.wait_for_output(from, PROMPT);
+    sc.press("\n");
+    sc.expect_left("/left ");
+    assert!(!world.exists("left/finished"));
+}
+
+#[test]
+fn command_that_only_starts_with_mkdir_gets_the_terminal() {
+    let world = World::new(&[]);
+    let mut sc = world.start();
+    sc.type_text("mkdir made && read x && touch made/$x");
+    let from = sc.screen.raw.len();
+    sc.send(ENTER);
+    sc.wait_for_output(from, "sc$");
+    sc.send("inner\n");
+    sc.wait_for_output(from, PROMPT);
+    sc.press("\n");
+    sc.expect_left("made");
+    assert!(world.exists("left/made/inner"));
+}
+
+#[test]
+fn command_that_only_starts_with_cd_goes_to_the_shell() {
+    let world = World::new(&["sub/"]);
+    let mut sc = world.start();
+    sc.type_text("cd sub && echo x > made");
+    let from = sc.screen.raw.len();
+    sc.send(ENTER);
+    sc.wait_for_output(from, PROMPT);
+    sc.press("\n");
+    sc.expect_left("/left ");
+    assert!(world.exists("left/sub/made"));
+}
+
+#[test]
+fn cd_into_an_unreadable_directory_is_refused() {
+    if unsafe { libc::geteuid() } == 0 {
+        return; // nothing is denied
+    }
+    let world = World::new(&["closed/"]);
+    world.dir.chmod("left/closed", 0);
+    let mut sc = world.start();
+    sc.command("cd closed");
+    sc.expect_status("/closed: Permission denied", RED);
+    world.dir.chmod("left/closed", 0o700);
+}
+
+#[test]
+fn pasted_lines_wait_for_enter() {
+    let world = World::new(&["a"]);
+    let mut sc = world.start();
+    sc.press(&pasted("touch one\ntouch two\n"));
+    sc.expect_left("Command: touch one↵touch two");
+    assert!(!world.exists("left/one"));
+    let from = sc.screen.raw.len();
+    sc.send(ENTER);
+    sc.wait_for_output(from, PROMPT);
+    sc.press("\n");
+    sc.expect_left("two");
+    assert!(world.exists("left/one"));
+}
+
+#[test]
+fn pasted_text_is_not_taken_for_keys() {
+    let world = World::new(&["a"]);
+    let mut sc = world.start();
+    sc.select("a");
+    sc.press(F8);
+    sc.press(&pasted("x\n"));
+    sc.expect("This cannot be undone.");
+    sc.press(ESC);
+    assert!(world.exists("left/a"));
+
+    sc.press(F7);
+    sc.press(&pasted("new\ndir\n"));
+    sc.expect("New directory in:");
+    sc.press(ENTER);
+    sc.expect_selected("new");
+    assert!(world.exists("left/new dir"));
 }

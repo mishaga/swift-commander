@@ -3,6 +3,9 @@
 //! Enter); no text input. Rendering lives in `app`; this type owns the focus
 //! state and key behaviour.
 
+use std::ffi::OsString;
+use std::path::PathBuf;
+
 use crate::terminal::Key;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -26,12 +29,12 @@ pub enum DeleteOutcome {
     /// Close, delete nothing.
     Cancel,
     /// Delete these paths.
-    Confirm(Vec<String>),
+    Confirm(Vec<PathBuf>),
 }
 
 pub struct DeleteDialog {
     /// `(name, full path)` of every entry to delete.
-    pub targets: Vec<(String, String)>,
+    pub targets: Vec<(OsString, PathBuf)>,
     /// Any directory among the targets — drives the warning wording.
     pub is_directory: bool,
     /// Delete is focused by default so Enter confirms; Esc always cancels.
@@ -39,7 +42,7 @@ pub struct DeleteDialog {
 }
 
 impl DeleteDialog {
-    pub fn new(targets: Vec<(String, String)>, is_directory: bool) -> DeleteDialog {
+    pub fn new(targets: Vec<(OsString, PathBuf)>, is_directory: bool) -> DeleteDialog {
         DeleteDialog {
             targets,
             is_directory,
@@ -59,7 +62,7 @@ impl DeleteDialog {
                     )
                 };
             }
-            Key::Tab => self.focus = self.focus.toggled(),
+            Key::Tab | Key::ShiftTab => self.focus = self.focus.toggled(),
             Key::Left => self.focus = DeleteFocus::Cancel,
             Key::Right => self.focus = DeleteFocus::Delete,
             _ => {}

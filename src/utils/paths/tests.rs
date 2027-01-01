@@ -1,12 +1,16 @@
 use super::*;
 use crate::test_support::TempDir;
 
-#[test]
-fn join_adds_exactly_one_separator() {
-    assert_eq!(join("", "a"), "a");
-    assert_eq!(join("/", "a"), "/a");
-    assert_eq!(join("/x", "a"), "/x/a");
+/// What a path function gives, as text that is easy to compare: a `Path` equals
+/// another one also if they are written differently.
+macro_rules! as_text {
+    ($($function:ident),*) => {
+        $(fn $function(path: &str) -> String {
+            super::$function(path).to_str().unwrap().to_string()
+        })*
+    };
 }
+as_text!(deleting_last_component, expanding_tilde, standardizing);
 
 #[test]
 fn last_component_ignores_trailing_separators() {
@@ -36,21 +40,8 @@ fn deleting_last_component_gives_the_parent() {
 }
 
 #[test]
-fn extension_needs_a_stem_and_a_suffix() {
-    for (path, expected) in [
-        ("/a/b.txt", "txt"),
-        ("x.tar.gz", "gz"),
-        (".zshrc", ""),
-        ("x.", ""),
-        ("x", ""),
-    ] {
-        assert_eq!(extension(path), expected, "{path}");
-    }
-}
-
-#[test]
 fn tilde_expands_to_a_home_directory() {
-    let home = home_dir();
+    let home = home_dir().to_str().unwrap().to_string();
     assert_eq!(expanding_tilde("~"), home);
     assert_eq!(expanding_tilde("~/x"), format!("{home}/x"));
     let root = expanding_tilde("~root/x");
@@ -109,13 +100,27 @@ fn symlink_cycle_does_not_hang() {
 }
 
 #[test]
-fn private_prefix_is_dropped_only_when_the_short_form_exists() {
+fn private_prefix_is_dropped_only_when_the_short_form_is_the_same() {
+    // `/private` is where macOS keeps them; elsewhere these are unrelated.
+    let etc = if cfg!(target_os = "macos") {
+        "/etc"
+    } else {
+        "/private/etc"
+    };
     for (path, expected) in [
-        ("/private/etc", "/etc"),
+        ("/private/etc", etc),
         ("/private", "/private"),
         ("/privateer/etc", "/privateer/etc"),
         ("/private/sc-no-such", "/private/sc-no-such"),
     ] {
         assert_eq!(standardizing(path), expected);
     }
+}
+
+#[test]
+fn names_that_are_not_utf8_are_kept() {
+    let name = OsStr::from_bytes(b"\xef\xf0");
+    let path = Path::new("/no-such").join(name);
+    assert_eq!(last_component(&path), name);
+    assert_eq!(super::standardizing(path.join("x/..")), path);
 }

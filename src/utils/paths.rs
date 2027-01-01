@@ -1,114 +1,79 @@
-//! Lexical path helpers for the string-level path handling the app relies on.
-//! Everything here is pure string manipulation — nothing touches the filesystem — so the
-//! result is predictable for paths that do not exist yet.
+//! Path helpers the app's navigation relies on. They work on `Path`s, as a file
+//! name need not be UTF-8 and would not survive the trip through a `String`.
 
-use std::ffi::CStr;
+use std::ffi::{CStr, CString, OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Component, Path, PathBuf};
 
-/// Append `name` as a path component to `dir`, collapsing the separator.
-pub fn join(dir: &str, name: &str) -> String {
-    if dir.is_empty() {
-        return name.to_string();
-    }
-    if dir.ends_with('/') {
-        return format!("{dir}{name}");
-    }
-    format!("{dir}/{name}")
-}
+use super::system_accounts;
 
 /// The last path component: `/a/b` → `b`, `/a/b/` → `b`, `/` → `/`.
-pub fn last_component(path: &str) -> String {
-    if path == "/" {
-        return "/".to_string();
-    }
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return "/".to_string();
-    }
-    match trimmed.rfind('/') {
-        Some(i) => trimmed[i + 1..].to_string(),
-        None => trimmed.to_string(),
-    }
+pub fn last_component(path: impl AsRef<Path>) -> OsString {
+    let path = path.as_ref();
+    // The components of `//` are those of `/`.
+    path.file_name()
+        .unwrap_or(path.components().as_path().as_os_str())
+        .to_os_string()
 }
 
 /// The path with its last component removed: `/a/b` → `/a`, `/a` → `/`,
 /// `/` → `/`, `a` → `` (empty, i.e. the current directory).
-pub fn deleting_last_component(path: &str) -> String {
-    if path == "/" {
-        return "/".to_string();
-    }
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return "/".to_string();
-    }
-    match trimmed.rfind('/') {
-        Some(0) => "/".to_string(),
-        Some(i) => trimmed[..i].to_string(),
-        None => String::new(),
-    }
-}
-
-/// The extension of the last component (without the dot), lower-cased by the
-/// caller if needed. A leading dot does not start an extension, so `.zshrc`
-/// has none.
-pub fn extension(path: &str) -> String {
-    let name = last_component(path);
-    match name.rfind('.') {
-        Some(i) if i > 0 && i + 1 < name.len() => name[i + 1..].to_string(),
-        _ => String::new(),
-    }
+pub fn deleting_last_component(path: impl AsRef<Path>) -> PathBuf {
+    let path = path.as_ref();
+    path.parent()
+        .unwrap_or(path.components().as_path())
+        .to_path_buf()
 }
 
 /// The current user's home directory (`$HOME`, falling back to the passwd
 /// database, then to `/`).
-pub fn home_dir() -> String {
-    if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-    {
-        return home;
+pub fn home_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+        return home.into();
     }
+    // SAFETY: the entry is used before any other call could replace it.
+    unsafe { home_of(libc::getpwuid(libc::getuid())) }.unwrap_or_else(|| "/".into())
+}
+
+/// The home directory in a passwd entry, if there is one.
+///
+/// # Safety
+/// `entry` must be null or a valid entry.
+unsafe fn home_of(entry: *const libc::passwd) -> Option<PathBuf> {
     unsafe {
-        let entry = libc::getpwuid(libc::getuid());
-        if !entry.is_null() && !(*entry).pw_dir.is_null() {
-            return CStr::from_ptr((*entry).pw_dir)
-                .to_string_lossy()
-                .into_owned();
+        if entry.is_null() || (*entry).pw_dir.is_null() {
+            return None;
         }
+        let home = CStr::from_ptr((*entry).pw_dir).to_bytes().to_vec();
+        Some(OsString::from_vec(home).into())
     }
-    "/".to_string()
 }
 
 /// Expand a leading `~` (the current user) or `~name` (another account) into
 /// the matching home directory; anything else is returned unchanged.
-pub fn expanding_tilde(path: &str) -> String {
-    if !path.starts_with('~') {
-        return path.to_string();
+pub fn expanding_tilde(path: impl AsRef<Path>) -> PathBuf {
+    let path = path.as_ref();
+    let mut components = path.components();
+    let first = components.next().map_or(OsStr::new(""), |c| c.as_os_str());
+    let home = match first.as_bytes().strip_prefix(b"~") {
+        None => None,
+        Some(b"") => Some(home_dir()),
+        Some(user) => home_of_user(user),
+    };
+    let rest = components.as_path();
+    match home {
+        None => path.to_path_buf(),
+        // Joining nothing would leave a trailing slash.
+        Some(home) if rest.as_os_str().is_empty() => home,
+        Some(home) => home.join(rest),
     }
-    let rest = &path[1..];
-    let (user, tail) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, ""),
-    };
-    let home = if user.is_empty() {
-        home_dir()
-    } else {
-        match super::system_accounts::uid_for_user(user) {
-            Some(_) => unsafe {
-                let c = match std::ffi::CString::new(user) {
-                    Ok(c) => c,
-                    Err(_) => return path.to_string(),
-                };
-                let entry = libc::getpwnam(c.as_ptr());
-                if entry.is_null() || (*entry).pw_dir.is_null() {
-                    return path.to_string();
-                }
-                CStr::from_ptr((*entry).pw_dir)
-                    .to_string_lossy()
-                    .into_owned()
-            },
-            None => return path.to_string(),
-        }
-    };
-    format!("{home}{tail}")
+}
+
+fn home_of_user(user: &[u8]) -> Option<PathBuf> {
+    let name = CString::new(user).ok()?;
+    system_accounts::uid_for_user(name.to_str().ok()?)?;
+    // SAFETY: `name` is a valid C string; the entry is used at once.
+    unsafe { home_of(libc::getpwnam(name.as_ptr())) }
 }
 
 /// Standardise a path the way the app's navigation expects.
@@ -124,35 +89,29 @@ pub fn expanding_tilde(path: &str) -> String {
 ///   never rewritten through a link.
 /// * In a **relative** path `..` is kept verbatim — there is no base directory
 ///   to resolve it against — and an empty result becomes `.`.
-/// * A leading `/private` is dropped when the shortened path exists, so the
-///   panel shows `/tmp/x` rather than `/private/tmp/x` on systems where the
-///   short forms are symlinks into `/private`.
-pub fn standardizing(path: &str) -> String {
+/// * A leading `/private` is dropped when the shortened path leads to the same
+///   place, so the panel shows `/tmp/x` rather than `/private/tmp/x` on macOS,
+///   where the short forms are symlinks into `/private`.
+pub fn standardizing(path: impl AsRef<Path>) -> PathBuf {
     let expanded = expanding_tilde(path);
+    let clean: PathBuf = expanded
+        .components()
+        .filter(|c| *c != Component::CurDir)
+        .collect();
 
-    if !expanded.starts_with('/') {
-        let parts: Vec<&str> = expanded
-            .split('/')
-            .filter(|c| !c.is_empty() && *c != ".")
-            .collect();
-        let joined = parts.join("/");
-        return if joined.is_empty() {
-            ".".to_string()
+    if clean.is_relative() {
+        return if clean.as_os_str().is_empty() {
+            ".".into()
         } else {
-            joined
+            clean
         };
     }
-
-    let resolved = if expanded.split('/').any(|c| c == "..") {
-        resolving_symlinks(&expanded)
+    let resolved = if clean.components().any(|c| c == Component::ParentDir) {
+        resolving_symlinks(&clean)
     } else {
-        let parts: Vec<&str> = expanded
-            .split('/')
-            .filter(|c| !c.is_empty() && *c != ".")
-            .collect();
-        format!("/{}", parts.join("/"))
+        clean
     };
-    strip_private_prefix(&resolved)
+    strip_private_prefix(resolved)
 }
 
 /// Walk an absolute path component by component, following any symlink as it is
@@ -160,66 +119,54 @@ pub fn standardizing(path: &str) -> String {
 /// directory `..` really leads to. Missing components are simply kept (and
 /// popped by a later `..`); the follow loop is bounded so a symlink cycle cannot
 /// spin forever.
-fn resolving_symlinks(path: &str) -> String {
-    let mut parts: Vec<String> = Vec::new();
+fn resolving_symlinks(path: &Path) -> PathBuf {
+    let mut resolved = PathBuf::from("/");
     let mut hops = 0;
-
-    for component in path.split('/') {
-        match component {
-            "" | "." => continue,
-            ".." => {
-                parts.pop();
-            }
-            name => {
-                parts.push(name.to_string());
-                while hops < 32 {
-                    let current = format!("/{}", parts.join("/"));
-                    let Ok(meta) = std::fs::symlink_metadata(&current) else {
-                        break;
-                    };
-                    if !meta.file_type().is_symlink() {
-                        break;
-                    }
-                    let Ok(target) = std::fs::read_link(&current) else {
-                        break;
-                    };
-                    hops += 1;
-                    let target = target.to_string_lossy().into_owned();
-                    if target.starts_with('/') {
-                        parts.clear();
-                    } else {
-                        parts.pop(); // the link itself; its target replaces it
-                    }
-                    for piece in target.split('/') {
-                        match piece {
-                            "" | "." => continue,
-                            ".." => {
-                                parts.pop();
-                            }
-                            other => parts.push(other.to_string()),
-                        }
-                    }
-                }
+    for component in path.components() {
+        step(&mut resolved, component);
+        // Reading something that is not a link fails.
+        while hops < 32
+            && let Ok(target) = std::fs::read_link(&resolved)
+        {
+            hops += 1;
+            resolved.pop(); // the link itself; its target replaces it
+            for piece in target.components() {
+                step(&mut resolved, piece);
             }
         }
     }
-    format!("/{}", parts.join("/"))
+    resolved
 }
 
-/// Drop a leading `/private` when the shortened path still names something that
-/// exists. On macOS `/tmp`, `/var` and `/etc` are symlinks into `/private`, so
-/// this is what keeps the panel title showing the short form the user typed.
-fn strip_private_prefix(path: &str) -> String {
-    let Some(rest) = path.strip_prefix("/private") else {
-        return path.to_string();
-    };
-    if !rest.starts_with('/') {
-        return path.to_string(); // "/private" itself, or "/privateer/..."
+fn step(path: &mut PathBuf, component: Component) {
+    match component {
+        Component::ParentDir => {
+            path.pop();
+        }
+        Component::CurDir => {}
+        // Pushing the root starts over from it.
+        other => path.push(other),
     }
-    if std::fs::symlink_metadata(rest).is_ok() {
-        rest.to_string()
+}
+
+/// Drop a leading `/private` when the shortened path leads to the same place. On
+/// macOS `/tmp`, `/var` and `/etc` are symlinks into `/private`, so this is what
+/// keeps the panel title showing the short form the user typed. Elsewhere
+/// `/private/x` and `/x` may well be two different directories.
+fn strip_private_prefix(path: PathBuf) -> PathBuf {
+    let Ok(rest) = path.strip_prefix("/private") else {
+        return path;
+    };
+    let Some(first) = rest.components().next() else {
+        return path;
+    };
+    // Only the first component can be such a link; the rest is the same below it.
+    let leads_back = std::fs::canonicalize(Path::new("/").join(first))
+        .is_ok_and(|real| real == Path::new("/private").join(first));
+    if leads_back {
+        Path::new("/").join(rest)
     } else {
-        path.to_string()
+        path
     }
 }
 

@@ -123,7 +123,8 @@ fn tools_are_found_without_a_path_variable() {
 
 #[test]
 fn unusual_unzip_listings_are_tolerated() {
-    let world = World::new(&["empty.zip", "odd.zip"]);
+    let world = World::new(&["odd.zip"]);
+    world.dir.file("left/empty.zip", "garbage"); // for the other tools
     world.program(
         "unzip",
         "case \"$2\" in *empty.zip) echo nothing; exit 0;; esac
@@ -146,4 +147,68 @@ END",
     sc.expect_left("good.txt");
     sc.expect_left("unsized");
     sc.expect_gone("files");
+}
+
+#[test]
+fn encrypted_member_is_refused_instead_of_asking() {
+    let world = World::new(&[]);
+    world.dir.file("left/secret", "x");
+    world.tool("zip", &["-q", "-P", "pw", "x.zip", "secret"]);
+    let mut sc = world.start_two_panels();
+    sc.select("x.zip");
+    sc.press_all(&[ENTER, DOWN, F3]);
+    sc.expect_status("secret is password-protected", RED);
+    sc.press_all(&[F5, ENTER]);
+    sc.expect_status("Extract failed: secret is password-protected", RED);
+}
+
+#[test]
+fn cyrillic_names_in_a_zip_are_shown_and_extracted() {
+    let world = World::new(&[]);
+    world.dir.file("left/привет.txt", "x");
+    world.tool("zip", &["-q", "x.zip", "привет.txt"]);
+    let mut command = world.command();
+    command.env("LANG", "C.UTF-8").env("LC_ALL", "C.UTF-8");
+    let mut sc = Session::start(command, ROWS, COLS);
+    sc.select("x.zip");
+    sc.press(ENTER);
+    sc.expect_left("привет.txt");
+    sc.press_all(&[TAB, DOWN]);
+    sc.command("mkdir out");
+    sc.command("cd out");
+    sc.press_all(&[TAB, DOWN, F5, ENTER]);
+    sc.expect_status("Extracted to привет.txt", GREEN);
+}
+
+#[test]
+fn compressed_file_is_entered_and_extracted() {
+    let world = World::new(&[]);
+    world.dir.file("left/note.txt", "data");
+    world.tool("gzip", &["note.txt"]);
+    let mut sc = world.start_two_panels();
+    sc.select("note.txt.gz");
+    sc.press_all(&[ENTER, DOWN]);
+    sc.expect_selected("?"); // its size is not known
+    sc.press(F3);
+    sc.expect("1  data");
+    sc.press_all(&[ESC, F5, ENTER]);
+    sc.expect_status("Extracted to note.txt", GREEN);
+    assert_eq!(world.read("right/note.txt"), "data");
+}
+
+#[test]
+fn extraction_shows_progress_and_can_be_cancelled() {
+    let world = World::new(&["x.gz"]);
+    // Gives a little and then takes forever.
+    world.program("gzip", "echo data; sleep 1000");
+    let mut sc = world.start_two_panels();
+    sc.select("x.gz");
+    sc.press_all(&[ENTER, DOWN, F5, ENTER]);
+    sc.expect("Extracting");
+    sc.expect("5 B");
+    sc.press(ESC);
+    sc.expect_status("Extract cancelled", YELLOW);
+    assert!(!world.exists("right/x"));
+    let left = std::fs::read_dir(world.dir.join("tmp")).unwrap().count();
+    assert_eq!(left, 0);
 }

@@ -1,16 +1,21 @@
 use super::*;
 use crate::test_support::{TempDir, is_root, tool};
 
+fn open(dir: &TempDir, show_hidden: bool) -> Panel {
+    Panel::new(dir.path(), show_hidden, Sorting::default())
+}
+
 fn names(panel: &Panel) -> Vec<&str> {
-    panel.items.iter().map(|i| i.name.as_str()).collect()
+    let names = panel.items.iter().map(|i| i.name.to_str());
+    names.map(Option::unwrap).collect()
 }
 
 fn selected(panel: &Panel) -> &str {
-    &panel.selected_item().unwrap().name
+    panel.selected_item().unwrap().name.to_str().unwrap()
 }
 
 fn select(panel: &mut Panel, name: &str) {
-    panel.select_entry(Some(name));
+    panel.select_entry(Some(OsStr::new(name)));
     assert_eq!(selected(panel), name);
 }
 
@@ -19,9 +24,15 @@ fn archive_panel(dir: &TempDir) -> Panel {
     dir.file("in/a.txt", "A");
     dir.file("in/sub/deep/b.txt", "B");
     tool(&dir.join("in"), "tar", &["-cf", "../x.tar", "a.txt", "sub"]);
-    let mut panel = Panel::new(&dir.path(), true);
+    let mut panel = open(dir, true);
     select(&mut panel, "x.tar");
     panel
+}
+
+/// What the viewer would show of the selected entry.
+fn view(panel: &Panel) -> Result<Option<Vec<u8>>, String> {
+    let source = panel.open_selected()?;
+    Ok(source.map(|mut source| source.read(100).unwrap()))
 }
 
 #[test]
@@ -30,7 +41,7 @@ fn cursor_stays_within_the_list() {
     for name in ["a", "b", "c"] {
         dir.file(name, "");
     }
-    let mut p = Panel::new(&dir.path(), true);
+    let mut p = open(&dir, true);
     p.move_up();
     assert_eq!(p.selected_index, 0);
     p.move_down();
@@ -52,7 +63,7 @@ fn hidden_entries_follow_the_setting() {
     let dir = TempDir::new();
     dir.file(".dot", "");
     dir.file("plain", "");
-    let mut p = Panel::new(&dir.path(), false);
+    let mut p = open(&dir, false);
     assert_eq!(names(&p), ["..", "plain"]);
     select(&mut p, "plain");
     p.set_show_hidden(true);
@@ -68,13 +79,13 @@ fn reload_clamps_the_cursor_and_forgets_vanished_marks() {
     let dir = TempDir::new();
     dir.file("a", "");
     let b = dir.file("b", "");
-    let mut p = Panel::new(&dir.path(), true);
+    let mut p = open(&dir, true);
     p.move_to_bottom();
     p.invert_marks();
     fs::remove_file(b).unwrap();
     p.reload();
     assert_eq!(selected(&p), "a");
-    assert_eq!(p.marked, HashSet::from(["a".to_string()]));
+    assert_eq!(p.marked, HashSet::from(["a".into()]));
     p.reload_selecting("missing");
     assert_eq!(selected(&p), "a");
 }
@@ -85,7 +96,7 @@ fn marks_toggle_sweep_and_invert() {
     for name in ["a", "b", "c"] {
         dir.file(name, "");
     }
-    let mut p = Panel::new(&dir.path(), true);
+    let mut p = open(&dir, true);
     p.toggle_mark(); // ".." is never marked
     assert!(p.marked.is_empty());
     p.toggle_mark();
@@ -94,9 +105,9 @@ fn marks_toggle_sweep_and_invert() {
     assert_eq!(selected(&p), "a");
     assert_eq!(p.marked.len(), 2);
     p.toggle_mark();
-    assert_eq!(p.marked, HashSet::from(["b".to_string()]));
+    assert_eq!(p.marked, HashSet::from(["b".into()]));
     p.invert_marks();
-    assert_eq!(p.marked, HashSet::from(["a".to_string(), "c".to_string()]));
+    assert_eq!(p.marked, HashSet::from(["a".into(), "c".into()]));
     p.items.clear();
     p.toggle_mark();
     assert_eq!(p.marked.len(), 2);
@@ -107,7 +118,7 @@ fn jump_finds_a_prefix_ignoring_case() {
     let dir = TempDir::new();
     dir.file("Alpha", "");
     dir.file("beta", "");
-    let mut p = Panel::new(&dir.path(), true);
+    let mut p = open(&dir, true);
     assert!(p.jump_to_match("BE"));
     assert_eq!(selected(&p), "beta");
     assert!(!p.jump_to_match("x") && !p.jump_to_match(""));
@@ -121,26 +132,26 @@ fn entering_and_leaving_directories() {
     dir.dir("sub");
     dir.file("file", "");
     dir.symlink("sub", "to-sub");
-    let mut p = Panel::new(&dir.path(), true);
+    let mut p = open(&dir, true);
 
     select(&mut p, "sub");
     assert_eq!(p.enter(), None);
-    assert_eq!(p.path, paths::standardizing(&dir.join("sub")));
+    assert_eq!(p.path, paths::standardizing(dir.join("sub")));
     assert_eq!(p.enter(), None); // the cursor is on ".."
     assert_eq!(selected(&p), "sub");
 
     select(&mut p, "to-sub");
     p.enter();
-    assert!(p.path.ends_with("/to-sub"));
+    assert!(p.path.ends_with("to-sub"));
     p.go_up();
     select(&mut p, "file");
     assert_eq!(p.enter(), None); // not an archive: nothing happens
     assert_eq!(selected(&p), "file");
 
     p.change_directory("");
-    assert_eq!(p.path, "/");
+    assert_eq!(p.path, Path::new("/"));
     p.go_up();
-    assert_eq!(p.path, "/");
+    assert_eq!(p.path, Path::new("/"));
 }
 
 #[test]
@@ -154,11 +165,10 @@ fn archive_is_browsed_like_a_directory() {
     select(&mut p, "a.txt");
     assert_eq!(p.enter(), None); // files are for F3
     assert!(p.selected_display_path().ends_with("/x.tar/a.txt"));
-    assert_eq!(p.selected_file_data().as_deref(), Some(&b"A"[..]));
-    assert_eq!(p.selected_real_file_path(), None);
+    assert_eq!(view(&p), Ok(Some(b"A".to_vec())));
 
     select(&mut p, "sub");
-    assert_eq!(p.selected_file_data(), None);
+    assert_eq!(view(&p), Ok(None));
     p.enter();
     p.move_down();
     p.enter();
@@ -181,7 +191,7 @@ fn changing_directory_leaves_the_archive() {
     let dir = TempDir::new();
     let mut p = archive_panel(&dir);
     p.enter();
-    p.change_directory(&dir.join("in"));
+    p.change_directory(dir.join("in"));
     assert!(p.archive.is_none());
     assert_eq!(names(&p), ["..", "sub", "a.txt"]);
 }
@@ -190,7 +200,7 @@ fn changing_directory_leaves_the_archive() {
 fn unreadable_archive_is_reported() {
     let dir = TempDir::new();
     dir.file("bad.zip", "not a zip");
-    let mut p = Panel::new(&dir.path(), true);
+    let mut p = open(&dir, true);
     select(&mut p, "bad.zip");
     assert_eq!(p.enter().as_deref(), Some("Cannot read bad.zip"));
 }
@@ -203,35 +213,147 @@ fn only_readable_files_can_be_viewed() {
     dir.file("locked", "");
     dir.symlink("sub", "to-sub");
     dir.symlink("nowhere", "broken");
-    let mut p = Panel::new(&dir.path(), true);
+    tool(&dir.path(), "mkfifo", &["pipe"]);
+    let mut p = open(&dir, true);
 
-    for name in ["..", "sub", "to-sub", "broken"] {
+    for name in ["..", "sub", "to-sub"] {
         select(&mut p, name);
-        assert_eq!(p.selected_file_data(), None, "{name}");
-        assert_eq!(p.selected_real_file_path(), None, "{name}");
+        assert_eq!(view(&p), Ok(None), "{name}");
     }
     select(&mut p, "file");
-    assert_eq!(p.selected_file_data().as_deref(), Some(&b"text"[..]));
-    assert_eq!(p.selected_real_file_path(), Some(file.clone()));
+    assert_eq!(view(&p), Ok(Some(b"text".to_vec())));
     assert_eq!(p.selected_display_path(), file);
 
-    if !is_root() {
-        dir.chmod("locked", 0);
-        select(&mut p, "locked");
-        assert_eq!(p.selected_file_data(), None);
+    dir.chmod("locked", 0);
+    for (name, problem) in [
+        ("broken", "No such file or directory"),
+        ("pipe", "not a regular file"),
+        ("locked", "Permission denied"),
+    ] {
+        if name == "locked" && is_root() {
+            continue;
+        }
+        select(&mut p, name);
+        assert_eq!(view(&p), Err(format!("Cannot view {name}: {problem}")));
     }
+}
+
+#[test]
+fn unreadable_directory_is_not_entered() {
+    if is_root() {
+        return; // nothing is denied
+    }
+    let dir = TempDir::new();
+    dir.dir("closed");
+    dir.chmod("closed", 0);
+    let mut p = open(&dir, true);
+    select(&mut p, "closed");
+    assert_eq!(
+        p.enter().as_deref(),
+        Some("Cannot open closed: Permission denied")
+    );
+    assert_eq!(p.path, Path::new(&dir.path()));
+    dir.chmod("closed", 0o700);
 }
 
 #[test]
 fn empty_panel_has_nothing_selected() {
     let dir = TempDir::new();
-    let mut p = Panel::new(&dir.path(), true);
+    let mut p = open(&dir, true);
     assert_eq!(
         p.selected_path(),
-        Some(paths::deleting_last_component(&dir.path()))
+        Some(paths::deleting_last_component(dir.path()))
     );
     p.items.clear();
     assert_eq!(p.selected_path(), None);
     assert_eq!(p.enter(), None);
     assert_eq!(p.selected_display_path(), dir.path());
+}
+
+#[test]
+fn reload_keeps_the_cursor_on_its_entry() {
+    let dir = TempDir::new();
+    for name in ["b", "c", "d", "e"] {
+        dir.file(name, "");
+    }
+    let mut p = open(&dir, true);
+    select(&mut p, "c");
+    dir.file("a", "");
+    p.reload();
+    assert_eq!(selected(&p), "c");
+    fs::remove_file(dir.join("a")).unwrap();
+    fs::remove_file(dir.join("b")).unwrap();
+    p.reload();
+    assert_eq!(selected(&p), "c");
+    // Gone itself: the next one still there, or the last one above.
+    fs::remove_file(dir.join("c")).unwrap();
+    fs::remove_file(dir.join("d")).unwrap();
+    p.reload();
+    assert_eq!(selected(&p), "e");
+    fs::remove_file(dir.join("e")).unwrap();
+    p.reload();
+    assert_eq!(selected(&p), "..");
+}
+
+#[test]
+fn deleted_directory_is_left() {
+    let dir = TempDir::new();
+    let mut p = open(&dir, true);
+    p.change_directory(dir.dir("a/b/c"));
+    p.change_directory(dir.join("a/b/c"));
+    p.toggle_mark();
+    fs::remove_dir_all(dir.join("a/b")).unwrap();
+    dir.file("a/file", "");
+    p.reload();
+    assert_eq!(p.path, Path::new(&dir.join("a")));
+    assert_eq!((names(&p), selected(&p)), (vec!["..", "file"], ".."));
+    // A file took its place.
+    fs::remove_dir_all(dir.join("a")).unwrap();
+    dir.file("a", "");
+    p.reload();
+    assert_eq!(p.path, Path::new(&dir.path()));
+}
+
+#[test]
+fn deleted_archive_is_left() {
+    let dir = TempDir::new();
+    let mut p = archive_panel(&dir);
+    p.enter();
+    p.reload();
+    assert!(p.archive.is_some());
+    fs::remove_file(dir.join("x.tar")).unwrap();
+    p.reload();
+    assert!(p.archive.is_none());
+    assert_eq!(names(&p), ["..", "in"]);
+}
+
+#[test]
+fn order_can_be_changed() {
+    let dir = TempDir::new();
+    dir.file("a", "1");
+    dir.file("b", "123");
+    let mut p = open(&dir, true);
+    select(&mut p, "a");
+    p.set_sorting(Sorting::from_label("Size, largest first").unwrap());
+    assert_eq!(names(&p), ["..", "b", "a"]);
+    assert_eq!(selected(&p), "a");
+}
+
+/// macOS filesystems do not allow such names.
+#[cfg(target_os = "linux")]
+#[test]
+fn names_that_are_not_utf8_are_usable() {
+    let dir = TempDir::new();
+    let root = PathBuf::from(dir.path());
+    let name = OsStr::from_bytes(b"\xef\xf0");
+    fs::create_dir(root.join(name)).unwrap();
+    fs::write(root.join(name).join(name), "text").unwrap();
+    let mut p = open(&dir, true);
+    p.move_down();
+    assert_eq!(p.enter(), None);
+    assert_eq!(p.path, root.join(name));
+    p.move_down();
+    assert_eq!(view(&p), Ok(Some(b"text".to_vec())));
+    p.go_up();
+    assert_eq!(p.selected_path(), Some(root.join(name)));
 }

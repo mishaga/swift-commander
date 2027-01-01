@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::TempDir;
+use crate::test_support::{TempDir, lock_accounts};
 
 fn dialog(directory: &str) -> MakeFileDialog {
     MakeFileDialog::new(directory, "root", "sc-g")
@@ -55,6 +55,7 @@ fn space_and_enter_toggle_the_permission_bit() {
 
 #[test]
 fn space_and_enter_open_the_choosers() {
+    let _accounts = lock_accounts();
     for (focus, title) in [
         (MakeFileFocus::Owner, "Select user"),
         (MakeFileFocus::Group, "Select group"),
@@ -104,4 +105,20 @@ fn tab_cycles_and_cancel_works_from_button_and_escape() {
     d.focus = Cancel;
     stay(&mut d, Key::Char('x'));
     assert!(matches!(d.handle(Key::Enter), MakeFileOutcome::Cancel));
+}
+
+#[test]
+fn shift_tab_cycles_backwards() {
+    let mut d = dialog("/");
+    for expected in [
+        MakeFileFocus::Create,
+        MakeFileFocus::Cancel,
+        MakeFileFocus::Perms,
+        MakeFileFocus::Group,
+        MakeFileFocus::Owner,
+        MakeFileFocus::Name,
+    ] {
+        assert!(matches!(d.handle(Key::ShiftTab), MakeFileOutcome::Stay));
+        assert!(d.focus == expected);
+    }
 }

@@ -24,6 +24,8 @@ trap 'rm -rf "${root}"' EXIT
 chmod 0755 "${root}"
 
 install -D -m 0755 "${binary}" "${root}/usr/bin/sc"
+# where Debian keeps the license of a package
+install -D -m 0644 "${here}/../../LICENSE" "${root}/usr/share/doc/swift-commander/copyright"
 
 # Installed-Size is in KiB, counted before DEBIAN/ exists.
 size="$(du -sk "${root}/usr" | cut -f 1)"

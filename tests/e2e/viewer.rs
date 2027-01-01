@@ -1,6 +1,6 @@
 //! F3: the file viewer.
 
-use crate::grid::YELLOW;
+use crate::grid::{RED, YELLOW};
 use crate::keys::*;
 use crate::session::Session;
 use crate::temp_dir::TempDir;
@@ -68,6 +68,19 @@ fn unfinished_scan_is_marked() {
 }
 
 #[test]
+fn huge_line_is_read_in_pieces() {
+    let world = World::new(&[]);
+    world.dir.file("left/text", "x".repeat(4_000_000) + "end");
+    let mut sc = view(&world, "text");
+    sc.expect(" line 1-1/1+ ");
+    sc.press(END);
+    sc.expect(" line 1-1/1  100%");
+    sc.press("w");
+    sc.press(END);
+    sc.expect("xend");
+}
+
+#[test]
 fn search_highlights_the_match() {
     let world = World::new(&[]);
     world.dir.file("left/text", numbered(200));
@@ -79,7 +92,7 @@ fn search_highlights_the_match() {
     sc.expect(" line 150-");
     assert!(sc.screen.shown.style_of("line-150").reverse);
 
-    // The last query is offered again; a miss stays put and says so.
+    // The last query is offered again; with no other match it says so.
     sc.press(F7);
     sc.expect("LINE-150");
     sc.press(ENTER);
@@ -119,14 +132,17 @@ fn only_readable_files_open() {
     world.dir.symlink("dir", "left/link");
     let mut sc = world.start();
     sc.press(F3); // on ".."
+    sc.expect_status("Cannot view ..: it is a directory", YELLOW);
     for name in ["dir", "link"] {
         sc.select(name);
         sc.press(F3);
+        sc.expect_status(&format!("Cannot view {name}: it is a directory"), YELLOW);
     }
     if !is_root() {
         world.dir.chmod("left/locked", 0);
         sc.select("locked");
         sc.press(F3);
+        sc.expect_status("Cannot view locked: Permission denied", RED);
     }
     assert!(!sc.screen.shown.contains(" View "));
 }
@@ -140,10 +156,16 @@ fn file_inside_an_archive_is_viewed() {
     let world = World::new(&[]);
     let input = TempDir::new();
     input.file("note.txt", "from the archive");
-    world.tool("tar", &["-cf", "x.tar", "-C", &input.path(), "note.txt"]);
+    input.dir("dir");
+    world.tool(
+        "tar",
+        &["-cf", "x.tar", "-C", &input.path(), "dir", "note.txt"],
+    );
     let mut sc = world.start();
     sc.select("x.tar");
     sc.press_all(&[ENTER, DOWN, F3]);
+    sc.expect_status("Cannot view dir: it is a directory", YELLOW);
+    sc.press_all(&[DOWN, F3]);
     sc.expect("/x.tar/note.txt");
     sc.expect("from the archive");
 }
