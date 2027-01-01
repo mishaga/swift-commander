@@ -28,6 +28,11 @@ pub const F9: &str = "\x1b[20~";
 pub const F10: &str = "\x1b[21~";
 pub const F12: &str = "\x1b[24~";
 
+/// Text pasted into the terminal, line breaks turned into Enter as terminals do.
+pub fn pasted(text: &str) -> String {
+    format!("\x1b[200~{}\x1b[201~", text.replace('\n', "\r"))
+}
+
 /// Ctrl plus a letter or digit, in the xterm modifyOtherKeys form.
 pub fn ctrl(ch: char) -> String {
     format!("\x1b[27;5;{}~", ch as u32)

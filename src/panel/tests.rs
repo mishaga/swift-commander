@@ -263,3 +263,28 @@ fn empty_panel_has_nothing_selected() {
     assert_eq!(p.enter(), None);
     assert_eq!(p.selected_display_path(), dir.path());
 }
+
+#[test]
+fn reload_keeps_the_cursor_on_its_entry() {
+    let dir = TempDir::new();
+    for name in ["b", "c", "d", "e"] {
+        dir.file(name, "");
+    }
+    let mut p = Panel::new(&dir.path(), true);
+    select(&mut p, "c");
+    dir.file("a", "");
+    p.reload();
+    assert_eq!(selected(&p), "c");
+    fs::remove_file(dir.join("a")).unwrap();
+    fs::remove_file(dir.join("b")).unwrap();
+    p.reload();
+    assert_eq!(selected(&p), "c");
+    // Gone itself: the next one still there, or the last one above.
+    fs::remove_file(dir.join("c")).unwrap();
+    fs::remove_file(dir.join("d")).unwrap();
+    p.reload();
+    assert_eq!(selected(&p), "e");
+    fs::remove_file(dir.join("e")).unwrap();
+    p.reload();
+    assert_eq!(selected(&p), "..");
+}

@@ -183,13 +183,18 @@ impl CopyJob {
 
         while budget > 0 {
             // Continue an in-progress file copy.
-            if self.input.is_some() {
+            if let (Some(input), Some(output)) = (&mut self.input, &mut self.output) {
                 let want = budget.min(CHUNK_SIZE);
                 let mut buffer = vec![0u8; want];
-                let read = match self.input.as_mut().unwrap().read(&mut buffer) {
+                let read = match input.read(&mut buffer) {
                     Ok(n) => n,
-                    Err(_) => {
-                        self.fail("read failed");
+                    Err(e) => {
+                        let problem = format!(
+                            "cannot read {}: {}",
+                            self.current_name,
+                            fs_util::message(&e)
+                        );
+                        self.fail(&problem);
                         return;
                     }
                 };
@@ -202,13 +207,13 @@ impl CopyJob {
                     self.close_streams();
                     self.advance();
                 } else {
-                    if self
-                        .output
-                        .as_mut()
-                        .map(|out| out.write_all(&buffer[..read]).is_err())
-                        .unwrap_or(true)
-                    {
-                        self.fail("write failed");
+                    if let Err(e) = output.write_all(&buffer[..read]) {
+                        let problem = format!(
+                            "cannot write {}: {}",
+                            self.current_name,
+                            fs_util::message(&e)
+                        );
+                        self.fail(&problem);
                         return;
                     }
                     self.copied_bytes += read as u64;

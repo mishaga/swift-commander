@@ -103,6 +103,15 @@ The binaries are ad-hoc signed, not notarized with an Apple Developer ID.
   symlinks (red when the link is broken), yellow for marked entries, and a red
   status bar when a notice is shown.
 
+## Usage
+
+```sh
+sc               # both panels in the current directory
+sc ~/Downloads   # the left panel in ~/Downloads
+sc --help
+sc --version
+```
+
 ## Keys
 
 ### Panels
@@ -159,6 +168,10 @@ whole terminal, so it can read input and draw freely — this handles anything
 that prompts, such as `sudo apt upgrade` or `docker system prune`, as well as
 full-screen tools. `sc` suspends while the command runs and waits for Enter
 afterwards so you can read the output, then refreshes both panels.
+
+Pasted text goes into the prompt too and waits for Enter, even if it has several
+lines (shown with `↵` between them); Enter then runs them all. This needs a
+terminal with bracketed paste, which nearly all have.
 
 A few commands are special-cased: `touch` and `mkdir` need no terminal, so
 they run in place (no suspend, no extra Enter) and the cursor moves to the

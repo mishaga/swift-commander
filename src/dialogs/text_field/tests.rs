@@ -46,6 +46,7 @@ fn render_is_exactly_as_wide_as_asked() {
     assert_eq!(field.render(0, true), "");
     assert_eq!(visible(&field.render(4, true)), "def "); // scrolled to the caret
     assert_eq!(visible(&field.render(8, false)), "abcdef  ");
+    assert_eq!(visible(&TextField::new("a\nb\t").render(5, false)), "a↵b? ");
     assert!(field.render(4, true).contains(style::REVERSE));
     assert!(!field.render(4, false).contains(style::REVERSE));
 }

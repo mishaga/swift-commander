@@ -2,6 +2,7 @@
 
 mod app;
 mod archive_reader;
+mod arguments;
 mod components;
 mod dialogs;
 mod file_item;
@@ -14,7 +15,11 @@ mod test_support;
 mod utils;
 mod version;
 
+use std::io::IsTerminal;
+use std::process::ExitCode;
+
 use app::App;
+use arguments::Request;
 
 /// Give the terminal back if the process is terminated externally. Only
 /// async-signal-safe calls are used.
@@ -33,15 +38,34 @@ fn restore_terminal_on_panic() {
     }));
 }
 
-fn main() {
-    // Handle informational flags before touching the TTY, so `sc --version`
+fn main() -> ExitCode {
+    // Answer the informational flags before touching the TTY, so `sc --version`
     // works even when stdout is piped or redirected.
-    if std::env::args()
-        .skip(1)
-        .any(|arg| arg == "--version" || arg == "-v")
-    {
-        println!("sc {}", version::CURRENT);
-        return;
+    let directory = match arguments::parse(std::env::args_os().skip(1)) {
+        Ok(Request::Run { directory }) => directory,
+        Ok(Request::Help) => {
+            print!("{}", arguments::HELP);
+            return ExitCode::SUCCESS;
+        }
+        Ok(Request::Version) => {
+            println!("sc {}", version::CURRENT);
+            return ExitCode::SUCCESS;
+        }
+        Err(problem) => {
+            eprintln!("sc: {problem}\nTry 'sc --help'.");
+            return ExitCode::from(2);
+        }
+    };
+    let directory = match directory.as_deref().map(arguments::resolve).transpose() {
+        Ok(directory) => directory,
+        Err(problem) => {
+            eprintln!("sc: {problem}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        eprintln!("sc: standard input and output must be a terminal");
+        return ExitCode::FAILURE;
     }
 
     unsafe {
@@ -50,5 +74,10 @@ fn main() {
 
     restore_terminal_on_panic();
 
-    App::new().run();
+    let mut app = App::new();
+    if let Some(directory) = directory {
+        app.open_directory(&directory);
+    }
+    app.run();
+    ExitCode::SUCCESS
 }

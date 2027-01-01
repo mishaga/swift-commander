@@ -5,6 +5,7 @@
 //! bold / underline). This way the terminal keeps the user's own colour scheme
 //! (e.g. black background, grey text).
 
+use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -33,6 +34,8 @@ pub enum Key {
     Char(char),
     /// Ctrl+letter or Ctrl+digit, e.g. `Ctrl('s')`, `Ctrl('1')`.
     Ctrl(char),
+    /// Text was pasted; `Terminal::take_paste` hands it over.
+    Paste,
     /// Terminal window resized (SIGWINCH).
     Resize,
     /// stdin closed.
@@ -57,6 +60,9 @@ static ORIGINAL: OnceLock<libc::termios> = OnceLock::new();
 static TAKEN: AtomicBool = AtomicBool::new(false);
 
 const DISABLE_ENHANCED_KEYS: &str = "\x1b[<u\x1b[>4;0m";
+const DISABLE_BRACKETED_PASTE: &str = "\x1b[?2004l";
+/// What the terminal sends after pasted text, which starts with `CSI 200 ~`.
+const PASTE_END: &[u8] = b"\x1b[201~";
 const SHOW_CURSOR: &str = "\x1b[?25h";
 const LEAVE_ALT_SCREEN: &str = "\x1b[?1049l";
 
@@ -66,6 +72,7 @@ pub fn emergency_restore() {
     if !TAKEN.swap(false, Ordering::SeqCst) {
         return;
     }
+    write_out(DISABLE_BRACKETED_PASTE);
     write_out(DISABLE_ENHANCED_KEYS);
     write_out(SHOW_CURSOR);
     write_out(LEAVE_ALT_SCREEN);
@@ -116,6 +123,8 @@ fn write_out(s: &str) {
 pub struct Terminal {
     /// Descriptor keys are read from: standard input, except in tests.
     input: libc::c_int,
+    /// Text of the last `Key::Paste`, until it is taken.
+    pasted: RefCell<String>,
     pub rows: usize,
     pub cols: usize,
 }
@@ -124,6 +133,7 @@ impl Terminal {
     pub fn new() -> Self {
         Terminal {
             input: libc::STDIN_FILENO,
+            pasted: RefCell::new(String::new()),
             rows: 24,
             cols: 80,
         }
@@ -236,12 +246,23 @@ impl Terminal {
         write_out(DISABLE_ENHANCED_KEYS);
     }
 
+    /// Ask the terminal to mark pasted text, so that it can be told from typing:
+    /// otherwise every line break in it would act as Enter and run a command.
+    pub fn enable_bracketed_paste(&self) {
+        write_out("\x1b[?2004h");
+    }
+
+    pub fn disable_bracketed_paste(&self) {
+        write_out(DISABLE_BRACKETED_PASTE);
+    }
+
     /// Hand the terminal to an external full-screen program (e.g. a file
     /// editor): restore cooked mode and the main screen and stop intercepting
     /// resizes, so the program has full control. Pair with `resume()`.
     pub fn suspend(&self) {
         self.ignore_interrupts();
         self.stop_observing_resize();
+        self.disable_bracketed_paste();
         self.disable_enhanced_keys();
         self.show_cursor();
         self.leave_alt_screen();
@@ -256,6 +277,7 @@ impl Terminal {
         self.enter_alt_screen();
         self.hide_cursor();
         self.enable_enhanced_keys();
+        self.enable_bracketed_paste();
         self.observe_resize();
         self.stop_ignoring_interrupts();
     }
@@ -420,6 +442,37 @@ impl Terminal {
         }
     }
 
+    /// Collect pasted text up to its end marker. There is no timeout: giving up
+    /// early would turn the rest of the text into key presses.
+    fn read_paste(&self) -> Key {
+        let mut bytes: Vec<u8> = Vec::new();
+        while !bytes.ends_with(PASTE_END) {
+            let mut b: u8 = 0;
+            let n = unsafe { libc::read(self.input, &mut b as *mut u8 as *mut libc::c_void, 1) };
+            if n == 1 {
+                bytes.push(b);
+                continue;
+            }
+            match std::io::Error::last_os_error().raw_os_error() {
+                // A resize; its flag stays set for the run loop.
+                Some(libc::EINTR) if n < 0 => {}
+                Some(libc::EAGAIN) if n < 0 => {
+                    self.input_ready(-1);
+                }
+                _ => return Key::Eof,
+            }
+        }
+        bytes.truncate(bytes.len() - PASTE_END.len());
+        self.pasted
+            .replace(String::from_utf8_lossy(&bytes).into_owned());
+        Key::Paste
+    }
+
+    /// The text of the `Key::Paste` just read.
+    pub fn take_paste(&self) -> String {
+        self.pasted.take()
+    }
+
     fn read_escape_sequence(&self) -> Key {
         // A lone ESC with nothing following.
         if !self.input_ready(30) {
@@ -466,7 +519,9 @@ impl Terminal {
         // A modified arrow arrives as `CSI 1;m A/B` (xterm and kitty alike,
         // `m` = 1 + Shift 1 / Alt 2 / Ctrl 4). Only plain Shift means anything
         // to us — Shift+↑/↓ extends the panel selection.
-        let shifted = csi_numbers(&params).get(1) == Some(&2);
+        let shifted = csi_numbers(&params)
+            .get(1)
+            .is_some_and(|&mods| without_locks(mods) == 2);
         match final_byte {
             0x41 if shifted => Key::ShiftUp,
             0x42 if shifted => Key::ShiftDown,
@@ -477,8 +532,9 @@ impl Terminal {
             0x48 => Key::Home,
             0x46 => Key::End,
             0x50..=0x53 => Key::Function(final_byte - 0x4F), // CSI 1;n P..S = F1-F4
-            0x7E => map_csi_tilde(&params),                  // '~'
-            0x75 => map_csi_u(&params),                      // 'u' (kitty / CSI-u)
+            0x7E if params == "200" => self.read_paste(),
+            0x7E => map_csi_tilde(&params), // '~'
+            0x75 => map_csi_u(&params),     // 'u' (kitty / CSI-u)
             _ => Key::Unknown,
         }
     }
@@ -543,11 +599,19 @@ fn map_csi_u(params: &str) -> Key {
     modified_key(code, mods)
 }
 
+/// `mods` without Caps Lock (64) and Num Lock (128), which the kitty protocol
+/// reports along with the modifiers held: they must not turn Esc or Ctrl+S into
+/// another key.
+fn without_locks(mods: i32) -> i32 {
+    ((mods - 1).max(0) & !(64 | 128)) + 1
+}
+
 /// A key `code` (Unicode codepoint) reported with a modifier bitmask
 /// (`mods` = 1 + Shift 1 / Alt 2 / Ctrl 4): only plain Ctrl combos on printable
 /// ASCII are meaningful to us; everything else is ignored.
 fn modified_key(code: i32, mods: i32) -> Key {
-    if mods <= 1 {
+    let mods = without_locks(mods);
+    if mods == 1 {
         return plain_key(code);
     }
     if mods != 5 || !(0x20..=0x7E).contains(&code) {
@@ -575,6 +639,10 @@ fn plain_key(code: i32) -> Key {
         13 => Key::Enter,
         9 => Key::Tab,
         127 => Key::Backspace,
+        57414 => Key::Enter, // the keypad's
+        // Other keys without a character (kitty numbers them from the Private
+        // Use Area): media keys, the keypad's navigation, …
+        0xE000..=0xF8FF => Key::Unknown,
         c if c >= 0x20 && c != 0x7F => match char::from_u32(c as u32) {
             Some(ch) => Key::Char(ch),
             None => Key::Unknown,

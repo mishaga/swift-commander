@@ -157,14 +157,20 @@ fn stream_errors_fail_the_job() {
 
     let mut j = job(&dir, &[("a", "b")], false);
     j.input = Some(File::open(dir.path()).unwrap()); // a directory opens but cannot be read
+    j.output = Some(File::create(dir.join("b")).unwrap());
+    j.current_name = "b".to_string();
     run(&mut j);
-    assert_eq!(j.error.as_deref(), Some("read failed"));
+    assert_eq!(j.error.as_deref(), Some("cannot read b: Is a directory"));
 
     let mut j = job(&dir, &[("a", "b")], false);
     j.input = Some(File::open(&file).unwrap());
     j.output = Some(File::open(&file).unwrap()); // opened for reading only
+    j.current_name = "b".to_string();
     run(&mut j);
-    assert_eq!(j.error.as_deref(), Some("write failed"));
+    assert_eq!(
+        j.error.as_deref(),
+        Some("cannot write b: Bad file descriptor")
+    );
 }
 
 #[test]

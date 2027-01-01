@@ -2,7 +2,7 @@
 
 use crate::grid::{BLUE, GREEN, PURPLE, RED, YELLOW};
 use crate::keys::*;
-use crate::world::World;
+use crate::world::{COLS, ROWS, World};
 
 #[test]
 fn cursor_moves_and_pages() {
@@ -181,4 +181,29 @@ fn escape_sequences_in_names_are_not_obeyed() {
     sc.press_all(&[DOWN, F2]);
     sc.expect("File info");
     assert!(!sc.screen.raw.windows(4).any(|w| w == b"\x1b[2J"));
+}
+
+#[test]
+fn cursor_follows_its_entry_when_the_list_changes() {
+    let world = World::new(&["b", "c"]);
+    let mut sc = world.start();
+    sc.select("b");
+    world.dir.file("left/a", "");
+    sc.press(&ctrl('r'));
+    sc.expect_left(" a ");
+    sc.expect_selected("b");
+}
+
+#[test]
+fn list_fills_the_panel_when_the_window_grows() {
+    let names: Vec<String> = (10..80).map(|i| format!("f{i}")).collect();
+    let world = World::new(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut sc = world.start();
+    sc.resize(20, COLS);
+    sc.press(END);
+    sc.expect_selected("f79");
+    assert!(!sc.screen.shown.half(true).contains("f63"));
+    sc.resize(ROWS, COLS);
+    sc.expect_left("f44"); // 36 rows fit
+    sc.expect_selected("f79");
 }

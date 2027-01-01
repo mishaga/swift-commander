@@ -2,7 +2,7 @@
 //! the cursor position, the vertical scroll offset, and the set of marked
 //! (multi-selected) entries.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 
@@ -77,7 +77,12 @@ impl Panel {
         }
     }
 
+    /// List the current location again. The cursor stays on its entry, wherever
+    /// that is now: F8 must not meet another file just because the list shifted.
+    /// If the entry is gone, the cursor goes to the next one that is still
+    /// there, or else to the nearest one above.
     pub fn reload(&mut self) {
+        let before = std::mem::take(&mut self.items);
         self.items = match &self.archive {
             Some(archive) => archive.list(&self.inner_path),
             None => FileItem::list(&self.path),
@@ -86,20 +91,28 @@ impl Panel {
             self.items
                 .retain(|item| item.name == ".." || !item.name.starts_with('.'));
         }
-        if self.selected_index >= self.items.len() {
-            self.selected_index = self.items.len().saturating_sub(1);
-        }
+        let listed: HashMap<&str, usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (item.name.as_str(), index))
+            .collect();
+        let (above, below) = before.split_at(self.selected_index.min(before.len()));
+        self.selected_index = below
+            .iter()
+            .chain(above.iter().rev())
+            .find_map(|item| listed.get(item.name.as_str()).copied())
+            .unwrap_or(0);
         // Drop marks whose entry is no longer listed (deleted, moved away —
         // possibly by an external command — or just hidden), so F5 / F6 / F8
         // never act on something the user cannot see.
-        let items = &self.items;
         self.marked
-            .retain(|name| items.iter().any(|item| &item.name == name));
+            .retain(|name| listed.contains_key(name.as_str()));
     }
 
     /// Reload and put the cursor on the entry called `name`. If it is not
-    /// listed (e.g. a dotfile while those are hidden) the cursor keeps its
-    /// position.
+    /// listed (e.g. a dotfile while those are hidden) the cursor stays on its
+    /// entry.
     pub fn reload_selecting(&mut self, name: &str) {
         self.reload();
         if let Some(index) = self.items.iter().position(|item| item.name == name) {
@@ -111,10 +124,7 @@ impl Panel {
     /// still listed.
     pub fn set_show_hidden(&mut self, show_hidden: bool) {
         self.show_hidden = show_hidden;
-        match self.selected_item().map(|item| item.name.clone()) {
-            Some(name) => self.reload_selecting(&name),
-            None => self.reload(),
-        }
+        self.reload();
     }
 
     // MARK: - Navigation

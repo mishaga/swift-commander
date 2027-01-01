@@ -23,8 +23,8 @@ cargo test --test e2e viewer::   # one group of the end-to-end tests
 ```
 
 - The app puts the terminal into **raw mode + alternate screen**, so it must run in
-  a real interactive TTY. It cannot be driven by piping stdin, and a build/CI shell
-  won't render it.
+  a real interactive TTY: it refuses to start when stdin or stdout is anything else.
+  `src/arguments.rs` reads the command line (`sc [DIRECTORY]`, `--help`, `--version`).
 - Behavioural changes come with tests, see *Tests* below.
 
 ## Tests
@@ -70,15 +70,20 @@ every cell being repainted each frame. This is why stacking overlays (e.g. the
 
 Every dialog is a small type in `src/dialogs/` that owns its own state + keyboard
 behaviour and returns an outcome enum from `handle()`; **`app` owns all rendering**
-(the `render_*` free functions at the bottom of `app.rs`) and applies the outcome.
+(in `src/app/render.rs` and its submodules) and applies the outcome.
 `App::handle()` dispatches to whichever dialog is active in a fixed priority order.
 
-To add a dialog, touch these five places: an `Option<XDialog>` field on `App`, a branch in
-`handle()`, a branch in the `render()` overlay chain, a `start_x`/`handle_x` pair, and a
-key binding in `handle_browser`. `InfoDialog` is the richest example — it nests a
+To add a dialog, touch these six places: an `Option<XDialog>` field on `App`, a branch in
+`handle()`, one in `paste_target()` (same order), a branch in the `render()` overlay chain
+with its `render_x` in `render/dialogs.rs`, a `start_x`/`handle_x` pair, and a key binding
+in `handle_browser`. `InfoDialog` is the richest example — it nests a
 `ListPicker` sub-modal (the owner/group choosers) and routes keys to it while open.
 
-The render functions are **free functions, not methods**. That is deliberate: the
+[src/app/render.rs](src/app/render.rs) assembles the frame; `render/panel.rs` draws one
+panel, `render/viewer.rs` the F3 viewer, `render/dialogs.rs` the dialogs, and
+`render/overlay.rs` holds what those share (the box, button rows, list scrolling).
+
+The dialogs' render functions are **free functions, not methods**. That is deliberate: the
 overlay chain needs `&mut` on one dialog while reading other parts of `App`, and
 `move_cursor` is a free function for the same reason. Taking the dialog by
 reference keeps those borrows disjoint.
@@ -183,6 +188,11 @@ key decoding (including multi-byte UTF-8 and CSI/SS3 function keys), and resize 
 SIGWINCH is installed **without `SA_RESTART`** on purpose so a resize interrupts the
 blocking `read()` (`read_key()` then returns `Key::Resize` and the frame repaints)
 instead of being deferred to the next keypress.
+
+**Bracketed paste** is on: the terminal wraps pasted text in `CSI 200 ~` … `CSI 201 ~`,
+which `read_key()` returns as one `Key::Paste` (the text itself comes from `take_paste`, as
+`Key` is `Copy`). `App::paste` types it into the focused field, or into a command prompt
+it opens, and never lets it act as keys: otherwise each line break would run a command.
 
 `Executable::run` uses `std::process::Command`, which keeps the child in *our*
 process group — the terminal's foreground group — so a full-screen editor can drive
@@ -313,7 +323,7 @@ the marks (select all when nothing is marked; `..` stays unmarkable); while any 
 are marked, F5 / F6 / F8 act on the marked set instead of the cursor, each entry keeping
 its own name (the copy/move dialog shows a count and no rename field). Marks live per
 panel (`Panel::marked`, a set of names valid only for the current location — cleared on
-any navigation, pruned on reload) and `CopyJob` carries multiple top-level roots,
+any navigation, pruned on reload, which also keeps the cursor on its entry by name) and `CopyJob` carries multiple top-level roots,
 cancel/failure removing only the partially-written destination.
 
 **Viewer line wrapping and sideways scrolling.** By default the viewer cuts lines at the
@@ -333,7 +343,8 @@ when a legacy code exists, so `Ctrl`+letter and `Ctrl+2/4/5/6` arrive as
 `CSI 27;5;<code> ~` instead of raw control bytes; `read_key()` decodes both, and
 `plain_key()` covers the unmodified reports (notably `Esc`) that a terminal may also
 route through the escape format at this level. Every binding has to work in all three
-encodings — escape-sequence, kitty CSI-u, and legacy control byte.
+encodings — escape-sequence, kitty CSI-u, and legacy control byte. kitty also reports Caps
+Lock and Num Lock as modifiers, so compare modifiers only after `without_locks`.
 
 **OS error wording.** Error notices that come from the OS show the `strerror` text
 ("Permission denied"), not a localized message. This affects the `Create failed` /

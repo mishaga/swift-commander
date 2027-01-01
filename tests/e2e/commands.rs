@@ -226,3 +226,37 @@ fn cd_into_an_unreadable_directory_is_refused() {
     sc.command("cd closed");
     sc.expect_status("/closed: Permission denied", RED);
 }
+
+#[test]
+fn pasted_lines_wait_for_enter() {
+    let world = World::new(&["a"]);
+    let mut sc = world.start();
+    sc.press(&pasted("touch one\ntouch two\n"));
+    sc.expect_left("Command: touch one↵touch two");
+    assert!(!world.exists("left/one"));
+    let from = sc.screen.raw.len();
+    sc.send(ENTER);
+    sc.wait_for_output(from, PROMPT);
+    sc.press("\n");
+    sc.expect_left("two");
+    assert!(world.exists("left/one"));
+}
+
+#[test]
+fn pasted_text_is_not_taken_for_keys() {
+    let world = World::new(&["a"]);
+    let mut sc = world.start();
+    sc.select("a");
+    sc.press(F8);
+    sc.press(&pasted("x\n"));
+    sc.expect("This cannot be undone.");
+    sc.press(ESC);
+    assert!(world.exists("left/a"));
+
+    sc.press(F7);
+    sc.press(&pasted("new\ndir\n"));
+    sc.expect("New directory in:");
+    sc.press(ENTER);
+    sc.expect_selected("new");
+    assert!(world.exists("left/new dir"));
+}

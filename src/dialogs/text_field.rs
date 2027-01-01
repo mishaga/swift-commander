@@ -77,10 +77,10 @@ impl TextField {
         };
         let mut out = String::new();
         for p in start..(start + width) {
-            let ch = self
-                .characters
-                .get(p)
-                .map_or(' ', |&ch| text::printable(ch));
+            let ch = self.characters.get(p).map_or(' ', |&ch| match ch {
+                '\n' => '↵', // a pasted command may have several lines
+                _ => text::printable(ch),
+            });
             if focused && p == self.caret {
                 out.push_str(style::REVERSE);
             } else {
