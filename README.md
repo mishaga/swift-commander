@@ -22,8 +22,8 @@ Add the repository once:
 
 ```sh
 sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://mishaga.github.io/sc/swift-commander.gpg | sudo tee /etc/apt/keyrings/swift-commander.gpg > /dev/null
-echo "deb [arch=amd64,arm64 signed-by=/etc/apt/keyrings/swift-commander.gpg] https://mishaga.github.io/sc stable main" | sudo tee /etc/apt/sources.list.d/swift-commander.list
+curl -fsSL https://mishaga.github.io/swift-commander/swift-commander.gpg | sudo tee /etc/apt/keyrings/swift-commander.gpg > /dev/null
+echo "deb [arch=amd64,arm64 signed-by=/etc/apt/keyrings/swift-commander.gpg] https://mishaga.github.io/swift-commander stable main" | sudo tee /etc/apt/sources.list.d/swift-commander.list
 sudo apt update
 ```
 

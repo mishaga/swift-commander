@@ -8,7 +8,7 @@
 # source, so a user needs no Rust toolchain.
 class Sc < Formula
   desc "Two-panel terminal file manager"
-  homepage "https://github.com/mishaga/sc"
+  homepage "https://github.com/mishaga/swift-commander"
   version "@VERSION@"
   license "MIT"
 
@@ -17,22 +17,22 @@ class Sc < Formula
     depends_on macos: :sequoia
 
     on_arm do
-      url "https://github.com/mishaga/sc/releases/download/#{version}/sc-macos-arm64.tar.gz"
+      url "https://github.com/mishaga/swift-commander/releases/download/#{version}/sc-macos-arm64.tar.gz"
       sha256 "@SHA256_MACOS_ARM64@"
     end
     on_intel do
-      url "https://github.com/mishaga/sc/releases/download/#{version}/sc-macos-amd64.tar.gz"
+      url "https://github.com/mishaga/swift-commander/releases/download/#{version}/sc-macos-amd64.tar.gz"
       sha256 "@SHA256_MACOS_AMD64@"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/mishaga/sc/releases/download/#{version}/sc-linux-arm64.tar.gz"
+      url "https://github.com/mishaga/swift-commander/releases/download/#{version}/sc-linux-arm64.tar.gz"
       sha256 "@SHA256_LINUX_ARM64@"
     end
     on_intel do
-      url "https://github.com/mishaga/sc/releases/download/#{version}/sc-linux-amd64.tar.gz"
+      url "https://github.com/mishaga/swift-commander/releases/download/#{version}/sc-linux-amd64.tar.gz"
       sha256 "@SHA256_LINUX_AMD64@"
     end
   end
