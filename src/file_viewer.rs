@@ -123,7 +123,8 @@ pub struct FileViewer {
     /// one — so a line longer than the whole screen can still be scrolled
     /// through. Always 0 with wrapping off.
     top_row: usize,
-    /// Whether long lines wrap onto further rows (`W`). Off by default: each
+    /// Whether long lines wrap onto further rows (`W`; the setting
+    /// `wrap_lines` picks the initial state). When off, each
     /// line takes one row and the overflow is reached with ← / →.
     pub wrap: bool,
     /// Horizontal scroll offset in `char`s, used only with wrapping off.
@@ -145,12 +146,12 @@ pub struct FileViewer {
 }
 
 impl FileViewer {
-    pub fn new(path: String, source: Box<dyn ByteSource>) -> FileViewer {
+    pub fn new(path: String, source: Box<dyn ByteSource>, wrap: bool) -> FileViewer {
         FileViewer {
             path,
             top: 0,
             top_row: 0,
-            wrap: false,
+            wrap,
             left: 0,
             match_hit: None,
             source,

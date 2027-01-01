@@ -4,10 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-# The only dependency: raw POSIX bindings (termios, poll, sigaction, the
-# passwd/group databases). Everything above it is written by hand, so the
-# zero-third-party-library posture is preserved.
 libc = "0.2"
+toml = { version = "1.2", features = ["preserve_order"] }
 
 [[bin]]
 name = "sc"

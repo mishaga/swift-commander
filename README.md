@@ -124,11 +124,12 @@ The binaries are ad-hoc signed, not notarized with an Apple Developer ID.
 | `F1`                | Show the help (all keys)                      |
 | `F2`                | File info: rename, permissions, owner / group |
 | `F3`                | View the selected file as text                |
-| `F4`                | Edit the file in a console editor             |
+| `F4`                | Edit the file in a console editor (see *Settings*) |
 | `F5`                | Copy / unarchive to the other panel           |
 | `F6`                | Move / rename to the other panel              |
 | `F7`                | Create a directory                            |
 | `F8`                | Delete (asks for confirmation)                |
+| `F9`                | Settings (see below)                          |
 | `F10`               | Quit                                          |
 | any text            | Start typing a shell command (see below)      |
 
@@ -182,6 +183,41 @@ instead.
 | `F1`            | Show the file-viewer help                           |
 | `F10` / `Esc`   | Close the viewer and return to the panels           |
 
+### Settings (F9)
+
+`F9` opens the settings dialog. `Tab` or `↑` / `↓` move between the rows,
+`Space` or `Enter` changes the focused one, and nothing applies until `Save`.
+
+- **Default editor** — what `F4` opens files in. With `Not set`, `F4` asks each
+  time; it also asks when the chosen editor is not installed.
+- **Show hidden files and directories** — entries whose name starts with a dot.
+- **Human-readable file sizes** — `Ctrl+H` still flips this, for the current
+  session only.
+- **Wrap long lines in the file viewer** — how files open; `W` still flips it for
+  the file being viewed.
+
+They are stored in `$XDG_CONFIG_HOME/swift-commander/config.toml`, or
+`~/.config/swift-commander/config.toml` when that variable is not set. The file
+is created by the first `Save`; these are the defaults:
+
+```toml
+[panels]
+show_hidden = true
+human_sizes = true
+
+[editor]
+default_editor = ""
+
+[viewer]
+wrap_lines = false
+```
+
+`default_editor` is the editor's command: `vim`, `nano`, `nvim`, `micro`,
+`emacs`, `hx`, `mcedit`, `vi`, `joe` or `kak`. Keys left out keep their defaults.
+If the file cannot be read or parsed, `sc` says so in the status bar and starts
+with the defaults; saving from the dialog then replaces it. Saving does not keep
+comments.
+
 ## Build & run
 
 ```sh
@@ -229,9 +265,14 @@ docker run --rm -v "$PWD:/app" -w /app rust:1-alpine cargo build --release
 
 ## Dependencies
 
-One: [`libc`](https://crates.io/crates/libc), the rust-lang project's raw POSIX
-bindings. It is needed for `termios` (raw mode), `poll`, `sigaction`
-(SIGWINCH), `chown`, and the `passwd`/`group` databases, none of which the
-standard library exposes. Everything above that layer — the terminal driver, key
-decoding, layout, archive browsing, the copy engine — is written by hand, so the
-project stays free of third-party libraries.
+Two direct ones:
+
+- [`libc`](https://crates.io/crates/libc), the rust-lang project's raw POSIX
+  bindings. It is needed for `termios` (raw mode), `poll`, `sigaction`
+  (SIGWINCH), `chown`, and the `passwd`/`group` databases, none of which the
+  standard library exposes.
+- [`toml`](https://crates.io/crates/toml), which reads and writes the settings
+  file.
+
+Everything else — the terminal driver, key decoding, layout, archive browsing,
+the copy engine — is written by hand.

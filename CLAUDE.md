@@ -5,8 +5,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 `sc` (Swift Commander) is a two-panel terminal file manager (à la Norton/Midnight
-Commander) written in Rust with **one dependency** (`libc`, the rust-lang
-project's raw POSIX bindings). It runs on macOS and Linux from a single Cargo
+Commander) written in Rust with **two dependencies** (`libc`, the rust-lang
+project's raw POSIX bindings, and `toml` for the settings file). It runs on macOS and Linux from a single Cargo
 binary target (`sc`, sources under `src/`). The repository lives on GitHub;
 releases are built by GitHub Actions (see *Releases* below).
 
@@ -145,6 +145,18 @@ process group — the terminal's foreground group — so a full-screen editor ca
 the terminal directly. (Do not add `process_group()`: the child would be stopped by
 SIGTTIN/SIGTTOU the instant it touched the terminal, and we would hang in the wait.)
 
+### Settings
+
+`Settings` ([src/settings.rs](src/settings.rs)) is the persistent configuration edited by
+F9 (`SettingsDialog`) and stored in `~/.config/swift-commander/config.toml`
+(`$XDG_CONFIG_HOME` is honoured). Only the dialog's Save writes the file: `Ctrl+H` and the
+viewer's `W` change the session state (`App::human_sizes`, `FileViewer::wrap`), which
+merely *starts* from the setting. The file is handled as a `toml::Table` rather than
+through serde derive, which avoids the proc-macro crates and lets a save carry over keys
+it does not know. Hidden entries are filtered in `Panel::reload`, so archives obey the
+setting too. To add a setting: a field + default + key constant in `settings.rs`, a
+focus/row in `SettingsDialog` and `render_settings_dialog`, and the README section.
+
 ### Path handling
 
 `paths::standardizing` ([src/utils/paths.rs](src/utils/paths.rs)) normalises paths
@@ -159,7 +171,7 @@ keep them when touching this function.
 - Match the existing house style: heavy use of doc comments explaining the *why*, small
   focused types, plain module-level functions for stateless helpers (`text`, `paths`,
   `style`, `byte_size`, `system_accounts`, `file_name`).
-- Keep the **essentially-zero-dependency** posture; reach for system tools via
+- Keep the **near-zero-dependency** posture; reach for system tools via
   `std::process::Command` (as `ArchiveReader` does with `unzip` and `tar`) before adding a
   crate.
 - Keys are bound in `App::handle_browser`; the F-key map, the in-app help list
