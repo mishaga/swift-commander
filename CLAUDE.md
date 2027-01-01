@@ -170,15 +170,19 @@ keep them when touching this function.
 
 ## Releases (GitHub Actions)
 
-[.github/workflows/release.yml](.github/workflows/release.yml) runs on every push to
-`main`; there is no separate PR/check workflow, so `cargo fmt` / `cargo clippy` are not
-enforced by CI. Five jobs:
+[.github/workflows/release.yml](.github/workflows/release.yml) is started by hand
+(`workflow_dispatch`: the *Run workflow* button, or `gh workflow run release.yml`), always
+from `main` — semantic-release releases from no other branch. Merging to `main` releases
+nothing by itself, so several PRs can go out in one release. There is no PR/check workflow
+either, so `cargo fmt` / `cargo clippy` are not enforced by CI. Five jobs:
 
 1. **`semantic-release`** ([.releaserc.json](.releaserc.json)) picks the next version
-   from Conventional Commits — breaking change or type `release` → major, `feat` →
-   minor, anything else → patch, scope `no-release` → no release at all (and so no
-   build). Tags are bare `X.Y.Z`, no `v` prefix. The version reaches the other jobs as
-   the step output `version`, written to `$GITHUB_OUTPUT` by `@semantic-release/exec`.
+   from the Conventional Commits since the last tag, the most significant one winning —
+   breaking change or type `release` → major, `feat` → minor, anything else → patch.
+   Commits with scope `no-release` do not count towards the version; if there are no
+   others, there is no release (and so no build). Tags are bare `X.Y.Z`, no `v` prefix.
+   The version reaches the other jobs as the step output `version`, written to
+   `$GITHUB_OUTPUT` by `@semantic-release/exec`.
 2. **`build`** — a matrix of four targets (`{aarch64,x86_64}-unknown-linux-musl`,
    `{aarch64,x86_64}-apple-darwin`) cross-compiled on one Linux runner in
    `rust:1.97-trixie` with `cargo-zigbuild`. Before building it stamps the release

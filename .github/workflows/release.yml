@@ -1,11 +1,12 @@
 name: release
 
+# Started by hand (the "Run workflow" button, or `gh workflow run release.yml`), so
+# several PRs can land in `main` and go out together: semantic-release takes every
+# commit since the last tag and bumps by the most significant one.
 on:
-  push:
-    branches:
-      - main
+  workflow_dispatch:
 
-# Two pushes landing close together must not race for the same next version.
+# Two runs started close together must not race for the same next version.
 concurrency:
   group: release
   cancel-in-progress: false
@@ -61,7 +62,8 @@ jobs:
 
   build:
     needs: semantic-release
-    # a `no-release` push tags nothing, so there is nothing to build for
+    # with no releasable commits since the last tag nothing is tagged, so there is
+    # nothing to build for
     if: needs.semantic-release.outputs.version != ''
     runs-on: ubuntu-latest
     # `container` cannot read `env`, so the image is pinned right here

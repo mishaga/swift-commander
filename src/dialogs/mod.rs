@@ -9,6 +9,7 @@ pub mod delete_dialog;
 pub mod editor_dialog;
 pub mod help_dialogs;
 pub mod info_dialog;
+pub mod link_dialog;
 pub mod list_picker;
 pub mod make_file_dialog;
 pub mod mkdir_dialog;
