@@ -4,10 +4,13 @@
 //! its own name. Rendering lives in `app`; this type owns the state and the
 //! keyboard behaviour.
 
+use std::ffi::OsString;
+use std::path::PathBuf;
+
 use super::text_field::TextField;
 use crate::components::file_name;
 use crate::terminal::Key;
-use crate::utils::{fs_util, paths};
+use crate::utils::fs_util;
 
 /// What the dialog is confirming. Only the wording (title / confirm button)
 /// differs between the three; `App` decides the actual work from the mode.
@@ -34,16 +37,16 @@ impl CopyMode {
 
 /// One entry the operation applies to.
 pub struct CopyItem {
-    pub name: String,
+    pub name: OsString,
     /// Full path on disk — or the path inside the archive when extracting.
-    pub source: String,
+    pub source: PathBuf,
     pub is_dir: bool,
 }
 
 /// One confirmed piece of work: `source` lands at `dest`.
 pub struct CopyRequest {
-    pub source: String,
-    pub dest: String,
+    pub source: PathBuf,
+    pub dest: PathBuf,
     pub is_dir: bool,
 }
 
@@ -76,7 +79,7 @@ pub enum CopyOutcome {
 
 pub struct CopyDialog {
     pub items: Vec<CopyItem>,
-    pub dest_dir: String,
+    pub dest_dir: PathBuf,
     pub mode: CopyMode,
 
     /// Editable target name — only used (and shown) for a single entry.
@@ -86,8 +89,13 @@ pub struct CopyDialog {
 }
 
 impl CopyDialog {
-    pub fn new(items: Vec<CopyItem>, dest_dir: &str, mode: CopyMode) -> CopyDialog {
-        let field = TextField::new(items.first().map(|i| i.name.as_str()).unwrap_or(""));
+    pub fn new(items: Vec<CopyItem>, dest_dir: impl Into<PathBuf>, mode: CopyMode) -> CopyDialog {
+        let field = TextField::new(
+            items
+                .first()
+                .map(|i| i.name.as_os_str())
+                .unwrap_or_default(),
+        );
         // With a marked set there is no name to edit, so Enter should confirm
         // straight away.
         let focus = if items.len() > 1 {
@@ -97,7 +105,7 @@ impl CopyDialog {
         };
         CopyDialog {
             items,
-            dest_dir: dest_dir.to_string(),
+            dest_dir: dest_dir.into(),
             mode,
             field,
             focus,
@@ -163,8 +171,11 @@ impl CopyDialog {
             // Entries keep their own names; refuse if any would land on
             // something that already exists (nothing is ever overwritten).
             for item in &self.items {
-                if fs_util::entry_exists(&paths::join(&self.dest_dir, &item.name)) {
-                    self.error = Some(format!("\"{}\" already exists", item.name));
+                if fs_util::entry_exists(self.dest_dir.join(&item.name)) {
+                    self.error = Some(format!(
+                        "\"{}\" already exists",
+                        fs_util::to_string(&item.name)
+                    ));
                     return CopyOutcome::Stay;
                 }
             }
@@ -173,13 +184,13 @@ impl CopyDialog {
                 .iter()
                 .map(|item| CopyRequest {
                     source: item.source.clone(),
-                    dest: paths::join(&self.dest_dir, &item.name),
+                    dest: self.dest_dir.join(&item.name),
                     is_dir: item.is_dir,
                 })
                 .collect();
             return CopyOutcome::Confirm(requests);
         }
-        let name = self.field.text();
+        let name = self.field.name();
         let item = &self.items[0];
         let problem = match self.mode {
             CopyMode::Move => file_name::rename_error(&item.source, &name, &self.dest_dir),
@@ -192,7 +203,7 @@ impl CopyDialog {
         }
         CopyOutcome::Confirm(vec![CopyRequest {
             source: item.source.clone(),
-            dest: paths::join(&self.dest_dir, &name),
+            dest: self.dest_dir.join(&name),
             is_dir: item.is_dir,
         }])
     }

@@ -6,7 +6,7 @@ fn parsed(arguments: &[&str]) -> Result<Request, String> {
 
 fn run(directory: Option<&str>) -> Result<Request, String> {
     Ok(Request::Run {
-        directory: directory.map(str::to_string),
+        directory: directory.map(OsString::from),
     })
 }
 
@@ -28,8 +28,14 @@ fn arguments_are_recognised() {
 }
 
 #[test]
-fn argument_that_is_not_utf8_is_refused() {
+fn directory_need_not_be_utf8() {
     use std::os::unix::ffi::OsStringExt;
     let argument = OsString::from_vec(vec![b'a', 0xff]);
-    assert!(parse([argument].into_iter()).is_err());
+    let directory = Some(argument.clone());
+    assert_eq!(
+        parse([argument].into_iter()),
+        Ok(Request::Run { directory })
+    );
+    let option = OsString::from_vec(vec![b'-', 0xff]);
+    assert!(parse([option].into_iter()).is_err());
 }

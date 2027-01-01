@@ -11,18 +11,27 @@ const FILE: &str = "config/swift-commander/config.toml";
 fn saved_settings_apply_now_and_next_time() {
     let world = World::new(&[".hidden"]);
     world.dir.file("left/big", vec![b'x'; 4096]);
+    world.dir.file("left/a", "");
     let mut sc = world.start();
     sc.expect_left(".hidden");
     sc.press(F9);
     sc.expect("Default editor: Not set");
-    sc.press_all(&[ENTER, DOWN, DOWN]);
+    sc.press(ENTER);
+    sc.expect("Size, smallest first");
+    sc.press_all(&[DOWN, DOWN, DOWN, DOWN, ENTER]);
+    sc.expect("Sort columns by: Size, largest first");
+    sc.press_all(&[DOWN, ENTER, DOWN, DOWN]);
     sc.expect("neovim (nvim)");
     sc.press(ENTER);
     sc.expect("Default editor: nano");
-    sc.press_all(&[DOWN, " ", DOWN, " ", DOWN, " ", DOWN, ENTER]);
+    sc.press_all(&[DOWN, " ", DOWN, " ", DOWN, " "]); // the last is a column
+    sc.press_all(&[DOWN; 6]);
+    sc.press_all(&[" ", DOWN, ENTER]);
     sc.expect_status("Settings saved", GREEN);
     sc.expect_gone(".hidden");
     sc.expect("4096");
+    sc.expect_gone("Permission");
+    sc.expect("big");
     drop(sc);
 
     let text = world.read(FILE);
@@ -30,6 +39,9 @@ fn saved_settings_apply_now_and_next_time() {
     let mut sc = world.start();
     sc.expect("4096");
     assert!(!sc.screen.shown.contains(".hidden"));
+    assert!(!sc.screen.shown.contains("Permission"));
+    sc.press(DOWN);
+    sc.expect_selected("4096"); // the largest first
     sc.select("big");
     sc.press(F3);
     sc.expect("W Unwrap");
@@ -39,7 +51,8 @@ fn saved_settings_apply_now_and_next_time() {
 fn cancel_discards_the_edits() {
     let world = World::new(&[".hidden"]);
     let mut sc = world.start();
-    sc.press_all(&[F9, DOWN, " ", UP, UP, TAB, TAB, TAB, TAB]);
+    sc.press_all(&[F9, DOWN, DOWN, " ", UP, UP]);
+    sc.press_all(&[TAB; 11]);
     sc.press(ENTER); // [ Cancel ]
     sc.expect_gone("Default editor");
     sc.expect(".hidden");
@@ -51,14 +64,18 @@ fn failed_save_keeps_the_dialog_open() {
     let world = World::new(&[]);
     let mut sc = world.start();
     world.dir.dir(FILE); // a directory where the file should go
-    sc.press_all(&[F9, DOWN, DOWN, DOWN, DOWN, ENTER]);
+    sc.press(F9);
+    sc.press_all(&[DOWN; 11]);
+    sc.press(ENTER);
     sc.expect("! Save failed: Is a directory");
     sc.press(ESC);
 
     let world = World::new(&[]);
     let mut sc = world.start();
     world.dir.file("config/swift-commander", ""); // a file where the directory should go
-    sc.press_all(&[F9, DOWN, DOWN, DOWN, DOWN, ENTER]);
+    sc.press(F9);
+    sc.press_all(&[DOWN; 11]);
+    sc.press(ENTER);
     sc.expect("! Save failed: ");
 }
 

@@ -24,7 +24,7 @@ fn unchanged_entry_confirms_without_validation() {
     else {
         panic!("not confirmed");
     };
-    assert_eq!((old_path, new_name.as_str()), (dir.join("a"), "a"));
+    assert_eq!((old_path, new_name), (dir.join("a").into(), "a".into()));
     assert_eq!((perm, owner, group), (None, None, None));
 }
 

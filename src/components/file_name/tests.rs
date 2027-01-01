@@ -17,7 +17,7 @@ fn unusable_names_are_explained() {
         ("broken", "Target already exists"),
     ] {
         assert_eq!(
-            validation_error(name, &dir.path()).as_deref(),
+            validation_error(name, dir.path()).as_deref(),
             Some(problem),
             "{name:?}"
         );
@@ -27,7 +27,7 @@ fn unusable_names_are_explained() {
 #[test]
 fn free_name_is_accepted() {
     let dir = TempDir::new();
-    assert_eq!(validation_error("новый файл", &dir.path()), None);
+    assert_eq!(validation_error("новый файл", dir.path()), None);
 }
 
 #[test]
@@ -35,9 +35,9 @@ fn letter_case_of_a_name_can_be_changed() {
     let dir = TempDir::new();
     let source = dir.file("readme", "");
     dir.file("taken", "");
-    assert_eq!(rename_error(&source, "README", &dir.path()), None);
+    assert_eq!(rename_error(&source, "README", dir.path()), None);
     for name in ["taken", "readme"] {
-        let problem = rename_error(&source, name, &dir.path());
+        let problem = rename_error(&source, name, dir.path());
         assert_eq!(problem.as_deref(), Some("Target already exists"));
     }
 }

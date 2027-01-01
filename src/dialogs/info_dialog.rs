@@ -6,6 +6,8 @@
 //! (`OwnerGroupSelector`). Rendering lives in `app`; this type owns the state
 //! and the keyboard behaviour.
 
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 use super::list_picker::ListPicker;
@@ -14,7 +16,6 @@ use crate::components::file_name;
 use crate::components::owner_group_selector::OwnerGroupSelector;
 use crate::components::permissions_editor::PermissionsEditor;
 use crate::terminal::Key;
-use crate::utils::paths;
 
 /// Which control currently has focus.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,8 +49,8 @@ pub enum InfoOutcome {
     Cancel,
     /// `perm` / `owner` / `group` are `Some` only when they were changed.
     Confirm {
-        old_path: String,
-        new_name: String,
+        old_path: PathBuf,
+        new_name: OsString,
         perm: Option<u32>,
         owner: Option<String>,
         group: Option<String>,
@@ -57,8 +58,8 @@ pub enum InfoOutcome {
 }
 
 pub struct InfoDialog {
-    pub directory: String,
-    pub original_name: String,
+    pub directory: PathBuf,
+    pub original_name: OsString,
     /// Kind of the entry being edited. Carried alongside the rest of its
     /// metadata; the dialog body shows the same fields for either kind, so
     /// nothing branches on it today.
@@ -79,8 +80,8 @@ pub struct InfoDialog {
 impl InfoDialog {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        directory: &str,
-        name: &str,
+        directory: impl Into<PathBuf>,
+        name: impl AsRef<OsStr>,
         is_directory: bool,
         size: u64,
         created: Option<SystemTime>,
@@ -90,8 +91,8 @@ impl InfoDialog {
         group: &str,
     ) -> InfoDialog {
         InfoDialog {
-            directory: directory.to_string(),
-            original_name: name.to_string(),
+            directory: directory.into(),
+            original_name: name.as_ref().to_os_string(),
             is_directory,
             size,
             created,
@@ -104,8 +105,8 @@ impl InfoDialog {
         }
     }
 
-    pub fn original_path(&self) -> String {
-        paths::join(&self.directory, &self.original_name)
+    pub fn original_path(&self) -> PathBuf {
+        self.directory.join(&self.original_name)
     }
 
     /// `Some` while a user / group chooser is open on top of this dialog.
@@ -194,12 +195,12 @@ impl InfoDialog {
     }
 
     fn confirm(&mut self) -> InfoOutcome {
-        let new_name = self.field.text();
+        let new_name = self.field.name();
         // Only validate when the name actually changed: validating the unchanged
         // name would trip the "already exists" check against the entry itself.
         if new_name != self.original_name
             && let Some(problem) =
-                file_name::rename_error(&self.original_path(), &new_name, &self.directory)
+                file_name::rename_error(self.original_path(), &new_name, &self.directory)
         {
             self.error = Some(problem);
             self.focus = InfoFocus::Name;

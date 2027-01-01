@@ -2,24 +2,27 @@
 //! rather than methods: the overlay chain in `render` needs `&mut` on one dialog
 //! while reading other parts of `App`.
 
-use super::overlay::{box_overlay, button_row, error_line, progress_bar, scrolled_to};
+use super::overlay::{
+    box_overlay, button_row, dialog_width, error_line, progress_bar, scrolled_to,
+};
 use crate::components::owner_group_selector::OwnerGroupSelector;
 use crate::components::permissions_editor::PermissionsEditor;
 use crate::dialogs::copy_dialog::{CopyDialog, CopyFocus};
-use crate::dialogs::copy_job::CopyJob;
 use crate::dialogs::delete_dialog::{DeleteDialog, DeleteFocus};
 use crate::dialogs::editor_dialog::{self, EditorDialog, EditorFocus};
+use crate::dialogs::help_dialogs::HelpDialog;
 use crate::dialogs::info_dialog::{InfoDialog, InfoFocus};
+use crate::dialogs::job::Progress;
 use crate::dialogs::link_dialog::{LinkDialog, LinkFocus, LinkKind};
 use crate::dialogs::list_picker::ListPicker;
 use crate::dialogs::make_file_dialog::{MakeFileDialog, MakeFileFocus};
 use crate::dialogs::mkdir_dialog::{MkdirDialog, MkdirFocus};
 use crate::dialogs::settings_dialog::{SettingsDialog, SettingsFocus};
 use crate::dialogs::viewer_search_dialog::{SearchFocus, ViewerSearchDialog};
-use crate::utils::{byte_size, date_format, style, text};
+use crate::utils::{byte_size, date_format, fs_util, style, text};
 
 pub(super) fn render_copy_dialog(d: &CopyDialog, rows: usize, cols: usize) -> String {
-    let width = cols.saturating_sub(6).clamp(44, 64);
+    let width = dialog_width(cols, 6, 44, 64);
     let inner_w = width - 2;
 
     let mut body: Vec<String> = Vec::new();
@@ -32,11 +35,18 @@ pub(super) fn render_copy_dialog(d: &CopyDialog, rows: usize, cols: usize) -> St
         let item = &d.items[0];
         let what = if item.is_dir { "directory" } else { "file" };
         body.push(text::fit(
-            &format!(" {} {what} \"{}\"", d.verb(), item.name),
+            &format!(
+                " {} {what} \"{}\"",
+                d.verb(),
+                fs_util::to_string(&item.name)
+            ),
             inner_w,
         ));
     }
-    body.push(text::fit_tail(&format!(" to {}", d.dest_dir), inner_w));
+    body.push(text::fit_tail(
+        &format!(" to {}", fs_util::to_string(&d.dest_dir)),
+        inner_w,
+    ));
     body.push(text::spaces(inner_w));
     // The name field only exists for a single entry — a marked set keeps its
     // own names.
@@ -58,21 +68,20 @@ pub(super) fn render_copy_dialog(d: &CopyDialog, rows: usize, cols: usize) -> St
     box_overlay(d.verb(), &body, width, rows, cols)
 }
 
-/// Shared body for the help modals: a `key  description` table sized to its
-/// widest row, with a single `[ OK ]` button. Used by the browser (F1) and the
-/// file viewer (F1) help dialogs.
-pub(super) fn render_help_box(
-    title: &str,
-    entries: &[(&str, &str)],
-    rows: usize,
-    cols: usize,
-) -> String {
-    let key_w = entries
+/// A help modal: a `key  description` table sized to its widest row, with a
+/// single `[ OK ]` button. A table that does not fit scrolls, and the line under
+/// it tells which part is shown.
+pub(super) fn render_help_dialog(d: &mut HelpDialog, rows: usize, cols: usize) -> String {
+    const CHROME: usize = 4; // the borders, the line under the table, the button
+    let len = d.entries.len();
+    let key_w = d
+        .entries
         .iter()
         .map(|(k, _)| text::width(k))
         .max()
         .unwrap_or(0);
-    let max_row = entries
+    let max_row = d
+        .entries
         .iter()
         .map(|(_, d)| 1 + key_w + 2 + text::width(d))
         .max()
@@ -80,26 +89,39 @@ pub(super) fn render_help_box(
     let width = (max_row + 3).max(44).min(cols.saturating_sub(4));
     let inner_w = width.saturating_sub(2);
 
+    let visible = len.min(rows.saturating_sub(CHROME).max(1));
+    d.visible_rows = visible;
+    d.scroll_offset = d.scroll_offset.min(len - visible);
+
+    let first = d.scroll_offset;
     let mut body: Vec<String> = Vec::new();
-    for (key, description) in entries {
+    for (key, description) in &d.entries[first..first + visible] {
         body.push(text::fit(
             &format!(" {}  {description}", text::pad(key, key_w)),
             inner_w,
         ));
     }
-    body.push(text::spaces(inner_w));
+    body.push(if visible < len {
+        let shown = format!(" {}-{} of {len}, ↑ ↓ scroll", first + 1, first + visible);
+        text::fit(&shown, inner_w)
+    } else {
+        text::spaces(inner_w)
+    });
     body.push(button_row(&["OK"], 0, inner_w));
 
-    box_overlay(title, &body, width, rows, cols)
+    box_overlay(d.title, &body, width, rows, cols)
 }
 
 pub(super) fn render_mkdir_dialog(d: &MkdirDialog, rows: usize, cols: usize) -> String {
-    let width = cols.saturating_sub(6).clamp(44, 64);
+    let width = dialog_width(cols, 6, 44, 64);
     let inner_w = width - 2;
 
     let mut body: Vec<String> = Vec::new();
     body.push(text::fit(" New directory in:", inner_w));
-    body.push(text::fit_tail(&format!(" {}", d.parent_dir), inner_w));
+    body.push(text::fit_tail(
+        &format!(" {}", fs_util::to_string(&d.parent_dir)),
+        inner_w,
+    ));
     body.push(text::spaces(inner_w));
     body.push(format!(
         " {} ",
@@ -118,7 +140,7 @@ pub(super) fn render_mkdir_dialog(d: &MkdirDialog, rows: usize, cols: usize) -> 
 }
 
 pub(super) fn render_delete_dialog(d: &DeleteDialog, rows: usize, cols: usize) -> String {
-    let width = cols.saturating_sub(6).clamp(44, 64);
+    let width = dialog_width(cols, 6, 44, 64);
     let inner_w = width - 2;
     let multi = d.targets.len() > 1;
 
@@ -131,7 +153,10 @@ pub(super) fn render_delete_dialog(d: &DeleteDialog, rows: usize, cols: usize) -
     } else {
         let what = if d.is_directory { "directory" } else { "file" };
         body.push(text::fit(&format!(" Delete {what}:"), inner_w));
-        body.push(text::fit_tail(&format!("   {}", d.targets[0].0), inner_w));
+        body.push(text::fit_tail(
+            &format!("   {}", fs_util::to_string(&d.targets[0].0)),
+            inner_w,
+        ));
     }
     body.push(text::spaces(inner_w));
     let warning = match (multi, d.is_directory) {
@@ -148,7 +173,7 @@ pub(super) fn render_delete_dialog(d: &DeleteDialog, rows: usize, cols: usize) -
 }
 
 pub(super) fn render_info_dialog(d: &InfoDialog, rows: usize, cols: usize) -> String {
-    let width = cols.saturating_sub(6).clamp(48, 72);
+    let width = dialog_width(cols, 6, 48, 72);
     let inner_w = width - 2;
     const LABEL_W: usize = 8; // widest label: "Modified"
 
@@ -158,7 +183,7 @@ pub(super) fn render_info_dialog(d: &InfoDialog, rows: usize, cols: usize) -> St
 
     // Containing directory (path may be long, so keep its tail).
     body.push(text::fit_tail(
-        &format!("{}{}", label("Dir"), d.directory),
+        &format!("{}{}", label("Dir"), fs_util::to_string(&d.directory)),
         inner_w,
     ));
 
@@ -220,7 +245,7 @@ pub(super) fn render_info_dialog(d: &InfoDialog, rows: usize, cols: usize) -> St
 }
 
 pub(super) fn render_make_file_dialog(d: &MakeFileDialog, rows: usize, cols: usize) -> String {
-    let width = cols.saturating_sub(6).clamp(48, 72);
+    let width = dialog_width(cols, 6, 48, 72);
     let inner_w = width - 2;
     const LABEL_W: usize = 5; // "Dir", "Name", "Owner", "Mode"
 
@@ -230,7 +255,7 @@ pub(super) fn render_make_file_dialog(d: &MakeFileDialog, rows: usize, cols: usi
 
     // Containing directory (path may be long, so keep its tail).
     body.push(text::fit_tail(
-        &format!("{}{}", label("Dir"), d.parent_dir),
+        &format!("{}{}", label("Dir"), fs_util::to_string(&d.parent_dir)),
         inner_w,
     ));
 
@@ -274,7 +299,7 @@ pub(super) fn render_make_file_dialog(d: &MakeFileDialog, rows: usize, cols: usi
 /// The Ctrl+L link dialog: what is linked and where, the name field, the
 /// `Symlink` / `Hard link` radio row, and `[ Cancel ]` / `[ Create ]`.
 pub(super) fn render_link_dialog(d: &LinkDialog, rows: usize, cols: usize) -> String {
-    let width = cols.saturating_sub(6).clamp(48, 72);
+    let width = dialog_width(cols, 6, 48, 72);
     let inner_w = width - 2;
     const LABEL_W: usize = 4; // "Name", "Type"
 
@@ -282,10 +307,13 @@ pub(super) fn render_link_dialog(d: &LinkDialog, rows: usize, cols: usize) -> St
 
     let mut body: Vec<String> = Vec::new();
     body.push(text::fit(
-        &format!(" Link to \"{}\"", d.source_name),
+        &format!(" Link to \"{}\"", fs_util::to_string(&d.source_name)),
         inner_w,
     ));
-    body.push(text::fit_tail(&format!(" in {}", d.dest_dir), inner_w));
+    body.push(text::fit_tail(
+        &format!(" in {}", fs_util::to_string(&d.dest_dir)),
+        inner_w,
+    ));
     body.push(text::spaces(inner_w));
 
     // Name — editable text field, padded to the full inner width.
@@ -299,19 +327,22 @@ pub(super) fn render_link_dialog(d: &LinkDialog, rows: usize, cols: usize) -> St
     // Link type — a radio pair; the chosen option is reversed while the row
     // has focus. Styling wraps already-sized text, so the line is padded by
     // hand to `inner_w` visible columns.
-    let type_prefix = label("Type");
+    let options = [LinkKind::Symlink, LinkKind::Hard].map(|kind| {
+        let mark = if kind == d.kind { '•' } else { ' ' };
+        (kind, format!("({mark}) {}", kind.label()))
+    });
+    let options_w: usize = options.iter().map(|(_, option)| text::width(option)).sum();
+    let (mut type_prefix, mut gap) = (label("Type"), 3);
+    if text::width(&type_prefix) + options_w + gap > inner_w {
+        (type_prefix, gap) = (" ".to_string(), 1); // a narrow screen
+    }
     let mut line = type_prefix.clone();
     let mut visible = text::width(&type_prefix);
-    for (i, kind) in [LinkKind::Symlink, LinkKind::Hard].into_iter().enumerate() {
+    for (i, (kind, option)) in options.into_iter().enumerate() {
         if i > 0 {
-            line.push_str("   ");
-            visible += 3;
+            line.push_str(&text::spaces(gap));
+            visible += gap;
         }
-        let option = format!(
-            "({}) {}",
-            if kind == d.kind { '•' } else { ' ' },
-            kind.label()
-        );
         visible += text::width(&option);
         if kind == d.kind && d.focus == LinkFocus::Kind {
             line.push_str(&format!("{}{option}{}", style::REVERSE, style::RESET));
@@ -335,7 +366,7 @@ pub(super) fn render_link_dialog(d: &LinkDialog, rows: usize, cols: usize) -> St
 }
 
 pub(super) fn render_editor_dialog(d: &EditorDialog, rows: usize, cols: usize) -> String {
-    let width = cols.saturating_sub(6).clamp(44, 64);
+    let width = dialog_width(cols, 6, 44, 64);
     let inner_w = width - 2;
 
     let mut body: Vec<String> = Vec::new();
@@ -374,12 +405,16 @@ pub(super) fn render_editor_dialog(d: &EditorDialog, rows: usize, cols: usize) -
 /// The F9 settings dialog: one row per setting, the focused one reversed, and
 /// `[ Cancel ]` / `[ Save ]`.
 pub(super) fn render_settings_dialog(d: &SettingsDialog, rows: usize, cols: usize) -> String {
-    let width = cols.saturating_sub(6).clamp(44, 64);
+    let width = dialog_width(cols, 6, 44, 64);
     let inner_w = width - 2;
 
     let checkbox = |on: bool, label: &str| format!(" [{}] {label}", if on { 'x' } else { ' ' });
     let settings = &d.settings;
     let settings_rows = [
+        (
+            SettingsFocus::SortBy,
+            format!(" Sort columns by: {}", settings.panels.sorting().label()),
+        ),
         (
             SettingsFocus::Editor,
             format!(" Default editor: {}", d.editor_label()),
@@ -395,19 +430,35 @@ pub(super) fn render_settings_dialog(d: &SettingsDialog, rows: usize, cols: usiz
             SettingsFocus::HumanSizes,
             checkbox(settings.panels.human_sizes, "Human-readable file sizes"),
         ),
-        (
-            SettingsFocus::WrapLines,
-            checkbox(
-                settings.viewer.wrap_lines,
-                "Wrap long lines in the file viewer",
-            ),
-        ),
     ];
+    let mut columns = settings.panels.columns;
+    let column_rows = columns
+        .switches()
+        .into_iter()
+        .enumerate()
+        .map(|(index, (title, shown))| {
+            let label = format!("Show the column {title}");
+            (SettingsFocus::Column(index), checkbox(*shown, &label))
+        });
+    let viewer_rows = [(
+        SettingsFocus::WrapLines,
+        checkbox(
+            settings.viewer.wrap_lines,
+            "Wrap long lines in the file viewer",
+        ),
+    )];
 
     let mut body: Vec<String> = vec![text::spaces(inner_w)];
-    for (focus, row) in settings_rows {
-        // A blank line sets the panel and the viewer settings apart.
-        if matches!(focus, SettingsFocus::ShowHidden | SettingsFocus::WrapLines) {
+    for (focus, row) in settings_rows
+        .into_iter()
+        .chain(column_rows)
+        .chain(viewer_rows)
+    {
+        // A blank line sets each group of settings apart from the one above.
+        if matches!(
+            focus,
+            SettingsFocus::ShowHidden | SettingsFocus::Column(0) | SettingsFocus::WrapLines
+        ) {
             body.push(text::spaces(inner_w));
         }
         let row = text::fit(&row, inner_w);
@@ -451,12 +502,17 @@ fn owner_group_line(
             style::RESET
         )
     };
+    // Long names share what room there is; one leaves the other what it can spare.
+    let room = inner_w.saturating_sub(text::width(label) + 3);
+    let (owner_w, group_w) = (text::width(&sel.owner), text::width(&sel.group));
+    let owner_w = owner_w.min((room / 2).max(room.saturating_sub(group_w)));
+    let group_w = group_w.min(room - owner_w);
     let line = format!(
         "{label}{} : {}",
-        segment(&sel.owner, owner_focused),
-        segment(&sel.group, group_focused)
+        segment(&text::fit(&sel.owner, owner_w), owner_focused),
+        segment(&text::fit(&sel.group, group_w), group_focused)
     );
-    let visible = text::width(label) + text::width(&sel.owner) + 3 + text::width(&sel.group);
+    let visible = text::width(label) + owner_w + 3 + group_w;
     format!("{line}{}", text::spaces(inner_w.saturating_sub(visible)))
 }
 
@@ -473,7 +529,7 @@ fn perms_line(ed: &PermissionsEditor, label: &str, focused: bool, inner_w: usize
 }
 
 pub(super) fn render_list_picker(p: &mut ListPicker, rows: usize, cols: usize) -> String {
-    let width = cols.saturating_sub(10).clamp(28, 44);
+    let width = dialog_width(cols, 10, 28, 44);
     let inner_w = width - 2;
     let visible = p.items.len().max(1).min(rows.saturating_sub(6).max(3));
     p.visible_rows = visible;
@@ -500,26 +556,25 @@ pub(super) fn render_list_picker(p: &mut ListPicker, rows: usize, cols: usize) -
     box_overlay(&title, &body, width, rows, cols)
 }
 
-pub(super) fn render_copy_progress(j: &CopyJob, rows: usize, cols: usize) -> String {
-    let width = cols.saturating_sub(6).clamp(44, 64);
+/// A long operation in progress: what it is at, how far it got, and how to stop
+/// it. Without a known total the bar is left out.
+pub(super) fn render_progress(p: &Progress, rows: usize, cols: usize) -> String {
+    let width = dialog_width(cols, 6, 44, 64);
     let inner_w = width - 2;
 
-    let mut body: Vec<String> = Vec::new();
-    body.push(text::fit_tail(&format!(" {}", j.current_name), inner_w));
-    body.push(text::spaces(inner_w));
-    body.push(format!(" {} ", progress_bar(j.fraction(), inner_w - 2)));
-    body.push(text::fit(
-        &format!(
-            " {} of {}",
-            byte_size::human(j.copied_bytes),
-            byte_size::human(j.total_bytes)
-        ),
-        inner_w,
-    ));
-    body.push(text::spaces(inner_w));
-    body.push(button_row(&["Cancel"], 0, inner_w));
+    let body = [
+        text::fit_tail(&format!(" {}", p.name), inner_w),
+        text::spaces(inner_w),
+        match p.fraction {
+            Some(fraction) => format!(" {} ", progress_bar(fraction, inner_w - 2)),
+            None => text::spaces(inner_w),
+        },
+        text::fit(&format!(" {}", p.detail), inner_w),
+        text::spaces(inner_w),
+        button_row(&["Cancel"], 0, inner_w),
+    ];
 
-    box_overlay("Copying", &body, width, rows, cols)
+    box_overlay(p.title, &body, width, rows, cols)
 }
 
 /// The file-viewer search modal (F7): an editable line plus `[ Prev ]`,
@@ -529,7 +584,7 @@ pub(super) fn render_viewer_search_dialog(
     rows: usize,
     cols: usize,
 ) -> String {
-    let width = cols.saturating_sub(6).clamp(44, 64);
+    let width = dialog_width(cols, 6, 44, 64);
     let inner_w = width - 2;
     const LABEL: &str = " Find: ";
 

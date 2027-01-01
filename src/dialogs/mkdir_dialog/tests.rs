@@ -4,7 +4,7 @@ use crate::test_support::TempDir;
 #[test]
 fn enter_confirms_the_typed_name() {
     let dir = TempDir::new();
-    let mut d = MkdirDialog::new(&dir.path());
+    let mut d = MkdirDialog::new(dir.path());
     d.handle(Key::Char('n'));
     assert!(matches!(d.handle(Key::Enter), MkdirOutcome::Confirm(p) if p == dir.join("n")));
 }
@@ -12,7 +12,7 @@ fn enter_confirms_the_typed_name() {
 #[test]
 fn bad_name_is_reported_until_it_is_edited() {
     let dir = TempDir::new();
-    let mut d = MkdirDialog::new(&dir.path());
+    let mut d = MkdirDialog::new(dir.path());
     d.focus = MkdirFocus::Create;
     assert!(matches!(d.handle(Key::Enter), MkdirOutcome::Stay));
     assert!(d.error.is_some() && d.focus == MkdirFocus::Field);

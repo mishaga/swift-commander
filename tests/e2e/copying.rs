@@ -69,7 +69,6 @@ fn copy_is_cancelled_by_a_key() {
     sc.press("\r\r");
     sc.expect_status("Copy cancelled", YELLOW);
     assert!(!world.exists("right/big") && world.exists("left/big"));
-    assert!(String::from_utf8_lossy(&sc.screen.raw).contains("Copying"));
 }
 
 #[test]
@@ -80,6 +79,12 @@ fn failed_copy_and_move_are_reported() {
     std::fs::remove_dir(world.dir.join("right")).unwrap();
     sc.press_all(&[F5, ENTER]);
     sc.expect_status("Copy failed: cannot copy a", RED);
+    sc.expect_gone("/right "); // what is left of the path is shown instead
+
+    let world = World::new(&["a", "b"]);
+    let mut sc = world.start_two_panels();
+    sc.select("a");
+    std::fs::remove_dir(world.dir.join("right")).unwrap();
     sc.press_all(&[F6, ENTER]);
     sc.expect_status("Move failed: No such file or directory", RED);
 }

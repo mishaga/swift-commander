@@ -5,18 +5,14 @@ use super::overlay::scrolled_to;
 use crate::dialogs::text_field::TextField;
 use crate::file_item::FileItem;
 use crate::panel::Panel;
+use crate::settings::ColumnSettings;
 use crate::utils::{byte_size, date_format, style, text};
 
 /// Which optional columns a panel row shows, and whether sizes are compacted.
 /// Passed to the panel renderer so it needs nothing else from `App`.
 #[derive(Clone, Copy)]
 pub(super) struct Columns {
-    pub perms: bool,
-    pub owner: bool,
-    pub group: bool,
-    pub size: bool,
-    pub created: bool,
-    pub modified: bool,
+    pub shown: ColumnSettings,
     pub human_sizes: bool,
 }
 
@@ -54,12 +50,10 @@ pub(super) fn render_panel(
 
     // Size column shows raw bytes, or compact human-readable values when the
     // Ctrl+H toggle is on.
-    let size_text = |bytes: u64| {
-        if columns.human_sizes {
-            byte_size::compact(bytes)
-        } else {
-            bytes.to_string()
-        }
+    let size_text = |bytes: Option<u64>| match bytes {
+        None => "?".to_string(),
+        Some(bytes) if columns.human_sizes => byte_size::compact(bytes),
+        Some(bytes) => bytes.to_string(),
     };
 
     // Column widths adapt to the content (capped so the name still fits); the
@@ -127,7 +121,7 @@ pub(super) fn render_panel(
                     &size_text(item.size),
                     &date_format::compact(item.created),
                     &date_format::compact(item.modified),
-                    &item.name,
+                    &item.display_name(),
                     &widths,
                     columns,
                 );
@@ -169,16 +163,12 @@ pub(super) fn render_panel(
 }
 
 fn border_top(path: &str, inner_width: usize) -> String {
-    let mut dashes: Vec<String> = vec!["─".to_string(); inner_width];
-    let label: Vec<char> = format!(" {} ", text::fit_tail(path, inner_width.saturating_sub(4)))
-        .chars()
-        .collect();
-    if inner_width > label.len() + 1 {
-        for (i, ch) in label.iter().enumerate() {
-            dashes[1 + i] = ch.to_string();
-        }
+    let label = format!(" {} ", text::fit_tail(path, inner_width.saturating_sub(4)));
+    let label_w = text::width(&label);
+    if inner_width <= label_w + 1 {
+        return format!("┌{}┐", "─".repeat(inner_width));
     }
-    format!("┌{}┐", dashes.concat())
+    format!("┌─{label}{}┐", "─".repeat(inner_width - 1 - label_w))
 }
 
 fn style_border(s: &str, active: bool) -> String {
@@ -259,27 +249,27 @@ fn compose_row(
     columns: Columns,
 ) -> String {
     let mut raw = format!("{indicator} ");
-    if columns.perms {
+    if columns.shown.permissions {
         raw.push_str(perms);
         raw.push(' ');
     }
-    if columns.owner {
+    if columns.shown.owner {
         raw.push_str(&text::pad(owner, widths.owner));
         raw.push(' ');
     }
-    if columns.group {
+    if columns.shown.group {
         raw.push_str(&text::pad(group, widths.group));
         raw.push(' ');
     }
-    if columns.size {
+    if columns.shown.size {
         raw.push_str(&text::rjust(size, widths.size));
         raw.push(' ');
     }
-    if columns.created {
+    if columns.shown.created {
         raw.push_str(&text::pad(created, widths.created));
         raw.push(' ');
     }
-    if columns.modified {
+    if columns.shown.modified {
         raw.push_str(&text::pad(modified, widths.modified));
         raw.push(' ');
     }

@@ -29,6 +29,7 @@ pub const MAIN_ENTRIES: &[(&str, &str)] = &[
         "Ctrl+1 … Ctrl+6",
         "Toggle Perm/Owner/Group/Size/Created/Modified columns",
     ),
+    ("Ctrl+O", "Choose the order of the entries"),
     ("Ctrl+T", "Touch (create file)"),
     ("Ctrl+L", "Create a symlink / hard link in the other panel"),
     ("F1", "Show this help"),
@@ -58,36 +59,53 @@ pub const VIEWER_ENTRIES: &[(&str, &str)] = &[
     ("F10 / Esc", "Close the viewer"),
 ];
 
-/// Help modal for the file browser (F1).
-pub struct MainHelpDialog;
-
-impl MainHelpDialog {
-    pub fn entries(&self) -> &'static [(&'static str, &'static str)] {
-        MAIN_ENTRIES
-    }
-
-    pub fn handle(&self, key: Key) -> HelpOutcome {
-        handle_help(key)
-    }
+/// A help modal. When its list is longer than the screen it scrolls, the button
+/// staying where it is.
+pub struct HelpDialog {
+    pub title: &'static str,
+    pub entries: &'static [(&'static str, &'static str)],
+    /// The first row shown.
+    pub scroll_offset: usize,
+    /// Rows currently drawn, kept in sync during rendering, which also stops the
+    /// scrolling at the end.
+    pub visible_rows: usize,
 }
 
-/// Help modal for the file viewer (F1 while viewing).
-pub struct ViewerHelpDialog;
-
-impl ViewerHelpDialog {
-    pub fn entries(&self) -> &'static [(&'static str, &'static str)] {
-        VIEWER_ENTRIES
+impl HelpDialog {
+    /// Help for the file browser (F1).
+    pub fn main() -> HelpDialog {
+        HelpDialog::new("Help", MAIN_ENTRIES)
     }
 
-    pub fn handle(&self, key: Key) -> HelpOutcome {
-        handle_help(key)
+    /// Help for the file viewer (F1 while viewing).
+    pub fn viewer() -> HelpDialog {
+        HelpDialog::new("File viewer help", VIEWER_ENTRIES)
     }
-}
 
-fn handle_help(key: Key) -> HelpOutcome {
-    match key {
-        Key::Enter | Key::Escape | Key::Function(1) => HelpOutcome::Close,
-        _ => HelpOutcome::Stay,
+    fn new(title: &'static str, entries: &'static [(&'static str, &'static str)]) -> HelpDialog {
+        HelpDialog {
+            title,
+            entries,
+            scroll_offset: 0,
+            visible_rows: entries.len(),
+        }
+    }
+
+    pub fn handle(&mut self, key: Key) -> HelpOutcome {
+        let last = self.entries.len().saturating_sub(self.visible_rows);
+        let offset = self.scroll_offset;
+        self.scroll_offset = match key {
+            Key::Enter | Key::Escape | Key::Function(1) => return HelpOutcome::Close,
+            Key::Up => offset.saturating_sub(1),
+            Key::Down => offset + 1,
+            Key::PageUp => offset.saturating_sub(self.visible_rows),
+            Key::PageDown => offset + self.visible_rows,
+            Key::Home => 0,
+            Key::End => last,
+            _ => offset,
+        }
+        .min(last);
+        HelpOutcome::Stay
     }
 }
 

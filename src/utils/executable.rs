@@ -1,30 +1,25 @@
 //! Looks up and launches console programs (used for the chosen file editor and
 //! the command prompt).
 
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::fs_util;
-use super::paths;
 
 /// Absolute path of `name` if it is found as an executable on `PATH`, else
 /// `None`. Already-absolute names are checked in place. Resolved before the TUI
 /// is suspended so a missing editor becomes a notice rather than a blank screen.
-pub fn find(name: &str) -> Option<String> {
-    if name.contains('/') {
-        return if fs_util::is_executable_file(name) {
-            Some(name.to_string())
-        } else {
-            None
-        };
+pub fn find(name: impl AsRef<Path>) -> Option<PathBuf> {
+    let name = name.as_ref();
+    if name.components().count() > 1 {
+        return fs_util::is_executable_file(name).then(|| name.to_path_buf());
     }
-    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/local/bin".to_string());
-    for dir in path.split(':').filter(|d| !d.is_empty()) {
-        let candidate = paths::join(dir, name);
-        if fs_util::is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
+    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin:/usr/local/bin".into());
+    std::env::split_paths(&path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(name))
+        .find(|candidate| fs_util::is_executable_file(candidate))
 }
 
 /// Run `path` with `arguments`, inheriting this process's standard streams and
@@ -37,7 +32,11 @@ pub fn find(name: &str) -> Option<String> {
 /// (`std::process::Command` inherits the process group unless asked otherwise,
 /// so never add `process_group()` here: the child would be stopped and we would
 /// hang in the wait.) The caller is responsible for suspending / restoring the TUI around this.
-pub fn run(path: &str, arguments: &[String], directory: Option<&str>) -> bool {
+pub fn run(
+    path: impl AsRef<OsStr>,
+    arguments: &[impl AsRef<OsStr>],
+    directory: Option<&Path>,
+) -> bool {
     let mut command = Command::new(path);
     command.args(arguments);
     if let Some(directory) = directory {
@@ -58,7 +57,7 @@ pub fn run(path: &str, arguments: &[String], directory: Option<&str>) -> bool {
 /// a failure notice), or `None` if it could not be launched. Unlike `run`, the
 /// TUI stays up — use this for quick commands that need no terminal, like the
 /// `touch` / `mkdir` shortcuts of the command prompt.
-pub fn capture(path: &str, arguments: &[&str], directory: Option<&str>) -> Option<(i32, String)> {
+pub fn capture(path: &str, arguments: &[&str], directory: Option<&Path>) -> Option<(i32, String)> {
     let mut command = Command::new(path);
     command.args(arguments);
     if let Some(directory) = directory {

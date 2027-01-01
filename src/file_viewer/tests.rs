@@ -21,7 +21,7 @@ fn shown(viewer: &mut FileViewer) -> Vec<String> {
 #[test]
 fn file_source_reads_in_chunks() {
     let dir = TempDir::new();
-    let mut source = FileByteSource::new(&dir.file("a", "hello")).unwrap();
+    let mut source = FileByteSource::new(dir.file("a", "hello")).unwrap();
     assert_eq!(source.size(), 5);
     assert_eq!(source.read(3), b"hel");
     assert_eq!(source.read(3), b"lo");
@@ -31,9 +31,9 @@ fn file_source_reads_in_chunks() {
 #[test]
 fn file_source_survives_unreadable_files() {
     let dir = TempDir::new();
-    assert!(FileByteSource::new(&dir.join("none")).is_err());
+    assert!(FileByteSource::new(dir.join("none")).is_err());
     // A directory opens, but reading it is an error.
-    assert!(FileByteSource::new(&dir.path()).unwrap().read(3).is_empty());
+    assert!(FileByteSource::new(dir.path()).unwrap().read(3).is_empty());
 }
 
 #[test]
@@ -216,4 +216,45 @@ fn search_goes_on_where_the_screen_cannot_follow() {
     v.find_forward("3", VIEWPORT, COLS);
     v.find_forward("x", VIEWPORT, COLS);
     assert_eq!(v.match_hit.map(|h| (h.line, h.start)), Some((3, 0)));
+}
+
+#[test]
+fn wide_characters_wrap_whole() {
+    let mut v = viewer("中文字符中文字符\n", true);
+    assert_eq!(shown(&mut v), ["中文字符中", "文字符", ""]);
+    let mut v = viewer("a中文字符中文字符\n", true);
+    assert_eq!(shown(&mut v), ["a中文字符", "中文字符", ""]);
+    assert!(v.find_forward("文字符\n".trim(), VIEWPORT, COLS));
+    assert_eq!(v.rows(VIEWPORT, COLS)[0].hit, Some((2, 3)));
+}
+
+#[test]
+fn combining_marks_take_no_room() {
+    let line = "и\u{306}".repeat(10);
+    let mut v = viewer(&format!("{line}\n"), true);
+    assert_eq!(shown(&mut v), [line.as_str(), ""]);
+}
+
+#[test]
+fn sideways_scrolling_counts_columns() {
+    let mut v = viewer("中文0123456789\n0123456789abcd", false);
+    v.scroll_right(VIEWPORT, COLS);
+    assert_eq!(shown(&mut v), [" 文0123456789", "123456789abcd"]);
+    v.scroll_right(VIEWPORT, COLS);
+    assert_eq!(shown(&mut v), ["文0123456789", "23456789abcd"]);
+    for _ in 0..5 {
+        v.scroll_right(VIEWPORT, COLS);
+    }
+    assert_eq!(v.left, 4);
+}
+
+#[test]
+fn hit_behind_wide_characters_is_scrolled_into_view() {
+    let mut v = viewer(&format!("{}hit", "中".repeat(9)), false);
+    assert!(v.find_forward("hit", VIEWPORT, COLS));
+    let row = &v.rows(VIEWPORT, COLS)[0];
+    let (start, length) = row.hit.unwrap();
+    assert!(text::width(&row.text) <= 10);
+    let hit: String = row.text.chars().skip(start).take(length).collect();
+    assert_eq!(hit, "hit");
 }

@@ -56,9 +56,15 @@ Things to know before changing them:
 ### Single-threaded synchronous render loop
 
 `App::run()` ([src/app.rs](src/app.rs)) is the whole event model — no async, no
-threads. Each iteration: consume any pending resize → if a `CopyJob` is in flight,
-`pump` one slice of it (keeps the UI responsive and cancellable) → otherwise block on
+threads. Each iteration: consume any pending resize → if a `Task` is in flight, work on
+it for up to 50 ms (keeps the UI responsive and the task cancellable) → otherwise block on
 `term.read_key()` → `handle(key)` → `render()`.
+
+A `Task` is a copy, a deletion or an extraction; each implements `Job`
+([src/dialogs/job.rs](src/dialogs/job.rs)). `App::start` gives a new one its first slice at
+once, so that a short operation never flashes a progress box, and `App::work` looks for a
+cancel key after every `advance()` — hence a step must stay small. Nothing that may take
+long (removing a tree, walking one, waiting for a tool) belongs outside a job.
 
 Rendering is **full-frame every iteration**: `render_browser` rewrites every cell
 (both panels' rows, status bar), then modal overlays are drawn on top with
@@ -79,6 +85,10 @@ with its `render_x` in `render/dialogs.rs`, a `start_x`/`handle_x` pair, and a k
 in `handle_browser`. `InfoDialog` is the richest example — it nests a
 `ListPicker` sub-modal (the owner/group choosers) and routes keys to it while open.
 
+Dialogs must fit any terminal from 30×6 up: take the width from `overlay::dialog_width`.
+`box_overlay` shows only the part of a too tall body around the focused line, which it finds
+by `style::REVERSE`, so the focused control must be the first thing drawn reversed.
+
 [src/app/render.rs](src/app/render.rs) assembles the frame; `render/panel.rs` draws one
 panel, `render/viewer.rs` the F3 viewer, `render/dialogs.rs` the dialogs, and
 `render/overlay.rs` holds what those share (the box, button rows, list scrolling).
@@ -96,6 +106,15 @@ tracking the location inside it while `path` stays on the containing directory).
 a recognised archive swaps the panel into archive mode; `..` at the archive root swaps it
 back.
 
+Names and paths are `OsString` / `PathBuf` throughout, since a name need not be UTF-8; they
+become text only to be shown (`fs_util::to_string`, `FileItem::display_name`) — never make a
+path out of that text. `TextField` keeps such bytes too: `name()` is the exact content,
+`text()` what it looks like.
+
+`Panel::reload` is where entries are filtered and ordered (`Sorting`,
+[src/sorting.rs](src/sorting.rs)); the listings themselves come in no particular order. It
+also leaves a directory or an archive that is gone.
+
 Most mutating operations guard on `active().archive.is_none()` (you can't write into an
 archive). The exception is **F5 copy**: when the source panel is inside an archive it
 becomes an *extract/unarchive* into the other (real) panel — see `CopyMode::Extract`.
@@ -106,13 +125,27 @@ extraction to a temp dir) instead of taking any decompression dependency.
 Which tool is decided once, when the archive is opened, by `Kind::of` on the *suffix*
 (sniffing content would mean opening every file the cursor lands on) and then by probing:
 the first candidate program that is installed **and** whose listing succeeds wins. `unzip`
-handles `.zip`, with `bsdtar` taking over when the listing has garbled names (the `unzip`
-of macOS destroys non-ASCII ones); `tar` handles the tar family; `.rar` / `.7z` need a libarchive-backed tar,
+handles `.zip` and the Java formats, with `bsdtar` taking over when the listing has garbled names (the `unzip`
+of macOS destroys non-ASCII ones); `tar` handles the tar family; `.rar`, `.7z`, `.deb` and the like need a libarchive-backed tar,
 which is what macOS ships as `tar` and Linux usually installs as `bsdtar` — hence the
 candidate lists in `Kind::backends`, and `Kind::required` for the "install X" notice when
 nothing can read the file. Failing to open reports through `OpenFailure`, which
 `Panel::enter` turns into a status-bar message (`NotArchive` stays silent — Enter on an
-ordinary file is not an open-the-archive gesture).
+ordinary file is not an open-the-archive gesture). `Kind::of` also decides what is coloured
+as an archive, so the two cannot disagree.
+
+A single compressed file (`Kind::Filter`: `.gz`, `.xz`, …) is an archive with one member of
+unknown size (`FileItem::size` is `None`), read by its own tool from standard input.
+`bsdcat` stands in only when that tool is missing: it passes garbage through as it is.
+
+ZIP names in CP866 (old Russian Windows) are recognised by `zip_names`, which reads the
+central directory itself, because the tools have to be told the character set. They then get
+`--options hdrcharset=CP866` (or `unzip -O`, where supported) and a UTF-8 `LC_ALL`, without
+which bsdtar on Linux fails.
+
+`Extraction` runs the tool alongside the app, into a directory of its own, and guesses the
+progress from the files that have appeared. Dropping it kills the whole process group (GNU
+tar has a decompressor working for it) and removes the directory.
 
 Archives are untrusted input, and four rules keep the tools in check:
 
@@ -120,7 +153,7 @@ Archives are untrusted input, and four rules keep the tools in check:
   libarchive match them as globs (`a[1].txt` would find `a1.txt`), GNU tar literally, so
   the escaping depends on the tool. tar also gets `--` in front of them: a member may be
   called `--to-command=…`, which GNU tar would run.
-- **Tools run in a session of their own** (`setsid` in `run`): they ask for passwords on
+- **Tools run in a session of their own** (`setsid` in `command`): they ask for passwords on
   `/dev/tty`, not on stdin, and would hang the UI waiting for an answer.
 - **The exit status counts** as well as what materialised: a member with a bad checksum is
   written out all the same. `unzip` status 1 is only a warning. A failed extraction leaves
@@ -153,13 +186,15 @@ symlink / red = broken symlink, red status bar = a notice). Entry colour is deci
 `colour_for()`, driven by `FileItem` flags (`is_executable()`, `is_archive()`,
 `is_symlink`/`link_broken`).
 
-**Critical layout rule:** all width math counts `char`s and assumes the string
-contains *no* ANSI escape sequences. `text` ([src/utils/text.rs](src/utils/text.rs))
+**Critical layout rule:** all width math counts terminal columns (`text::width`, never
+`chars().count()`: CJK and emoji take two, combining marks none; the tables are in
+`utils/char_width.rs`) and assumes the string contains *no* ANSI escape sequences. `text` ([src/utils/text.rs](src/utils/text.rs))
 helpers (`fit`, `fit_tail`, `pad`, `rjust`) operate on visible text only. Always fit/pad
 **first** and wrap colour/attribute escapes **around** the already-sized string — never
 inject escapes before measuring. Dialog body lines must each be exactly `inner_w` visible
 columns; lines that contain styling (text fields, the perms strip, owner/group segments)
-are padded by hand to compensate. These helpers also replace control characters, because a
+are padded by hand to compensate. These helpers also replace control characters and drop
+the ones that only affect their neighbours (joiners, direction overrides), because a
 file name may contain an escape sequence: never print a name that has not gone through one
 of them (or `text::printable`).
 
@@ -169,13 +204,17 @@ of them (or `text::printable`).
   (`FileByteSource` = lazy file handle, never fully loaded; `DataByteSource` = in-memory
   bytes extracted from an archive) and scans lines on demand, only as far as the current
   viewport needs.
-- `CopyJob` ([src/dialogs/copy_job.rs](src/dialogs/copy_job.rs)) scans the source tree
-  up front into a flat op list (so total bytes are known) then copies in bounded slices
-  driven by the run loop, allowing a progress bar and a cancel key mid-copy. It never skips
+- `CopyJob` ([src/dialogs/copy_job.rs](src/dialogs/copy_job.rs)) first scans the source
+  tree into a flat op list (so total bytes are known), then copies, then, for a move, removes
+  the sources — all in bounded slices, in which every op costs something, so that a
+  million empty files do not count as no work. It never skips
   and never overwrites: an entry that cannot be read (or is a pipe or a device) fails the
   job before anything is written, since a move would then delete it, and destinations are
   created exclusively. Paths inside it are `PathBuf`s, as names need not be UTF-8.
   Directory modes and timestamps are applied last (`Op::StampDir`).
+- `Removal` ([src/utils/removal.rs](src/utils/removal.rs)) deletes a tree entry by entry,
+  relative to open directories, so that a directory swapped for a symlink meanwhile is not
+  followed.
 
 Whether a name is free is a question for `fs_util::entry_exists`, not `exists`: the latter
 follows symlinks, so a broken one looks like a free name and gets written through.
@@ -205,15 +244,16 @@ an empty SIGINT/SIGQUIT handler — not `SIG_IGN`, which the child would inherit
 
 `Settings` ([src/settings.rs](src/settings.rs)) is the persistent configuration edited by
 F9 (`SettingsDialog`) and stored in `~/.config/swift-commander/config.toml`
-(`$XDG_CONFIG_HOME` is honoured). Only the dialog's Save writes the file: `Ctrl+H` and the
-viewer's `W` change the session state (`App::human_sizes`, `FileViewer::wrap`), which
+(`$XDG_CONFIG_HOME` is honoured). Only the dialog's Save writes the file: `Ctrl+H`, `Ctrl+O`, `Ctrl+1` … `Ctrl+6` and the
+viewer's `W` change the session state (`App::human_sizes`, the order of each `Panel`,
+`App::columns`, `FileViewer::wrap`), which
 merely *starts* from the setting. The struct mirrors the file through serde derive: one
 nested struct per section (`PanelSettings`, `EditorSettings`, `ViewerSettings`), one field
 per key, so renaming a field renames the key in users' files. `#[serde(default)]` covers
 missing keys; unknown ones are ignored on load, and a save rewrites the whole file, so
 they and any comments are dropped. Hidden entries are filtered in `Panel::reload`, so archives obey the
 setting too. To add a setting: a field + default in its section's struct in `settings.rs`, a
-focus/row in `SettingsDialog` and `render_settings_dialog`, and the README section.
+focus (and its place in `ORDER`) in `SettingsDialog`, a row in `render_settings_dialog`, and the README section.
 
 ### Path handling
 
@@ -303,7 +343,7 @@ Traps the workflow comments explain, easy to break when editing it:
 
 ## Behaviour worth knowing
 
-**Archive formats.** `sc` enters `.zip`, the tar family, `.rar` and `.7z` (see the
+**Archive formats.** `sc` enters everything `Kind::of` knows (see the
 archive section above), all through one code path:
 
 - Member names are normalised for browsing — a leading `./` is stripped and `..`
@@ -327,7 +367,7 @@ any navigation, pruned on reload, which also keeps the cursor on its entry by na
 cancel/failure removing only the partially-written destination.
 
 **Viewer line wrapping and sideways scrolling.** By default the viewer cuts lines at the
-right edge; `←` / `→` scroll sideways one character at a time (never past the end of the
+right edge; `←` / `→` scroll sideways one column at a time (never past the end of the
 longest visible line; the status bar shows `col N` while scrolled) and `W` toggles
 wrapping onto continuation rows with a blank gutter. `FileViewer` tracks a sub-row inside
 the top line so a line longer than the whole screen still scrolls through, hands the app

@@ -2,9 +2,10 @@
 //! loop.
 //!
 //! The whole event model is a single-threaded synchronous loop — no async, no
-//! threads. Each iteration: consume any pending resize → if a `CopyJob` is in
-//! flight, pump one slice of it (keeps the UI responsive and cancellable) →
-//! otherwise block on `read_key()` → `handle(key)` → `render()`.
+//! threads. Each iteration: consume any pending resize → if a `Task` (a copy, a
+//! deletion, an extraction) is in flight, work on it for a moment (keeps the UI
+//! responsive and the task cancellable) → otherwise block on `read_key()` →
+//! `handle(key)` → `render()`.
 //!
 //! Rendering is full-frame every iteration: `render_browser` rewrites every cell
 //! (both panels' rows, the status bar), then modal overlays are drawn on top
@@ -15,9 +16,14 @@
 
 mod render;
 
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::BufRead;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use crate::dialogs::command_dialog::{CommandDialog, CommandOutcome};
 use crate::dialogs::copy_dialog::{
@@ -25,10 +31,14 @@ use crate::dialogs::copy_dialog::{
 };
 use crate::dialogs::copy_job::CopyJob;
 use crate::dialogs::delete_dialog::{DeleteDialog, DeleteOutcome};
+use crate::dialogs::delete_job::DeleteJob;
 use crate::dialogs::editor_dialog::{self, EditorDialog, EditorOutcome};
-use crate::dialogs::help_dialogs::{HelpOutcome, MainHelpDialog, ViewerHelpDialog};
+use crate::dialogs::extract_job::ExtractJob;
+use crate::dialogs::help_dialogs::{HelpDialog, HelpOutcome};
 use crate::dialogs::info_dialog::{InfoDialog, InfoFocus, InfoOutcome};
+use crate::dialogs::job::{Job, Pace};
 use crate::dialogs::link_dialog::{LinkDialog, LinkFocus, LinkKind, LinkOutcome};
+use crate::dialogs::list_picker::{ListPicker, PickerOutcome};
 use crate::dialogs::make_file_dialog::{MakeFileDialog, MakeFileFocus, MakeFileOutcome};
 use crate::dialogs::mkdir_dialog::{MkdirDialog, MkdirFocus, MkdirOutcome};
 use crate::dialogs::settings_dialog::{SettingsDialog, SettingsOutcome};
@@ -39,9 +49,10 @@ use crate::dialogs::viewer_search_dialog::{
 use crate::file_item::FileItem;
 use crate::file_viewer::FileViewer;
 use crate::panel::Panel;
-use crate::settings::Settings;
+use crate::settings::{ColumnSettings, Settings};
+use crate::sorting::Sorting;
 use crate::terminal::{Key, Terminal};
-use crate::utils::{executable, fs_util, paths, system_accounts};
+use crate::utils::{executable, fs_util, paths, system_accounts, text};
 
 /// Severity of a status-bar notice; picks the bar's colour (green / amber / red)
 /// so the message reads as a confirmation, a refusal, or a failure.
@@ -50,6 +61,39 @@ enum NoticeKind {
     Success,
     Warning,
     Error,
+}
+
+/// How long a task is worked on between two frames.
+const TASK_SLICE: Duration = Duration::from_millis(50);
+/// How long a task that waits for another program sleeps before it asks again,
+/// unless a key is pressed.
+const TASK_WAIT_MS: i32 = 10;
+
+/// An operation in progress. It takes entries of the active panel and, except for
+/// a deletion, puts them into the other one; neither can change meanwhile, as all
+/// keys go to the task.
+enum Task {
+    Copy(Box<CopyJob>),
+    Delete(DeleteJob),
+    Extract(Box<ExtractJob>),
+}
+
+impl Task {
+    fn job(&self) -> &dyn Job {
+        match self {
+            Task::Copy(job) => job.as_ref(),
+            Task::Delete(job) => job,
+            Task::Extract(job) => job.as_ref(),
+        }
+    }
+
+    fn job_mut(&mut self) -> &mut dyn Job {
+        match self {
+            Task::Copy(job) => job.as_mut(),
+            Task::Delete(job) => job,
+            Task::Extract(job) => job.as_mut(),
+        }
+    }
 }
 
 /// What pasted text is typed into.
@@ -85,14 +129,14 @@ pub struct App {
     /// rendering; it decides where lines wrap and how far → may go.
     viewer_cols: usize,
     /// `Some` while the F1 help dialog is open over the file viewer.
-    viewer_help_dialog: Option<ViewerHelpDialog>,
+    viewer_help_dialog: Option<HelpDialog>,
     /// `Some` while the F7 search dialog is open over the file viewer.
     viewer_search_dialog: Option<ViewerSearchDialog>,
     /// Last text searched for in the viewer, pre-filled when the dialog reopens.
     last_viewer_search: String,
 
     /// `Some` while the F1 help dialog is open.
-    main_help_dialog: Option<MainHelpDialog>,
+    main_help_dialog: Option<HelpDialog>,
     /// `Some` while the F7 "new directory" dialog is open.
     mkdir_dialog: Option<MkdirDialog>,
     /// `Some` while the F8 delete confirmation is open.
@@ -107,16 +151,13 @@ pub struct App {
     link_dialog: Option<LinkDialog>,
     /// `Some` while the F9 settings dialog is open.
     settings_dialog: Option<SettingsDialog>,
+    /// `Some` while the Ctrl+O chooser of the active panel's order is open.
+    sort_picker: Option<ListPicker>,
     /// `Some` while the F5 copy / F6 move dialog is asking for a target name.
     copy_dialog: Option<CopyDialog>,
-    /// `Some` while a copy (or the copy half of a cross-filesystem move) is in
-    /// progress, driven cooperatively by the run loop.
-    copy_job: Option<CopyJob>,
-    /// Panel that receives the copy, refreshed when the job completes.
-    copy_target_is_left: Option<bool>,
-    /// Source panel of an in-progress move, refreshed when the job completes so
-    /// the moved-away entry disappears (`None` for a plain copy).
-    copy_source_is_left: Option<bool>,
+    /// `Some` while a long operation is in progress, driven cooperatively by the
+    /// run loop.
+    task: Option<Task>,
     /// `Some` while the "run command" input dialog is open (opened by typing any
     /// printable character in the browser, or empty with Ctrl+C).
     command_dialog: Option<CommandDialog>,
@@ -133,16 +174,10 @@ pub struct App {
     /// instead of the raw byte count. Starts from the setting of the same name;
     /// Ctrl+H toggles it for this session only.
     human_sizes: bool,
-    /// Which optional columns are shown in both panels, toggled with Ctrl+1
-    /// (Permission), Ctrl+2 (Owner), Ctrl+3 (Group), Ctrl+4 (Size), Ctrl+5
-    /// (Created) and Ctrl+6 (Modified). The first four are on by default; the
-    /// two date columns are off. The Name column is always shown.
-    show_perms: bool,
-    show_owner: bool,
-    show_group: bool,
-    show_size: bool,
-    show_created: bool,
-    show_modified: bool,
+    /// Which optional columns are shown in both panels (the Name column always
+    /// is). Starts from the settings; Ctrl+1 … Ctrl+6 toggle them for this
+    /// session only.
+    columns: ColumnSettings,
 
     /// Transient one-line message shown in the status bar (cleared on next key),
     /// paired with the severity that tints the bar.
@@ -151,14 +186,16 @@ pub struct App {
 
 impl App {
     pub fn new() -> App {
-        let cwd = std::env::current_dir()
-            .map(|p| fs_util::to_string(&p))
-            .unwrap_or_else(|_| "/".to_string());
+        let cwd = std::env::current_dir().unwrap_or_else(|_| "/".into());
         let (settings, problem) = Settings::load();
+        let panel = || {
+            let panels = &settings.panels;
+            Panel::new(&cwd, panels.show_hidden, panels.sorting())
+        };
         App {
             term: Terminal::new(),
-            left: Panel::new(&cwd, settings.panels.show_hidden),
-            right: Panel::new(&cwd, settings.panels.show_hidden),
+            left: panel(),
+            right: panel(),
             active_is_left: true,
             running: true,
             content_rows: 1,
@@ -176,27 +213,21 @@ impl App {
             editor_dialog: None,
             link_dialog: None,
             settings_dialog: None,
+            sort_picker: None,
             copy_dialog: None,
-            copy_job: None,
-            copy_target_is_left: None,
-            copy_source_is_left: None,
+            task: None,
             command_dialog: None,
             search_field: None,
             search_matched: true,
             human_sizes: settings.panels.human_sizes,
+            columns: settings.panels.columns,
             settings,
-            show_perms: true,
-            show_owner: true,
-            show_group: true,
-            show_size: true,
-            show_created: false,
-            show_modified: false,
             notice: problem.map(|message| (message, NoticeKind::Warning)),
         }
     }
 
     /// Show `directory` in the left panel, which starts as the active one.
-    pub fn open_directory(&mut self, directory: &str) {
+    pub fn open_directory(&mut self, directory: &Path) {
         self.left.change_directory(directory);
     }
 
@@ -232,14 +263,6 @@ impl App {
         }
     }
 
-    fn panel_mut(&mut self, is_left: bool) -> &mut Panel {
-        if is_left {
-            &mut self.left
-        } else {
-            &mut self.right
-        }
-    }
-
     // MARK: - Run loop
 
     pub fn run(&mut self) {
@@ -257,8 +280,8 @@ impl App {
                 self.render();
                 continue;
             }
-            if self.copy_job.is_some() {
-                self.pump_copy();
+            if self.task.is_some() {
+                self.work();
             } else {
                 let key = self.term.read_key();
                 if key != Key::Resize {
@@ -278,77 +301,99 @@ impl App {
         self.term.disable_raw_mode();
     }
 
-    // MARK: - Copy
+    // MARK: - Long operations
 
-    /// Advance an in-progress copy by one slice, then poll for a cancel key.
-    fn pump_copy(&mut self) {
-        if let Some(job) = self.copy_job.as_mut() {
-            job.pump(4 * 1024 * 1024);
-        }
-        if let Some(key) = self.term.read_key_if_ready(0)
-            && (key == Key::Escape || key == Key::Enter)
-            && let Some(job) = self.copy_job.as_mut()
-        {
-            job.cancel();
-        }
-        if self
-            .copy_job
-            .as_ref()
-            .map(|j| j.is_finished)
-            .unwrap_or(false)
-        {
-            self.finish_copy();
-        }
+    /// Begin an operation. It gets its first slice at once: most are over by then
+    /// and should not flash a progress box.
+    fn start(&mut self, task: Task) {
+        self.task = Some(task);
+        self.work();
     }
 
-    fn finish_copy(&mut self) {
-        let Some(job) = self.copy_job.take() else {
+    /// Work on the task in progress for a moment. Esc or Enter cancels it.
+    fn work(&mut self) {
+        let Some(task) = self.task.as_mut() else {
             return;
         };
-        let verb = if job.is_move { "Move" } else { "Copy" };
-        if let Some(error) = &job.error {
-            self.notice = Some((format!("{verb} failed: {error}"), NoticeKind::Error));
-        } else if job.was_cancelled {
-            self.notice = Some((format!("{verb} cancelled"), NoticeKind::Warning));
-        } else {
-            let message = if job.root_count() == 1 {
-                let name = job.dest_name();
-                if let Some(is_left) = self.copy_target_is_left {
-                    self.panel_mut(is_left).reload_selecting(&name);
-                }
-                if job.is_move {
-                    format!("Moved to {name}")
-                } else {
-                    format!("Copied to {name}")
-                }
-            } else {
-                if let Some(is_left) = self.copy_target_is_left {
-                    self.panel_mut(is_left).reload();
-                }
-                format!(
-                    "{} {} items",
-                    if job.is_move { "Moved" } else { "Copied" },
-                    job.root_count()
-                )
+        let job = task.job_mut();
+        let started = Instant::now();
+        while !job.is_finished() && started.elapsed() < TASK_SLICE {
+            let pace = job.advance();
+            if job.is_finished() {
+                break; // a key pressed by now is meant for the panels
+            }
+            let wait = match pace {
+                Pace::Busy => 0,
+                Pace::Waiting => TASK_WAIT_MS,
             };
-            self.notice = Some((message, NoticeKind::Success));
+            match self.term.read_key_if_ready(wait) {
+                Some(Key::Escape | Key::Enter) => job.cancel(),
+                Some(_) => break, // it may have been a resize
+                None => {}
+            }
+        }
+        if job.is_finished() {
+            self.finish_task();
+        }
+    }
+
+    /// Report how the task ended, and show what it did in both panels: one that
+    /// stopped halfway has done something too.
+    fn finish_task(&mut self) {
+        let Some(task) = self.task.take() else {
+            return;
+        };
+        let (verb, done) = match &task {
+            Task::Copy(job) if job.is_move => ("Move", "Moved"),
+            Task::Copy(_) => ("Copy", "Copied"),
+            Task::Delete(_) => ("Delete", "Deleted"),
+            Task::Extract(_) => ("Extract", "Extracted"),
+        };
+        let (error, was_cancelled, count, name) = match &task {
+            Task::Copy(job) => (
+                &job.error,
+                job.was_cancelled,
+                job.root_count(),
+                job.dest_name(),
+            ),
+            Task::Delete(job) => (
+                &job.error,
+                job.was_cancelled,
+                job.root_count,
+                job.name.clone(),
+            ),
+            Task::Extract(job) => (
+                &job.error,
+                job.was_cancelled,
+                job.root_count,
+                job.dest_name.clone(),
+            ),
+        };
+        self.notice = Some(if let Some(error) = error {
+            (format!("{verb} failed: {error}"), NoticeKind::Error)
+        } else if was_cancelled {
+            (format!("{verb} cancelled"), NoticeKind::Warning)
+        } else {
             // The operation consumed the selection it was started from.
             self.active_mut().marked.clear();
+            let shown_name = fs_util::to_string(&name);
+            let message = match &task {
+                _ if count != 1 => format!("{done} {count} items"),
+                Task::Delete(_) => format!("{done} {shown_name}"),
+                _ => format!("{done} to {shown_name}"),
+            };
+            (message, NoticeKind::Success)
+        });
+        let succeeded = error.is_none() && !was_cancelled;
+        if succeeded && count == 1 && !matches!(task, Task::Delete(_)) {
+            self.other_mut().reload_selecting(&name);
+        } else {
+            self.other_mut().reload();
         }
-        // A job that stopped halfway still leaves the entries it had completed.
-        if (job.error.is_some() || job.was_cancelled)
-            && let Some(is_left) = self.copy_target_is_left
-        {
-            self.panel_mut(is_left).reload();
-        }
-        // A move removed the source entry, so refresh the panel it came from
-        // (harmless on cancel/failure, where the source is left in place).
-        if let Some(is_left) = self.copy_source_is_left {
-            self.panel_mut(is_left).reload();
-        }
-        self.copy_target_is_left = None;
-        self.copy_source_is_left = None;
+        self.active_mut().reload();
     }
+
+    // MARK: - Copy
 
     /// The entries a copy / move / delete applies to: every marked entry in the
     /// active panel, or the one under the cursor when nothing is marked. ".."
@@ -401,12 +446,12 @@ impl App {
                 source: if in_archive {
                     panel.child_inner(&item.name)
                 } else {
-                    paths::join(&panel.path, &item.name)
+                    panel.path.join(&item.name)
                 },
                 is_dir: item.is_dir,
             })
             .collect();
-        self.copy_dialog = Some(CopyDialog::new(items, &dest_dir, mode));
+        self.copy_dialog = Some(CopyDialog::new(items, dest_dir, mode));
     }
 
     /// Open the move dialog for the marked entries (or the one under the
@@ -438,11 +483,11 @@ impl App {
             .iter()
             .map(|item| CopyItem {
                 name: item.name.clone(),
-                source: paths::join(dir, &item.name),
+                source: dir.join(&item.name),
                 is_dir: item.is_dir,
             })
             .collect();
-        self.copy_dialog = Some(CopyDialog::new(items, &dest_dir, CopyMode::Move));
+        self.copy_dialog = Some(CopyDialog::new(items, dest_dir, CopyMode::Move));
     }
 
     fn handle_copy_dialog(&mut self, key: Key) {
@@ -456,12 +501,10 @@ impl App {
             CopyOutcome::Confirm(requests) => {
                 self.copy_dialog = None;
                 match mode {
-                    CopyMode::Extract => self.perform_extract(&requests),
+                    CopyMode::Extract => self.perform_extract(requests),
                     CopyMode::Copy => {
-                        self.copy_target_is_left = Some(!self.active_is_left);
-                        let pairs: Vec<(String, String)> =
-                            requests.into_iter().map(|r| (r.source, r.dest)).collect();
-                        self.copy_job = Some(CopyJob::new(&pairs, false));
+                        let pairs = requests.into_iter().map(|r| (r.source, r.dest)).collect();
+                        self.start(Task::Copy(Box::new(CopyJob::new(pairs, false))));
                     }
                     CopyMode::Move => self.perform_move(&requests),
                 }
@@ -475,8 +518,8 @@ impl App {
     /// progress. All sources live in one directory and all dests in another, so
     /// in practice the whole set goes one way or the other.
     fn perform_move(&mut self, requests: &[CopyRequest]) {
-        let mut pending: Vec<(String, String)> = Vec::new(); // needs the copy job
-        let mut last_name = String::new();
+        let mut pending: Vec<(PathBuf, PathBuf)> = Vec::new(); // needs the copy job
+        let mut last_name = OsString::new();
         for request in requests {
             match fs::rename(&request.source, &request.dest) {
                 Ok(()) => last_name = paths::last_component(&request.dest),
@@ -497,13 +540,12 @@ impl App {
             }
         }
         if !pending.is_empty() {
-            self.copy_target_is_left = Some(!self.active_is_left);
-            self.copy_source_is_left = Some(self.active_is_left);
-            self.copy_job = Some(CopyJob::new(&pending, true));
+            self.start(Task::Copy(Box::new(CopyJob::new(pending, true))));
             return;
         }
         if requests.len() == 1 {
-            self.notice = Some((format!("Moved to {last_name}"), NoticeKind::Success));
+            let name = fs_util::to_string(&last_name);
+            self.notice = Some((format!("Moved to {name}"), NoticeKind::Success));
             self.active_mut().reload();
             self.other_mut().reload_selecting(&last_name);
         } else {
@@ -516,43 +558,18 @@ impl App {
         }
     }
 
-    /// Unarchive the requested archive entries onto the real filesystem, then
-    /// refresh the receiving panel. Stops at the first failure — entries
-    /// extracted before it stay in place.
-    fn perform_extract(&mut self, requests: &[CopyRequest]) {
-        let failure = match &self.active().archive {
-            Some(reader) => requests
-                .iter()
-                .find_map(|r| reader.extract(&r.source, &r.dest, r.is_dir)),
-            None => return,
-        };
-        match failure {
-            Some(error) => {
-                self.notice = Some((format!("Extract failed: {error}"), NoticeKind::Error));
-                self.other_mut().reload();
-            }
-            None => {
-                if requests.len() == 1 {
-                    let name = paths::last_component(&requests[0].dest);
-                    self.notice = Some((format!("Extracted to {name}"), NoticeKind::Success));
-                    self.other_mut().reload_selecting(&name);
-                } else {
-                    self.notice = Some((
-                        format!("Extracted {} items", requests.len()),
-                        NoticeKind::Success,
-                    ));
-                    self.other_mut().reload();
-                }
-                // The operation consumed the selection it was started from.
-                self.active_mut().marked.clear();
-            }
+    /// Unarchive the requested archive entries onto the real filesystem.
+    fn perform_extract(&mut self, requests: Vec<CopyRequest>) {
+        if let Some(reader) = &self.active().archive {
+            let job = ExtractJob::new(Rc::clone(reader), requests);
+            self.start(Task::Extract(Box::new(job)));
         }
     }
 
     // MARK: - Help
 
     fn handle_main_help_dialog(&mut self, key: Key) {
-        if let Some(dialog) = self.main_help_dialog.as_ref()
+        if let Some(dialog) = self.main_help_dialog.as_mut()
             && matches!(dialog.handle(key), HelpOutcome::Close)
         {
             self.main_help_dialog = None;
@@ -572,7 +589,7 @@ impl App {
             return;
         }
         let dir = self.active().path.clone();
-        self.mkdir_dialog = Some(MkdirDialog::new(&dir));
+        self.mkdir_dialog = Some(MkdirDialog::new(dir));
     }
 
     fn handle_mkdir_dialog(&mut self, key: Key) {
@@ -590,11 +607,12 @@ impl App {
         }
     }
 
-    fn create_directory(&mut self, path: &str) {
+    fn create_directory(&mut self, path: &Path) {
         let name = paths::last_component(path);
         match fs::create_dir(path) {
             Ok(()) => {
-                self.notice = Some((format!("Created {name}"), NoticeKind::Success));
+                let shown_name = fs_util::to_string(&name);
+                self.notice = Some((format!("Created {shown_name}"), NoticeKind::Success));
                 self.active_mut().reload_selecting(&name);
             }
             Err(e) => {
@@ -628,7 +646,7 @@ impl App {
         let any_dir = operands.iter().any(|item| item.is_dir);
         let targets = operands
             .iter()
-            .map(|item| (item.name.clone(), paths::join(dir, &item.name)))
+            .map(|item| (item.name.clone(), dir.join(&item.name)))
             .collect();
         self.delete_dialog = Some(DeleteDialog::new(targets, any_dir));
     }
@@ -643,34 +661,9 @@ impl App {
             DeleteOutcome::Cancel => self.delete_dialog = None,
             DeleteOutcome::Confirm(paths) => {
                 self.delete_dialog = None;
-                self.perform_delete(&paths);
+                self.start(Task::Delete(DeleteJob::new(paths)));
             }
         }
-    }
-
-    /// Delete each path, stopping at the first failure — entries removed
-    /// before it stay removed (their marks disappear with them on reload).
-    fn perform_delete(&mut self, paths: &[String]) {
-        let mut failure: Option<String> = None;
-        for path in paths {
-            if let Err(e) = fs_util::remove_item(path) {
-                failure = Some(fs_util::message(&e));
-                break;
-            }
-        }
-        self.notice = Some(match failure {
-            Some(error) => (format!("Delete failed: {error}"), NoticeKind::Error),
-            None if paths.len() == 1 => (
-                format!("Deleted {}", paths::last_component(&paths[0])),
-                NoticeKind::Success,
-            ),
-            None => (
-                format!("Deleted {} items", paths.len()),
-                NoticeKind::Success,
-            ),
-        });
-        // Refresh both panels: the entries may have been visible in either.
-        self.refresh_panels();
     }
 
     // MARK: - File info / rename
@@ -692,10 +685,10 @@ impl App {
         }
         let directory = self.active().path.clone();
         self.info_dialog = Some(InfoDialog::new(
-            &directory,
+            directory,
             &item.name,
             item.is_dir,
-            item.size,
+            item.size.unwrap_or(0),
             item.created,
             item.modified,
             item.perm,
@@ -730,18 +723,18 @@ impl App {
     /// entry. A symlink is changed itself, never the file it points to.
     fn apply_info(
         &mut self,
-        old_path: &str,
-        new_name: &str,
+        old_path: &Path,
+        new_name: &OsStr,
         perm: Option<u32>,
         owner: Option<String>,
         group: Option<String>,
     ) {
         let dir = paths::deleting_last_component(old_path);
         let old_name = paths::last_component(old_path);
-        let mut final_path = old_path.to_string();
+        let mut final_path = old_path.to_path_buf();
 
         if new_name != old_name {
-            final_path = paths::join(&dir, new_name);
+            final_path = dir.join(new_name);
             if let Err(e) = fs_util::move_item(old_path, &final_path) {
                 self.fail_update(&e);
                 self.active_mut().reload();
@@ -761,7 +754,10 @@ impl App {
         // though the rest of the update went through.
         match change_ownership(owner.as_deref(), group.as_deref(), &final_path) {
             Some(failure) => self.notice = Some((failure, NoticeKind::Error)),
-            None => self.notice = Some((format!("Updated {new_name}"), NoticeKind::Success)),
+            None => {
+                let name = fs_util::to_string(new_name);
+                self.notice = Some((format!("Updated {name}"), NoticeKind::Success));
+            }
         }
         self.active_mut().reload_selecting(new_name);
         self.other_mut().reload();
@@ -790,7 +786,7 @@ impl App {
         let owner = system_accounts::current_user().unwrap_or_else(|| "?".to_string());
         let group = system_accounts::current_group().unwrap_or_else(|| "?".to_string());
         let dir = self.active().path.clone();
-        self.make_file_dialog = Some(MakeFileDialog::new(&dir, &owner, &group));
+        self.make_file_dialog = Some(MakeFileDialog::new(dir, &owner, &group));
     }
 
     fn handle_make_file_dialog(&mut self, key: Key) {
@@ -815,7 +811,13 @@ impl App {
 
     /// Create an empty file with the chosen permissions, then apply any owner /
     /// group change and refresh both panels onto the new entry.
-    fn create_file(&mut self, path: &str, perm: u32, owner: Option<String>, group: Option<String>) {
+    fn create_file(
+        &mut self,
+        path: &Path,
+        perm: u32,
+        owner: Option<String>,
+        group: Option<String>,
+    ) {
         let name = paths::last_component(path);
         let created = OpenOptions::new()
             .write(true)
@@ -836,7 +838,10 @@ impl App {
         // that as an error even though the file was created.
         match change_ownership(owner.as_deref(), group.as_deref(), path) {
             Some(failure) => self.notice = Some((failure, NoticeKind::Error)),
-            None => self.notice = Some((format!("Created {name}"), NoticeKind::Success)),
+            None => {
+                let shown_name = fs_util::to_string(&name);
+                self.notice = Some((format!("Created {shown_name}"), NoticeKind::Success));
+            }
         }
         self.active_mut().reload_selecting(&name);
         self.other_mut().reload();
@@ -873,7 +878,7 @@ impl App {
             &self.active().path,
             &item.name,
             item.is_dir && !item.is_symlink,
-            &self.other().path,
+            self.other().path.clone(),
         ));
     }
 
@@ -900,7 +905,7 @@ impl App {
     /// entry. A symlink stores the source's absolute path, so it keeps working
     /// wherever the link lives; a hard link fails with the OS's own message
     /// across filesystems.
-    fn create_link(&mut self, source_path: &str, link_path: &str, kind: LinkKind) {
+    fn create_link(&mut self, source_path: &Path, link_path: &Path, kind: LinkKind) {
         let name = paths::last_component(link_path);
         let result = match kind {
             LinkKind::Symlink => std::os::unix::fs::symlink(source_path, link_path),
@@ -908,7 +913,8 @@ impl App {
         };
         match result {
             Ok(()) => {
-                self.notice = Some((format!("Linked {name}"), NoticeKind::Success));
+                let shown_name = fs_util::to_string(&name);
+                self.notice = Some((format!("Linked {shown_name}"), NoticeKind::Success));
                 self.other_mut().reload_selecting(&name);
             }
             Err(e) => {
@@ -969,7 +975,7 @@ impl App {
                 NoticeKind::Error,
             ));
         }
-        self.editor_dialog = Some(EditorDialog::new(&item.name));
+        self.editor_dialog = Some(EditorDialog::new(item.display_name()));
     }
 
     fn handle_editor_dialog(&mut self, key: Key) {
@@ -1006,8 +1012,8 @@ impl App {
             return;
         };
         let name = paths::last_component(&path);
-        let mut arguments: Vec<String> = editor.args.iter().map(|a| a.to_string()).collect();
-        arguments.push(path);
+        let mut arguments: Vec<&OsStr> = editor.args.iter().map(OsStr::new).collect();
+        arguments.push(path.as_os_str());
         if !self.run_external(&program, &arguments) {
             self.notice = Some((
                 format!("Could not launch {}", editor.command),
@@ -1022,7 +1028,7 @@ impl App {
     /// exits. The TUI is suspended for the duration (and restored afterwards) so
     /// the program drives the screen and keyboard directly. Returns false if the
     /// program could not be launched.
-    fn run_external(&mut self, program: &str, arguments: &[String]) -> bool {
+    fn run_external(&mut self, program: &Path, arguments: &[&OsStr]) -> bool {
         self.term.suspend();
         let launched = executable::run(program, arguments, None);
         self.term.resume();
@@ -1051,10 +1057,38 @@ impl App {
                 }
                 self.settings_dialog = None;
                 self.human_sizes = settings.panels.human_sizes;
-                self.left.set_show_hidden(settings.panels.show_hidden);
-                self.right.set_show_hidden(settings.panels.show_hidden);
+                self.columns = settings.panels.columns;
+                for panel in [&mut self.left, &mut self.right] {
+                    panel.set_show_hidden(settings.panels.show_hidden);
+                    panel.set_sorting(settings.panels.sorting());
+                }
                 self.settings = settings;
                 self.notice = Some(("Settings saved".to_string(), NoticeKind::Success));
+            }
+        }
+    }
+
+    // MARK: - Order
+
+    /// Open the Ctrl+O chooser of the order the active panel lists its entries in,
+    /// for this session.
+    fn start_sort_picker(&mut self) {
+        let current = self.active().sorting().label();
+        self.sort_picker = Some(ListPicker::new("Sort by", Sorting::labels(), Some(current)));
+    }
+
+    fn handle_sort_picker(&mut self, key: Key) {
+        let Some(picker) = self.sort_picker.as_mut() else {
+            return;
+        };
+        match picker.handle(key) {
+            PickerOutcome::Stay => {}
+            PickerOutcome::Cancel => self.sort_picker = None,
+            PickerOutcome::Select(label) => {
+                self.sort_picker = None;
+                if let Some(sorting) = Sorting::from_label(&label) {
+                    self.active_mut().set_sorting(sorting);
+                }
             }
         }
     }
@@ -1100,7 +1134,7 @@ impl App {
     /// collapsed, and a bare `cd` going home. `None` for anything else, which
     /// includes `cd dir && make`: there `cd` is only the start of a command for
     /// the shell.
-    fn cd_target(&self, command: &str) -> Option<String> {
+    fn cd_target(&self, command: &str) -> Option<PathBuf> {
         if has_operators(command) {
             return None;
         }
@@ -1111,30 +1145,24 @@ impl App {
         let Some(arg) = words.get(1) else {
             return Some(paths::home_dir());
         };
-        let mut dir = paths::expanding_tilde(arg);
-        if !dir.starts_with('/') {
-            dir = paths::join(&self.active().path, &dir);
-        }
-        let standardized = paths::standardizing(&dir);
-        Some(if standardized.is_empty() {
-            "/".to_string()
-        } else {
-            standardized
-        })
+        // An absolute target replaces the panel's directory.
+        let dir = self.active().path.join(paths::expanding_tilde(arg));
+        Some(paths::standardizing(dir))
     }
 
     /// Apply a `cd` from the command prompt: point the active panel at `dir`,
     /// stepping out of an archive if it was inside one. A missing or
     /// non-directory target is refused with a notice, like the shell's own error.
-    fn perform_cd(&mut self, dir: &str) {
+    fn perform_cd(&mut self, dir: &Path) {
+        let shown = fs_util::to_string(dir);
         // `is_directory` follows symlinks, so a link to a directory works too.
         if !fs_util::is_directory(dir) {
-            self.notice = Some((format!("cd: no such directory: {dir}"), NoticeKind::Error));
+            self.notice = Some((format!("cd: no such directory: {shown}"), NoticeKind::Error));
             return;
         }
         if let Err(e) = fs::read_dir(dir) {
             self.notice = Some((
-                format!("cd: {dir}: {}", fs_util::message(&e)),
+                format!("cd: {shown}: {}", fs_util::message(&e)),
                 NoticeKind::Error,
             ));
             return;
@@ -1178,11 +1206,7 @@ impl App {
         self.term.suspend();
         self.term.write(&format!("\x1b[1msc$\x1b[0m {command}\n\n"));
         let directory = self.active().path.clone();
-        let launched = executable::run(
-            "/bin/sh",
-            &["-c".to_string(), command.to_string()],
-            Some(&directory),
-        );
+        let launched = executable::run("/bin/sh", &["-c", command], Some(&directory));
         let footer = if launched {
             "\n\x1b[7m Press Enter to return to sc \x1b[0m"
         } else {
@@ -1224,6 +1248,8 @@ impl App {
             self.handle_link_dialog(key);
         } else if self.settings_dialog.is_some() {
             self.handle_settings_dialog(key);
+        } else if self.sort_picker.is_some() {
+            self.handle_sort_picker(key);
         } else if self.main_help_dialog.is_some() {
             self.handle_main_help_dialog(key);
         } else if self.viewer_help_dialog.is_some() {
@@ -1281,6 +1307,7 @@ impl App {
         } else if let Some(d) = &self.link_dialog {
             d.focus == LinkFocus::Name
         } else if self.settings_dialog.is_some()
+            || self.sort_picker.is_some()
             || self.main_help_dialog.is_some()
             || self.viewer_help_dialog.is_some()
         {
@@ -1342,7 +1369,7 @@ impl App {
             // is the other printable character that never reaches the command
             // prompt. It must stay above the Key::Char catch-all.
             Key::Char('*') => self.active_mut().invert_marks(),
-            Key::Function(1) => self.main_help_dialog = Some(MainHelpDialog),
+            Key::Function(1) => self.main_help_dialog = Some(HelpDialog::main()),
             Key::Function(2) => self.start_info_dialog(),
             Key::Function(3) => self.open_viewer(),
             Key::Function(4) => self.start_edit(),
@@ -1354,12 +1381,8 @@ impl App {
             Key::Ctrl('s') => self.start_search(),
             Key::Ctrl('c') => self.start_command_dialog(""),
             Key::Ctrl('h') => self.human_sizes = !self.human_sizes,
-            Key::Ctrl('1') => self.show_perms = !self.show_perms,
-            Key::Ctrl('2') => self.show_owner = !self.show_owner,
-            Key::Ctrl('3') => self.show_group = !self.show_group,
-            Key::Ctrl('4') => self.show_size = !self.show_size,
-            Key::Ctrl('5') => self.show_created = !self.show_created,
-            Key::Ctrl('6') => self.show_modified = !self.show_modified,
+            Key::Ctrl('o') => self.start_sort_picker(),
+            Key::Ctrl(digit @ '1'..='6') => self.columns.toggle(digit as usize - '1' as usize),
             Key::Function(5) => self.start_copy_dialog(),
             Key::Function(6) => self.start_move_dialog(),
             Key::Function(7) => self.start_mkdir_dialog(),
@@ -1381,7 +1404,7 @@ impl App {
         let (rows, cols) = (self.viewer_rows, self.viewer_cols);
         match key {
             Key::Function(10) | Key::Escape => self.viewer = None, // back to the panels
-            Key::Function(1) => self.viewer_help_dialog = Some(ViewerHelpDialog),
+            Key::Function(1) => self.viewer_help_dialog = Some(HelpDialog::viewer()),
             Key::Function(7) => self.start_viewer_search(),
             _ => {
                 let Some(viewer) = self.viewer.as_mut() else {
@@ -1406,7 +1429,7 @@ impl App {
     }
 
     fn handle_viewer_help_dialog(&mut self, key: Key) {
-        if let Some(dialog) = self.viewer_help_dialog.as_ref()
+        if let Some(dialog) = self.viewer_help_dialog.as_mut()
             && matches!(dialog.handle(key), HelpOutcome::Close)
         {
             self.viewer_help_dialog = None;
@@ -1448,10 +1471,12 @@ impl App {
         let Some(viewer) = self.viewer.as_mut() else {
             return;
         };
+        // The viewer leaves out what does not show, so it must not be looked for.
+        let query: String = query.chars().filter_map(text::printable).collect();
         let found = if direction == Direction::Next {
-            viewer.find_forward(query, rows, cols)
+            viewer.find_forward(&query, rows, cols)
         } else {
-            viewer.find_backward(query, rows, cols)
+            viewer.find_backward(&query, rows, cols)
         };
         self.notice = if found {
             None
@@ -1534,13 +1559,13 @@ impl App {
 /// Apply an owner / group change to `path`, resolving names to ids. Returns
 /// `None` on success (or when nothing changed), or a message describing why it
 /// could not be applied.
-fn change_ownership(owner: Option<&str>, group: Option<&str>, path: &str) -> Option<String> {
+fn change_ownership(owner: Option<&str>, group: Option<&str>, path: &Path) -> Option<String> {
     let uid = owner.and_then(system_accounts::uid_for_user);
     let gid = group.and_then(system_accounts::gid_for_group);
     if uid.is_none() && gid.is_none() {
         return None;
     }
-    let c_path = std::ffi::CString::new(path).ok()?;
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
     // -1 leaves that half of the ownership untouched.
     let result = unsafe {
         libc::lchown(
@@ -1670,15 +1695,12 @@ fn create_target(command: &str) -> Option<String> {
 /// or the last component of an absolute or upward-escaping one — that entry may
 /// not be visible in the panel at all, in which case the selection is a no-op
 /// and the cursor stays put.
-fn selectable_name(target: &str) -> String {
+fn selectable_name(target: &str) -> OsString {
     let clean = paths::standardizing(target); // `~` and `./` resolved
-    if !clean.starts_with('/')
-        && let Some(head) = clean.split('/').find(|p| !p.is_empty())
-        && head != ".."
-    {
-        return head.to_string();
+    match clean.components().next() {
+        Some(Component::Normal(first)) => first.to_os_string(),
+        _ => paths::last_component(&clean),
     }
-    paths::last_component(&clean)
 }
 
 #[cfg(test)]

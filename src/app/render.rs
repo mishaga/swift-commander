@@ -10,7 +10,7 @@ use self::dialogs::*;
 use self::panel::{Columns, input_border, render_panel};
 use super::{App, NoticeKind};
 use crate::terminal::move_cursor;
-use crate::utils::{style, text};
+use crate::utils::{fs_util, style, text};
 
 impl App {
     pub(super) fn render(&mut self) {
@@ -56,14 +56,16 @@ impl App {
             if let Some(picker) = dialog.picker.as_mut() {
                 frame += &render_list_picker(picker, rows, cols);
             }
-        } else if let Some(dialog) = self.main_help_dialog.as_ref() {
-            frame += &render_help_box("Help", dialog.entries(), rows, cols);
-        } else if let Some(dialog) = self.viewer_help_dialog.as_ref() {
-            frame += &render_help_box("File viewer help", dialog.entries(), rows, cols);
+        } else if let Some(picker) = self.sort_picker.as_mut() {
+            frame += &render_list_picker(picker, rows, cols);
+        } else if let Some(dialog) = self.main_help_dialog.as_mut() {
+            frame += &render_help_dialog(dialog, rows, cols);
+        } else if let Some(dialog) = self.viewer_help_dialog.as_mut() {
+            frame += &render_help_dialog(dialog, rows, cols);
         } else if let Some(dialog) = self.viewer_search_dialog.as_ref() {
             frame += &render_viewer_search_dialog(dialog, rows, cols);
-        } else if let Some(job) = self.copy_job.as_ref() {
-            frame += &render_copy_progress(job, rows, cols);
+        } else if let Some(task) = self.task.as_ref() {
+            frame += &render_progress(&task.job().progress(), rows, cols);
         }
 
         self.term.present(&frame);
@@ -74,7 +76,10 @@ impl App {
         let panel_height = rows - 1; // rows above the status bar
         let left_width = cols / 2;
         let right_width = cols - left_width;
-        let columns = self.columns();
+        let columns = Columns {
+            shown: self.columns,
+            human_sizes: self.human_sizes,
+        };
         let active_is_left = self.active_is_left;
 
         let (mut left_lines, left_rows) = render_panel(
@@ -134,6 +139,9 @@ impl App {
             let rr = right_lines.get(r).map(String::as_str).unwrap_or("");
             frame.push_str(&move_cursor(panel_top + r, 1));
             frame.push_str(l);
+            // A terminal may disagree about the width of a rare character; this
+            // keeps the harm inside the panel that has it.
+            frame.push_str(&move_cursor(panel_top + r, left_width + 1));
             frame.push_str(rr);
         }
 
@@ -149,7 +157,8 @@ impl App {
         } else {
             match self.active().selected_item() {
                 Some(item) if item.is_symlink => {
-                    format!(" → {}", item.link_target.as_deref().unwrap_or(&item.name))
+                    let target = item.link_target.as_deref().unwrap_or(item.name.as_ref());
+                    format!(" → {}", fs_util::to_string(target))
                 }
                 _ => String::new(),
             }
@@ -169,18 +178,6 @@ impl App {
             text::fit(&content, width),
             style::RESET
         )
-    }
-
-    fn columns(&self) -> Columns {
-        Columns {
-            perms: self.show_perms,
-            owner: self.show_owner,
-            group: self.show_group,
-            size: self.show_size,
-            created: self.show_created,
-            modified: self.show_modified,
-            human_sizes: self.human_sizes,
-        }
     }
 }
 

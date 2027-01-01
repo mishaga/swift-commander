@@ -1,27 +1,29 @@
 //! Filesystem operations the app performs on whole entries (create, copy,
 //! move, remove), with the symlink-aware semantics the UI expects.
 
+use std::ffi::CString;
 use std::fs::{self, DirBuilder, File, FileTimes, Metadata, Permissions};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// True if `path` exists, following symlinks — so a broken link reads as
 /// missing. To find out whether a name is free, use `entry_exists`.
-pub fn exists(path: &str) -> bool {
+pub fn exists(path: impl AsRef<Path>) -> bool {
     fs::metadata(path).is_ok()
 }
 
 /// True if there is an entry at `path`, be it only a broken link. Writing
 /// "over" one of those would create its target somewhere else entirely.
-pub fn entry_exists(path: &str) -> bool {
+pub fn entry_exists(path: impl AsRef<Path>) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
 /// True if `path` is a regular file, following symlinks. Anything else must not
 /// be opened for reading: a pipe blocks until somebody writes to it.
-pub fn is_regular_file(path: &str) -> bool {
+pub fn is_regular_file(path: impl AsRef<Path>) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file())
 }
 
@@ -29,8 +31,8 @@ pub fn is_regular_file(path: &str) -> bool {
 /// different letter case. That is how a case-insensitive filesystem answers for
 /// `README` when it has `readme`. Two hard links that differ only in case also
 /// share an inode, but then the directory really lists the new name.
-pub fn is_same_entry(old: &str, new: &str) -> bool {
-    let (old, new) = (Path::new(old), Path::new(new));
+pub fn is_same_entry(old: impl AsRef<Path>, new: impl AsRef<Path>) -> bool {
+    let (old, new) = (old.as_ref(), new.as_ref());
     let lower = |p: &Path| p.to_string_lossy().to_lowercase();
     if old == new || lower(old) != lower(new) {
         return false;
@@ -47,17 +49,18 @@ pub fn is_same_entry(old: &str, new: &str) -> bool {
 
 /// True if `path` exists and is a directory, following symlinks (a link
 /// pointing at a directory counts).
-pub fn is_directory(path: &str) -> bool {
+pub fn is_directory(path: impl AsRef<Path>) -> bool {
     fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
 }
 
 /// Set the permission bits of `path` — of a symlink itself, not of its target.
 /// Links have bits of their own on macOS only; Linux refuses to change them.
-pub fn set_mode(path: &str, mode: u32) -> io::Result<()> {
+pub fn set_mode(path: impl AsRef<Path>, mode: u32) -> io::Result<()> {
+    let path = path.as_ref();
     if !fs::symlink_metadata(path)?.is_symlink() {
         return fs::set_permissions(path, Permissions::from_mode(mode));
     }
-    let c_path = std::ffi::CString::new(path)?;
+    let c_path = CString::new(path.as_os_str().as_bytes())?;
     // SAFETY: `c_path` is a valid C string for the duration of the call.
     let result = unsafe {
         libc::fchmodat(
@@ -76,7 +79,8 @@ pub fn set_mode(path: &str, mode: u32) -> io::Result<()> {
 
 /// Remove a file, a symlink, or a directory and everything under it. Symlinks
 /// are removed as links — never followed into their target.
-pub fn remove_item(path: &str) -> io::Result<()> {
+pub fn remove_item(path: impl AsRef<Path>) -> io::Result<()> {
+    let path = path.as_ref();
     let meta = fs::symlink_metadata(path)?;
     if meta.is_dir() {
         fs::remove_dir_all(path)
@@ -89,7 +93,8 @@ pub fn remove_item(path: &str) -> io::Result<()> {
 /// cross-filesystem one falls back to a recursive copy followed by removing the
 /// source, so moves out of `/tmp` (a separate volume on some systems) work. If
 /// the copy fails, what there is of it is removed again.
-pub fn move_item(src: &str, dst: &str) -> io::Result<()> {
+pub fn move_item(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> io::Result<()> {
+    let (src, dst) = (src.as_ref(), dst.as_ref());
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
@@ -168,11 +173,12 @@ pub fn stamp(copy: &File, original: &Metadata) {
 
 /// True if `path` is a regular file (or a link to one) with an execute bit the
 /// current process can use — the test used when resolving an editor on `PATH`.
-pub fn is_executable_file(path: &str) -> bool {
-    if !fs::metadata(path).map(|m| m.is_file()).unwrap_or(false) {
+pub fn is_executable_file(path: impl AsRef<Path>) -> bool {
+    let path = path.as_ref();
+    if !is_regular_file(path) {
         return false;
     }
-    let Ok(c) = std::ffi::CString::new(path) else {
+    let Ok(c) = CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
     unsafe { libc::access(c.as_ptr(), libc::X_OK) == 0 }
@@ -193,7 +199,7 @@ pub fn message(error: &io::Error) -> String {
 /// `/tmp` is shared on Linux, hence two precautions: nobody else may look inside,
 /// and a directory that is already there is never used, whoever made it — the
 /// next name is tried instead.
-pub fn create_temp_dir(prefix: &str) -> io::Result<String> {
+pub fn create_temp_dir(prefix: &str) -> io::Result<PathBuf> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let base = std::env::temp_dir();
     fs::create_dir_all(&base)?;
@@ -201,17 +207,17 @@ pub fn create_temp_dir(prefix: &str) -> io::Result<String> {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = base.join(format!("{prefix}{}-{id}", std::process::id()));
         match create_private_dir(&path) {
-            Ok(()) => return Ok(to_string(&path)),
+            Ok(()) => return Ok(path),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
     }
 }
 
-/// The string form of a path, for the few places a `Path` has to re-enter the
-/// app's string-based world.
-pub fn to_string(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
+/// A path or a file name as text, to be shown: bytes that are not UTF-8 are
+/// replaced, so the result may name nothing that exists.
+pub fn to_string(path: impl AsRef<Path>) -> String {
+    path.as_ref().to_string_lossy().into_owned()
 }
 
 #[cfg(test)]

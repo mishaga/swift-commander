@@ -5,13 +5,15 @@
 //! `[ Create ]`. Rendering lives in `app`; this type owns the state and
 //! keyboard behaviour.
 
+use std::ffi::OsString;
+use std::path::PathBuf;
+
 use super::list_picker::ListPicker;
 use super::text_field::TextField;
 use crate::components::file_name;
 use crate::components::owner_group_selector::OwnerGroupSelector;
 use crate::components::permissions_editor::PermissionsEditor;
 use crate::terminal::Key;
-use crate::utils::paths;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MakeFileFocus {
@@ -41,7 +43,7 @@ pub enum MakeFileOutcome {
     Cancel,
     /// `owner` / `group` are `Some` only when changed from the defaults.
     Confirm {
-        path: String,
+        path: PathBuf,
         perm: u32,
         owner: Option<String>,
         group: Option<String>,
@@ -52,7 +54,7 @@ pub enum MakeFileOutcome {
 pub const DEFAULT_PERM: u32 = 0o644;
 
 pub struct MakeFileDialog {
-    pub parent_dir: String,
+    pub parent_dir: PathBuf,
     pub field: TextField,
     pub perms: PermissionsEditor,
     pub owner_group: OwnerGroupSelector,
@@ -61,9 +63,9 @@ pub struct MakeFileDialog {
 }
 
 impl MakeFileDialog {
-    pub fn new(parent_dir: &str, owner: &str, group: &str) -> MakeFileDialog {
+    pub fn new(parent_dir: impl Into<PathBuf>, owner: &str, group: &str) -> MakeFileDialog {
         MakeFileDialog {
-            parent_dir: parent_dir.to_string(),
+            parent_dir: parent_dir.into(),
             field: TextField::new(""),
             perms: PermissionsEditor::new(DEFAULT_PERM),
             owner_group: OwnerGroupSelector::new(owner, group),
@@ -72,8 +74,8 @@ impl MakeFileDialog {
         }
     }
 
-    pub fn name(&self) -> String {
-        self.field.text()
+    pub fn name(&self) -> OsString {
+        self.field.name()
     }
 
     /// `Some` while a user / group chooser is open on top of this dialog.
@@ -171,7 +173,7 @@ impl MakeFileDialog {
             return MakeFileOutcome::Stay;
         }
         MakeFileOutcome::Confirm {
-            path: paths::join(&self.parent_dir, &name),
+            path: self.parent_dir.join(&name),
             perm: self.perms.perm,
             owner: self.owner_group.changed_owner(),
             group: self.owner_group.changed_group(),

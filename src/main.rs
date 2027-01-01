@@ -9,6 +9,7 @@ mod file_item;
 mod file_viewer;
 mod panel;
 mod settings;
+mod sorting;
 mod terminal;
 #[cfg(test)]
 mod test_support;

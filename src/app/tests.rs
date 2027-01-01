@@ -50,12 +50,13 @@ fn selectable_name_is_what_the_panel_would_list() {
 fn ownership_change_is_applied_or_explained() {
     let dir = TempDir::new();
     let file = dir.file("a", "");
+    let file = Path::new(&file);
     let group = system_accounts::current_group();
-    assert_eq!(change_ownership(None, None, &file), None);
-    assert_eq!(change_ownership(Some("sc-no-such-user"), None, &file), None);
-    assert_eq!(change_ownership(None, group.as_deref(), &file), None);
+    assert_eq!(change_ownership(None, None, file), None);
+    assert_eq!(change_ownership(Some("sc-no-such-user"), None, file), None);
+    assert_eq!(change_ownership(None, group.as_deref(), file), None);
     assert_eq!(
-        change_ownership(None, group.as_deref(), &dir.join("none")).as_deref(),
+        change_ownership(None, group.as_deref(), Path::new(&dir.join("none"))).as_deref(),
         Some("Owner/group not changed: No such file or directory")
     );
 }
@@ -80,8 +81,10 @@ fn handlers_ignore_keys_when_their_dialog_is_closed() {
     app.handle_search(Key::Enter);
     app.start_viewer_search();
     app.perform_viewer_search(Direction::Next, "x");
-    app.perform_extract(&[]);
-    app.finish_copy();
+    app.perform_extract(Vec::new());
+    app.handle_sort_picker(Key::Enter);
+    app.work();
+    app.finish_task();
     assert!(app.notice.is_none() && app.viewer_search_dialog.is_none());
     assert_eq!(app.render_viewer(24, 80), "");
 }
@@ -162,7 +165,10 @@ fn paste_goes_only_where_text_is_typed() {
     app.mkdir_dialog = Some(dialog);
     app.paste("a\r\nb\n");
     let dialog = app.mkdir_dialog.as_mut().unwrap();
-    assert_eq!((dialog.name().as_str(), &dialog.error), ("a b", &None));
+    assert_eq!(
+        (dialog.name().to_str(), &dialog.error),
+        (Some("a b"), &None)
+    );
     dialog.focus = MkdirFocus::Create;
     assert_eq!(app.paste_target(), PasteTarget::Nothing);
 }

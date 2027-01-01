@@ -1,7 +1,9 @@
 //! What the command line asks for.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
 
 use crate::utils::{fs_util, paths};
 
@@ -18,7 +20,7 @@ Options:
 
 #[derive(PartialEq, Eq, Debug)]
 pub enum Request {
-    Run { directory: Option<String> },
+    Run { directory: Option<OsString> },
     Help,
     Version,
 }
@@ -26,21 +28,18 @@ pub enum Request {
 /// Read the arguments that follow the program's name. What comes after `--` is
 /// never an option, so a directory may be called `-v`.
 pub fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Request, String> {
-    let mut directory: Option<String> = None;
+    let mut directory: Option<OsString> = None;
     let mut options_ended = false;
     for argument in arguments {
-        let argument = argument
-            .into_string()
-            .map_err(|raw| format!("not valid UTF-8: {}", raw.to_string_lossy()))?;
-        if !options_ended && argument.starts_with('-') {
-            match argument.as_str() {
-                "--" => options_ended = true,
-                "-h" | "--help" => return Ok(Request::Help),
-                "-v" | "--version" => return Ok(Request::Version),
-                _ => return Err(format!("unknown option: {argument}")),
+        if !options_ended && argument.as_bytes().starts_with(b"-") {
+            match argument.to_str() {
+                Some("--") => options_ended = true,
+                Some("-h" | "--help") => return Ok(Request::Help),
+                Some("-v" | "--version") => return Ok(Request::Version),
+                _ => return Err(format!("unknown option: {}", argument.display())),
             }
         } else if directory.is_some() {
-            return Err(format!("unexpected argument: {argument}"));
+            return Err(format!("unexpected argument: {}", argument.display()));
         } else {
             directory = Some(argument);
         }
@@ -50,19 +49,13 @@ pub fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Request, Strin
 
 /// The absolute path of a `directory` given on the command line, or why it
 /// cannot be opened.
-pub fn resolve(directory: &str) -> Result<String, String> {
-    let current = std::env::current_dir()
-        .map(|path| fs_util::to_string(&path))
-        .unwrap_or_else(|_| "/".to_string());
-    let absolute = if directory.starts_with('/') {
-        directory.to_string()
-    } else {
-        paths::join(&current, directory)
-    };
-    let path = paths::standardizing(&absolute);
+pub fn resolve(directory: &OsStr) -> Result<PathBuf, String> {
+    let current = std::env::current_dir().unwrap_or_else(|_| "/".into());
+    // An absolute directory replaces the current one.
+    let path = paths::standardizing(current.join(directory));
     match fs::read_dir(&path) {
         Ok(_) => Ok(path),
-        Err(e) => Err(format!("{directory}: {}", fs_util::message(&e))),
+        Err(e) => Err(format!("{}: {}", directory.display(), fs_util::message(&e))),
     }
 }
 

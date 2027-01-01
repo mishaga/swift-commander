@@ -179,3 +179,36 @@ fn cyrillic_names_in_a_zip_are_shown_and_extracted() {
     sc.press_all(&[TAB, DOWN, F5, ENTER]);
     sc.expect_status("Extracted to привет.txt", GREEN);
 }
+
+#[test]
+fn compressed_file_is_entered_and_extracted() {
+    let world = World::new(&[]);
+    world.dir.file("left/note.txt", "data");
+    world.tool("gzip", &["note.txt"]);
+    let mut sc = world.start_two_panels();
+    sc.select("note.txt.gz");
+    sc.press_all(&[ENTER, DOWN]);
+    sc.expect_selected("?"); // its size is not known
+    sc.press(F3);
+    sc.expect("1  data");
+    sc.press_all(&[ESC, F5, ENTER]);
+    sc.expect_status("Extracted to note.txt", GREEN);
+    assert_eq!(world.read("right/note.txt"), "data");
+}
+
+#[test]
+fn extraction_shows_progress_and_can_be_cancelled() {
+    let world = World::new(&["x.gz"]);
+    // Gives a little and then takes forever.
+    world.program("gzip", "echo data; sleep 1000");
+    let mut sc = world.start_two_panels();
+    sc.select("x.gz");
+    sc.press_all(&[ENTER, DOWN, F5, ENTER]);
+    sc.expect("Extracting");
+    sc.expect("5 B");
+    sc.press(ESC);
+    sc.expect_status("Extract cancelled", YELLOW);
+    assert!(!world.exists("right/x"));
+    let left = std::fs::read_dir(world.dir.join("tmp")).unwrap().count();
+    assert_eq!(left, 0);
+}

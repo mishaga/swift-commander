@@ -39,6 +39,12 @@ fn creating_in_a_vanished_directory_fails() {
     std::fs::remove_dir(world.dir.join("left")).unwrap();
     sc.press_all(&[F7, "d", ENTER]);
     sc.expect_status("Create failed: No such file or directory", RED);
+    sc.expect_gone("/left ");
+    sc.expect("right"); // it is in the nearest directory still there
+
+    let world = World::new(&[]);
+    let mut sc = world.start();
+    std::fs::remove_dir(world.dir.join("left")).unwrap();
     sc.press(&ctrl('t'));
     sc.press_all(&["f", ENTER]);
     sc.expect_status("Create failed: No such file or directory", RED);
@@ -244,4 +250,35 @@ fn letter_case_is_changed_by_renaming_and_moving() {
         let names: Vec<_> = listed.map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names, [name]);
     }
+}
+
+/// macOS filesystems do not allow such names.
+#[cfg(target_os = "linux")]
+#[test]
+fn name_that_is_not_utf8_is_copied_renamed_and_deleted() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    let world = World::new(&[]);
+    let (left, right) = (world.dir.join("left"), world.dir.join("right"));
+    let name = |bytes: &[u8]| OsStr::from_bytes(bytes).to_os_string();
+    let source = Path::new(&left).join(name(b"x\xef\xf0"));
+    std::fs::write(&source, "data").unwrap();
+    let mut sc = world.start_two_panels();
+    sc.press(DOWN);
+    sc.press_all(&[F5, ENTER]);
+    sc.expect_status("Copied to x", GREEN);
+    let copy = Path::new(&right).join(name(b"x\xef\xf0"));
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), "data");
+    sc.press(F3);
+    sc.expect("1  data");
+    sc.press_all(&[ESC, F2, "2"]);
+    sc.press_all(&[TAB; 5]);
+    sc.press(ENTER);
+    sc.expect_status("Updated x", GREEN);
+    let renamed = Path::new(&left).join(name(b"x\xef\xf02"));
+    assert!(renamed.exists() && !source.exists());
+    sc.press_all(&[F8, ENTER]);
+    sc.expect_status("Deleted x", GREEN);
+    assert!(!renamed.exists());
 }

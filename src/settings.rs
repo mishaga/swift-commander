@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::sorting::{SortKey, Sorting};
 use crate::utils::fs_util;
 
 const APP_NAME: &str = env!("CARGO_PKG_NAME");
@@ -32,6 +33,65 @@ pub struct PanelSettings {
     pub show_hidden: bool,
     /// Whether sizes start out human-readable; Ctrl+H flips it for the session.
     pub human_sizes: bool,
+    /// The order the panels start out in; Ctrl+O picks another for the session.
+    pub sort_by: SortKey,
+    pub sort_reversed: bool,
+    pub columns: ColumnSettings,
+}
+
+/// The optional columns shown at the start; Ctrl+1 … Ctrl+6 flip them for the
+/// session.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ColumnSettings {
+    pub permissions: bool,
+    pub owner: bool,
+    pub group: bool,
+    pub size: bool,
+    pub created: bool,
+    pub modified: bool,
+}
+
+impl ColumnSettings {
+    /// The switch of each column and its title, in the order they are shown in.
+    pub fn switches(&mut self) -> [(&'static str, &mut bool); 6] {
+        [
+            ("Permission", &mut self.permissions),
+            ("Owner", &mut self.owner),
+            ("Group", &mut self.group),
+            ("Size", &mut self.size),
+            ("Created", &mut self.created),
+            ("Modified", &mut self.modified),
+        ]
+    }
+
+    pub fn toggle(&mut self, index: usize) {
+        if let Some((_, shown)) = self.switches().into_iter().nth(index) {
+            *shown = !*shown;
+        }
+    }
+}
+
+impl Default for ColumnSettings {
+    fn default() -> ColumnSettings {
+        ColumnSettings {
+            permissions: true,
+            owner: true,
+            group: true,
+            size: true,
+            created: false,
+            modified: false,
+        }
+    }
+}
+
+impl PanelSettings {
+    pub fn sorting(&self) -> Sorting {
+        Sorting {
+            key: self.sort_by,
+            reversed: self.sort_reversed,
+        }
+    }
 }
 
 impl Default for PanelSettings {
@@ -39,6 +99,9 @@ impl Default for PanelSettings {
         PanelSettings {
             show_hidden: true,
             human_sizes: true,
+            sort_by: SortKey::default(),
+            sort_reversed: false,
+            columns: ColumnSettings::default(),
         }
     }
 }

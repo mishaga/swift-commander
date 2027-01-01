@@ -6,10 +6,12 @@
 //! and the radio row alike. Rendering lives in `app`; this type owns the state
 //! and keyboard behaviour.
 
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+
 use super::text_field::TextField;
 use crate::components::file_name;
 use crate::terminal::Key;
-use crate::utils::paths;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LinkKind {
@@ -58,20 +60,20 @@ pub enum LinkOutcome {
     /// Create a link at `link_path` pointing to (symlink) or sharing the inode
     /// of (hard link) `source_path`.
     Confirm {
-        source_path: String,
-        link_path: String,
+        source_path: PathBuf,
+        link_path: PathBuf,
         kind: LinkKind,
     },
 }
 
 pub struct LinkDialog {
     /// Absolute path of the entry being linked to.
-    pub source_path: String,
-    pub source_name: String,
+    pub source_path: PathBuf,
+    pub source_name: OsString,
     /// Whether the source is a real directory (not a symlink to one): those
     /// cannot be hard-linked, which is reported before touching the disk.
     pub source_is_dir: bool,
-    pub dest_dir: String,
+    pub dest_dir: PathBuf,
     pub field: TextField,
     pub kind: LinkKind,
     pub focus: LinkFocus,
@@ -79,12 +81,18 @@ pub struct LinkDialog {
 }
 
 impl LinkDialog {
-    pub fn new(source_dir: &str, source_name: &str, source_is_dir: bool, dest_dir: &str) -> Self {
+    pub fn new(
+        source_dir: impl AsRef<Path>,
+        source_name: impl AsRef<OsStr>,
+        source_is_dir: bool,
+        dest_dir: impl Into<PathBuf>,
+    ) -> Self {
+        let source_name = source_name.as_ref();
         LinkDialog {
-            source_path: paths::join(source_dir, source_name),
-            source_name: source_name.to_string(),
+            source_path: source_dir.as_ref().join(source_name),
+            source_name: source_name.to_os_string(),
             source_is_dir,
-            dest_dir: dest_dir.to_string(),
+            dest_dir: dest_dir.into(),
             field: TextField::new(source_name),
             kind: LinkKind::Symlink,
             focus: LinkFocus::Name,
@@ -139,7 +147,7 @@ impl LinkDialog {
     }
 
     fn confirm(&mut self) -> LinkOutcome {
-        let name = self.field.text();
+        let name = self.field.name();
         if let Some(problem) = file_name::validation_error(&name, &self.dest_dir) {
             self.error = Some(problem);
             self.focus = LinkFocus::Name;
@@ -152,7 +160,7 @@ impl LinkDialog {
         }
         LinkOutcome::Confirm {
             source_path: self.source_path.clone(),
-            link_path: paths::join(&self.dest_dir, &name),
+            link_path: self.dest_dir.join(&name),
             kind: self.kind,
         }
     }

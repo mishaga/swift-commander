@@ -16,6 +16,7 @@ fn editor_label_names_known_unset_and_unknown_editors() {
 #[test]
 fn chooser_sets_and_unsets_the_editor() {
     let mut d = dialog("");
+    d.focus = SettingsFocus::Editor;
     d.handle(Key::Enter);
     d.handle(Key::Down);
     d.handle(Key::Enter);
@@ -44,6 +45,8 @@ fn checkboxes_flip_and_save_hands_them_over() {
         SettingsFocus::ShowHidden,
         SettingsFocus::HumanSizes,
         SettingsFocus::WrapLines,
+        SettingsFocus::Column(0),
+        SettingsFocus::Column(5),
     ] {
         d.focus = focus;
         assert!(matches!(d.handle(Key::Char(' ')), SettingsOutcome::Stay));
@@ -52,6 +55,8 @@ fn checkboxes_flip_and_save_hands_them_over() {
     let SettingsOutcome::Save(saved) = d.handle(Key::Enter) else {
         panic!("not saved");
     };
+    let columns = saved.panels.columns;
+    assert!(!columns.permissions && columns.owner && columns.modified);
     assert!(!saved.panels.show_hidden && !saved.panels.human_sizes && saved.viewer.wrap_lines);
 }
 
@@ -60,10 +65,17 @@ fn focus_moves_by_rows_and_between_the_buttons() {
     use SettingsFocus::*;
     let mut d = dialog("");
     for (key, expected) in [
-        (Key::Up, Editor),
-        (Key::Left, Editor),
+        (Key::Up, SortBy),
+        (Key::Left, SortBy),
+        (Key::Down, Editor),
         (Key::Down, ShowHidden),
         (Key::Down, HumanSizes),
+        (Key::Down, Column(0)),
+        (Key::Down, Column(1)),
+        (Key::Down, Column(2)),
+        (Key::Down, Column(3)),
+        (Key::Down, Column(4)),
+        (Key::Down, Column(5)),
         (Key::Down, WrapLines),
         (Key::Down, Save),
         (Key::Down, Save),
@@ -71,19 +83,29 @@ fn focus_moves_by_rows_and_between_the_buttons() {
         (Key::Down, Cancel),
         (Key::Right, Save),
         (Key::Up, WrapLines),
-        (Key::Up, HumanSizes),
-        (Key::Up, ShowHidden),
-        (Key::Up, Editor),
-        (Key::Tab, ShowHidden),
-        (Key::Tab, HumanSizes),
-        (Key::Tab, WrapLines),
+        (Key::Up, Column(5)),
+        (Key::Down, WrapLines),
         (Key::Tab, Cancel),
         (Key::Tab, Save),
+        (Key::Tab, SortBy),
         (Key::Tab, Editor),
+        (Key::Up, SortBy),
     ] {
         assert!(matches!(d.handle(key), SettingsOutcome::Stay));
         assert!(d.focus == expected, "{key:?}");
     }
     d.focus = Cancel;
     assert!(matches!(d.handle(Key::Enter), SettingsOutcome::Cancel));
+}
+
+#[test]
+fn order_is_picked_from_a_list() {
+    let mut d = dialog("vim");
+    d.focus = SettingsFocus::SortBy;
+    d.handle(Key::Enter);
+    d.handle(Key::End);
+    d.handle(Key::Enter);
+    assert!(d.picker.is_none());
+    assert_eq!(d.settings.panels.sorting().label(), "Created, oldest first");
+    assert_eq!(d.settings.editor.default_editor, "vim");
 }

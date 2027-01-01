@@ -50,3 +50,41 @@ fn render_is_exactly_as_wide_as_asked() {
     assert!(field.render(4, true).contains(style::REVERSE));
     assert!(!field.render(4, false).contains(style::REVERSE));
 }
+
+#[test]
+fn bytes_that_are_not_utf8_are_kept() {
+    let name = OsStr::from_bytes(b"a\xef\xf0.txt");
+    let mut field = TextField::new(name);
+    assert_eq!(field.name(), name);
+    assert_eq!(field.text(), "a\u{FFFD}\u{FFFD}.txt");
+    press(&mut field, &[Key::Home, Key::Right, Key::Char('b')]);
+    assert_eq!(field.name(), OsStr::from_bytes(b"ab\xef\xf0.txt"));
+}
+
+#[test]
+fn wide_characters_and_marks_keep_the_width() {
+    let text = "中文и\u{306}字";
+    for width in 1..12 {
+        for steps in 0..5 {
+            let mut field = TextField::new(text);
+            press(&mut field, &vec![Key::Left; steps]);
+            let strip = field.render(width, true);
+            assert_eq!(text::width(&visible(&strip)), width, "{width} {steps}");
+            if width > 1 {
+                assert!(strip.contains(style::REVERSE), "{width} {steps}");
+            }
+        }
+    }
+}
+
+#[test]
+fn caret_passes_a_letter_with_its_marks() {
+    let mut field = TextField::new("aи\u{306}");
+    press(&mut field, &[Key::Left, Key::Char('b')]);
+    assert_eq!(field.text(), "abи\u{306}");
+    press(&mut field, &[Key::Right, Key::Char('c')]);
+    assert_eq!(field.text(), "abи\u{306}c");
+    // Erasing takes them one by one.
+    press(&mut field, &[Key::Left, Key::Backspace]);
+    assert_eq!(field.text(), "abиc");
+}

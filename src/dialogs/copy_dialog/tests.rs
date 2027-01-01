@@ -5,8 +5,8 @@ fn dialog(names: &[&str], dest: &str) -> CopyDialog {
     let items = names
         .iter()
         .map(|name| CopyItem {
-            name: name.to_string(),
-            source: format!("/src/{name}"),
+            name: name.into(),
+            source: format!("/src/{name}").into(),
             is_dir: false,
         })
         .collect();
@@ -23,8 +23,8 @@ fn single_entry_can_be_renamed_on_the_way() {
         panic!("not confirmed");
     };
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].source, "/src/a");
-    assert_eq!(requests[0].dest, dir.join("a2"));
+    assert_eq!(requests[0].source, PathBuf::from("/src/a"));
+    assert_eq!(requests[0].dest, PathBuf::from(dir.join("a2")));
 }
 
 #[test]
@@ -48,7 +48,7 @@ fn marked_set_keeps_its_names() {
         panic!("not confirmed");
     };
     let dests: Vec<_> = requests.into_iter().map(|r| r.dest).collect();
-    assert_eq!(dests, [dir.join("a"), dir.join("b")]);
+    assert_eq!(dests, [dir.join("a"), dir.join("b")].map(PathBuf::from));
 }
 
 #[test]

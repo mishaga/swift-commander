@@ -1,14 +1,14 @@
 use super::*;
 
 fn dialog() -> DeleteDialog {
-    let targets = ["a", "b"].map(|n| (n.to_string(), format!("/x/{n}")));
+    let targets = ["a", "b"].map(|n| (n.into(), format!("/x/{n}").into()));
     DeleteDialog::new(targets.to_vec(), false)
 }
 
 #[test]
 fn enter_confirms_every_target() {
     assert!(
-        matches!(dialog().handle(Key::Enter), DeleteOutcome::Confirm(paths) if paths == ["/x/a", "/x/b"])
+        matches!(dialog().handle(Key::Enter), DeleteOutcome::Confirm(paths) if paths == ["/x/a", "/x/b"].map(PathBuf::from))
     );
 }
 

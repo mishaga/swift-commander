@@ -74,18 +74,27 @@ The binaries are ad-hoc signed, not notarized with an Apple Developer ID.
   - **created** / **modified** — timestamps (hidden by default)
   - **filename**
 - A `..` entry for stepping up one directory (the current `.` is hidden).
-- Archives browse like directories: press `Enter` on a `.zip`, on the tar family
-  (`.tar`, `.tar.gz` / `.tgz`, `.tar.bz2` / `.tbz2`, `.tar.xz` / `.txz`,
-  `.tar.zst`, …), or on a `.rar` / `.7z`, and the panel steps inside it. `F3`
+- Archives browse like directories: press `Enter` on a `.zip` (or `.jar`, `.war`,
+  `.ear`), on the tar family (`.tar`, `.tar.gz` / `.tgz`, `.tar.bz2` / `.tbz2`,
+  `.tar.xz` / `.txz`, `.tar.zst`, …), on a `.rar`, `.7z`, `.deb`, `.rpm`, `.cab`,
+  `.cpio`, `.ar` or `.xar`, and the panel steps inside it. A single compressed file
+  (`.gz`, `.bz2`, `.xz`, `.zst`, `.lz4`, `.lz`, `.lzma`, `.Z`) opens as an archive
+  with one file in it, whose size is not known until it is unpacked. `F3`
   views a file within, `F5` extracts an entry to the other panel, and `..` at the
   archive root steps back out. Archives are read-only.
   Reading is delegated to system tools rather than to a bundled decompressor:
-  `unzip` for ZIP and `tar` for everything else. `.rar` and `.7z` need a
+  `unzip` for ZIP, `tar` for most others, and `gzip`, `xz` and so on for a single
+  compressed file. `.rar`, `.7z` and the rest outside the tar family need a
   libarchive-backed `tar` — which is what macOS ships; on Linux install
-  `bsdtar` (Debian/Ubuntu: `libarchive-tools`). Password-protected files are
-  refused. When no tool can read a format,
+  `bsdtar` (Debian/Ubuntu: `libarchive-tools`). It also reads the Russian names in
+  old ZIP files made on Windows (CP866). Password-protected files are refused. When no tool can read a format,
   `Enter` says so in the status bar instead of doing nothing.
-- Directories are listed before files; both groups are sorted by name.
+- Directories are listed before files. Both are sorted by name, or, after `Ctrl+O`,
+  by extension, size or date, in either direction; each panel has its own order.
+- Copying, moving to another disk, deleting and extracting show their progress when
+  they take long, and `Esc` cancels them.
+- A panel whose directory is deleted moves to the nearest one above it.
+- File names may be in any script, and need not even be valid UTF-8.
 - Multi-selection: `Space` (or `Insert`, or `Shift+↓`) marks the entry under
   the cursor — shown in yellow — and steps down, so holding it sweeps a range;
   `Shift+↑` marks while stepping up; `*` inverts the marks (so with nothing
@@ -130,6 +139,7 @@ sc --version
 | `Ctrl+R`            | Refresh / reload both panels                  |
 | `Ctrl+C`            | Open an empty command prompt (see below)      |
 | `Ctrl+H`            | Toggle human-readable file sizes              |
+| `Ctrl+O`            | Choose the order of the entries               |
 | `Ctrl+1` … `Ctrl+6` | Toggle Perm/Owner/Group/Size/Created/Modified |
 | `Ctrl+T`            | Create a file (name, mode, owner)             |
 | `Ctrl+L`            | Symlink / hard link into the other panel      |
@@ -206,11 +216,15 @@ instead.
 `F9` opens the settings dialog. `Tab` or `↑` / `↓` move between the rows,
 `Space` or `Enter` changes the focused one, and nothing applies until `Save`.
 
+- **Sort columns by** — the order both panels start in; `Ctrl+O` picks another for one
+  panel and the current session.
 - **Default editor** — what `F4` opens files in. With `Not set`, `F4` asks each
   time; it also asks when the chosen editor is not installed.
 - **Show hidden files and directories** — entries whose name starts with a dot.
 - **Human-readable file sizes** — `Ctrl+H` still flips this, for the current
   session only.
+- **Show the column …** — the columns shown at the start; `Ctrl+1` … `Ctrl+6` still
+  flip them for the session.
 - **Wrap long lines in the file viewer** — how files open; `W` still flips it for
   the file being viewed.
 
@@ -222,6 +236,16 @@ is created by the first `Save`; these are the defaults:
 [panels]
 show_hidden = true
 human_sizes = true
+sort_by = "name"
+sort_reversed = false
+
+[panels.columns]
+permissions = true
+owner = true
+group = true
+size = true
+created = false
+modified = false
 
 [editor]
 default_editor = ""
@@ -230,6 +254,8 @@ default_editor = ""
 wrap_lines = false
 ```
 
+`sort_by` is `name`, `extension`, `size`, `modified` or `created`. Names go from A to
+Z, sizes and dates from the largest and the newest, unless `sort_reversed` is set.
 `default_editor` is the editor's command: `vim`, `nano`, `nvim`, `micro`,
 `emacs`, `hx`, `mcedit`, `vi`, `joe` or `kak`. Keys left out keep their defaults.
 If the file cannot be read or parsed, `sc` says so in the status bar and starts

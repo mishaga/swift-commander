@@ -14,7 +14,7 @@ fn exists_and_is_directory_follow_symlinks() {
     assert!(exists(&file) && !is_directory(&file));
     assert!(exists(&to_dir) && is_directory(&to_dir));
     assert!(!exists(&broken) && !is_directory(&broken));
-    assert!(entry_exists(&broken) && !entry_exists(&dir.join("none")));
+    assert!(entry_exists(&broken) && !entry_exists(dir.join("none")));
     assert!(is_regular_file(&file) && !is_regular_file(&to_dir));
 }
 
@@ -25,9 +25,9 @@ fn remove_item_removes_files_and_trees() {
     dir.file("tree/deep/file", "");
 
     remove_item(&file).unwrap();
-    remove_item(&dir.join("tree")).unwrap();
+    remove_item(dir.join("tree")).unwrap();
 
-    assert!(!exists(&file) && !exists(&dir.join("tree")));
+    assert!(!exists(&file) && !exists(dir.join("tree")));
     assert!(remove_item(&file).is_err());
 }
 
@@ -102,7 +102,7 @@ fn same_entry_is_one_listed_under_another_case() {
     assert_eq!(is_same_entry(&old, &new), entry_exists(&new));
     assert!(!is_same_entry(&old, &old));
     fs::hard_link(&old, dir.join("other")).unwrap();
-    assert!(!is_same_entry(&old, &dir.join("other")));
+    assert!(!is_same_entry(&old, dir.join("other")));
     if !entry_exists(&new) {
         fs::hard_link(&old, &new).unwrap();
         assert!(!is_same_entry(&old, &new)); // two entries, one inode
@@ -121,7 +121,7 @@ fn mode_of_a_link_is_not_the_mode_of_its_target() {
     assert_eq!(mode(&file), 0o600);
     set_mode(&file, 0o640).unwrap();
     assert_eq!(mode(&file), 0o640);
-    assert!(set_mode(&dir.join("none"), 0o600).is_err());
+    assert!(set_mode(dir.join("none"), 0o600).is_err());
 }
 
 #[test]
@@ -131,8 +131,8 @@ fn only_regular_files_with_an_execute_bit_are_executable() {
     assert!(!is_executable_file(&file));
     dir.chmod("tool", 0o755);
     assert!(is_executable_file(&file));
-    assert!(!is_executable_file(&dir.path()));
-    assert!(!is_executable_file(&dir.join("none")));
+    assert!(!is_executable_file(dir.path()));
+    assert!(!is_executable_file(dir.join("none")));
 }
 
 #[test]
@@ -147,18 +147,18 @@ fn temp_dirs_are_private_and_never_shared() {
     let create = || create_temp_dir("sc-x-").unwrap();
     let first = create();
     // Whoever made a directory under one of the next names, it is passed over.
-    let (stem, id) = first.rsplit_once('-').unwrap();
+    let (stem, id) = first.to_str().unwrap().rsplit_once('-').unwrap();
     let id: usize = id.parse().unwrap();
-    let taken = format!("{stem}-{}", id + 1);
+    let taken = PathBuf::from(format!("{stem}-{}", id + 1));
     fs::create_dir_all(&taken).unwrap();
 
     let threads: Vec<_> = (0..8).map(|_| std::thread::spawn(create)).collect();
-    let mut made: Vec<String> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    let mut made: Vec<PathBuf> = threads.into_iter().map(|t| t.join().unwrap()).collect();
     made.push(first);
     for path in &made {
         assert_ne!(*path, taken);
         let mode = fs::metadata(path).unwrap().mode();
-        assert_eq!(mode & 0o777, 0o700, "{path}");
+        assert_eq!(mode & 0o777, 0o700, "{path:?}");
         fs::remove_dir(path).unwrap(); // fails if two of them are the same
     }
     fs::remove_dir(taken).unwrap();
@@ -166,5 +166,7 @@ fn temp_dirs_are_private_and_never_shared() {
 
 #[test]
 fn to_string_converts_a_path() {
-    assert_eq!(to_string(Path::new("/a/b")), "/a/b");
+    assert_eq!(to_string("/a/b"), "/a/b");
+    let broken = std::ffi::OsStr::from_bytes(b"\xef.txt");
+    assert_eq!(to_string(broken), "\u{FFFD}.txt");
 }

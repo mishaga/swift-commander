@@ -2,6 +2,9 @@
 
 use std::fs::File;
 use std::io::{self, Read};
+use std::path::Path;
+
+use crate::utils::text;
 
 /// Sequential byte source for the viewer: a file on disk (read in chunks, never
 /// fully loaded) or an in-memory blob (e.g. a file extracted from an archive).
@@ -20,7 +23,7 @@ pub struct FileByteSource {
 }
 
 impl FileByteSource {
-    pub fn new(path: &str) -> io::Result<FileByteSource> {
+    pub fn new(path: impl AsRef<Path>) -> io::Result<FileByteSource> {
         let handle = File::open(path)?;
         let size = handle.metadata().map(|m| m.len()).unwrap_or(0);
         Ok(FileByteSource { size, handle })
@@ -73,7 +76,7 @@ impl ByteSource for DataByteSource {
 }
 
 /// A located search hit: which line, and the `char` range of the matched text
-/// within it. Offsets count characters, so they map to display columns.
+/// within it. Offsets count characters, not columns.
 #[derive(Clone, Copy)]
 pub struct Match {
     pub line: usize,
@@ -109,6 +112,87 @@ pub struct Position {
     pub percent: u64,
 }
 
+/// A decoded, sanitised line.
+struct Line {
+    text: String,
+    /// Columns it takes, and its number of characters.
+    width: usize,
+    length: usize,
+    /// Whether each character takes exactly one column, which spares walking
+    /// through the line to find a place in it.
+    is_plain: bool,
+}
+
+impl Line {
+    fn new(text: String) -> Line {
+        let (mut width, mut length, mut is_plain) = (0, 0, true);
+        for ch in text.chars() {
+            let columns = text::char_width(ch);
+            width += columns;
+            length += 1;
+            is_plain &= columns == 1;
+        }
+        Line {
+            text,
+            width,
+            length,
+            is_plain,
+        }
+    }
+
+    /// Where each of its rows starts, in characters, when it wraps at `width`
+    /// columns. An empty line still takes a row.
+    fn row_starts(&self, width: usize) -> Vec<usize> {
+        if self.is_plain {
+            return (0..self.length.max(1)).step_by(width).collect();
+        }
+        let mut starts = vec![0];
+        let mut used = 0;
+        for (i, ch) in self.text.chars().enumerate() {
+            let columns = text::char_width(ch);
+            if used + columns > width && used > 0 {
+                starts.push(i);
+                used = 0;
+            }
+            used += columns;
+        }
+        starts
+    }
+
+    fn rows(&self, width: usize) -> usize {
+        if self.is_plain {
+            self.length.div_ceil(width).max(1)
+        } else {
+            self.row_starts(width).len()
+        }
+    }
+
+    /// The columns in front of the character at `index`.
+    fn column_of(&self, index: usize) -> usize {
+        if self.is_plain {
+            return index.min(self.length);
+        }
+        self.text.chars().take(index).map(text::char_width).sum()
+    }
+
+    /// The first character past the leftmost `columns`, together with how many
+    /// columns of a wide character cut in half are left before it.
+    fn past_column(&self, columns: usize) -> (usize, usize) {
+        if self.is_plain {
+            return (columns.min(self.length), 0);
+        }
+        let mut used = 0;
+        for (i, ch) in self.text.chars().enumerate() {
+            // The marks of the last letter left out go with it.
+            if used >= columns && text::char_width(ch) > 0 {
+                return (i, used - columns);
+            }
+            used += text::char_width(ch);
+        }
+        (self.length, used.saturating_sub(columns))
+    }
+}
+
 const CHUNK_SIZE: usize = 256 * 1024;
 
 /// Lines are read and decoded on demand from a `ByteSource`, so opening a huge
@@ -127,7 +211,7 @@ pub struct FileViewer {
     /// `wrap_lines` picks the initial state). When off, each
     /// line takes one row and the overflow is reached with ← / →.
     pub wrap: bool,
-    /// Horizontal scroll offset in `char`s, used only with wrapping off.
+    /// Horizontal scroll offset in columns, used only with wrapping off.
     pub left: usize,
 
     /// The most recent search hit, so the viewer can highlight the matched text.
@@ -139,12 +223,12 @@ pub struct FileViewer {
 
     source: Box<dyn ByteSource>,
 
-    cache: Vec<String>, // decoded, sanitised lines scanned so far
-    starts: Vec<u64>,   // byte offset where each cached line starts
-    carry: Vec<u8>,     // bytes of the line currently being read
-    line_start: u64,    // byte offset where `carry` began
-    pos: u64,           // absolute offset of the next byte to read
-    finished: bool,     // whole source consumed
+    cache: Vec<Line>, // lines scanned so far
+    starts: Vec<u64>, // byte offset where each cached line starts
+    carry: Vec<u8>,   // bytes of the line currently being read
+    line_start: u64,  // byte offset where `carry` began
+    pos: u64,         // absolute offset of the next byte to read
+    finished: bool,   // whole source consumed
 }
 
 impl FileViewer {
@@ -183,13 +267,12 @@ impl FileViewer {
     }
 
     /// Screen rows the line at `index` takes at `width`: one unless wrapping
-    /// is on, then one per `width` characters (an empty line still takes one).
+    /// is on.
     fn rows_for(&self, index: usize, width: usize) -> usize {
         if !self.wrap {
             return 1;
         }
-        let len = self.cache.get(index).map_or(0, |l| l.chars().count());
-        len.div_ceil(width).max(1)
+        self.cache.get(index).map_or(1, |line| line.rows(width))
     }
 
     /// The `(line, row)` positions that fill a `viewport` of screen rows from
@@ -199,14 +282,12 @@ impl FileViewer {
         let mut out = Vec::with_capacity(viewport);
         let (mut line, mut row) = (self.top, self.top_row);
         while out.len() < viewport && line < self.cache.len() {
-            out.push((line, row));
-            if row + 1 < self.rows_for(line, width) {
-                row += 1;
-            } else {
-                line += 1;
-                row = 0;
-            }
+            let rows = self.rows_for(line, width).max(row + 1);
+            out.extend((row..rows).map(|row| (line, row)));
+            line += 1;
+            row = 0;
         }
+        out.truncate(viewport);
         out
     }
 
@@ -265,7 +346,7 @@ impl FileViewer {
             Ok(s) => s.to_string(),
             Err(_) => bytes.iter().map(|&b| b as char).collect(),
         };
-        self.cache.push(sanitize(&text));
+        self.cache.push(Line::new(sanitize(&text)));
         self.starts.push(start);
     }
 
@@ -296,32 +377,45 @@ impl FileViewer {
     /// come back when the file ends first. Call `prepare` first.
     pub fn rows(&self, viewport: usize, cols: usize) -> Vec<Row> {
         let width = self.text_width(cols);
-        self.layout(viewport, width)
-            .into_iter()
-            .map(|(line, row)| {
-                let chars: Vec<char> = self.cache[line].chars().collect();
-                // The `char` range of the line this row shows.
-                let (from, to) = if self.wrap {
-                    (row * width, ((row + 1) * width).min(chars.len()))
+        let layout = self.layout(viewport, width);
+        let mut rows = Vec::with_capacity(layout.len());
+        for of_line in layout.chunk_by(|a, b| a.0 == b.0) {
+            let index = of_line[0].0;
+            let line = &self.cache[index];
+            let chars: Vec<char> = line.text.chars().collect();
+            let starts = if self.wrap {
+                line.row_starts(width)
+            } else {
+                Vec::new()
+            };
+            for &(_, row) in of_line {
+                // The `char` range of the line this row shows, and the blanks in
+                // front of it, for the half of a wide character that is seen.
+                let (from, to, blanks) = if self.wrap {
+                    let end = starts.get(row + 1).copied().unwrap_or(chars.len());
+                    (starts[row], end, 0)
                 } else {
-                    (self.left, chars.len())
+                    let (from, blanks) = line.past_column(self.left);
+                    (from, chars.len(), blanks)
                 };
-                let text = chars.get(from..to).unwrap_or(&[]).iter().collect();
+                let mut text = text::spaces(blanks);
+                text.extend(&chars[from..to]);
                 let hit = self
                     .match_hit
-                    .filter(|hit| hit.line == line)
+                    .filter(|hit| hit.line == index)
                     .and_then(|hit| {
                         let lo = hit.start.max(from);
                         let hi = (hit.start + hit.length).min(to);
-                        (lo < hi).then(|| (lo - from, hi - lo))
+                        (lo < hi).then(|| (blanks + lo - from, hi - lo))
                     });
-                Row {
-                    number: (row == 0).then_some(line + 1),
+                rows.push(Row {
+                    number: (row == 0).then_some(index + 1),
                     text,
                     hit,
-                }
-            })
-            .collect()
+                });
+            }
+        }
+        rows
     }
 
     // MARK: - Navigation
@@ -379,14 +473,14 @@ impl FileViewer {
         self.top_row = 0;
     }
 
-    /// One character to the left (wrapping off only).
+    /// One column to the left (wrapping off only).
     pub fn scroll_left(&mut self) {
         if !self.wrap {
             self.left = self.left.saturating_sub(1);
         }
     }
 
-    /// One character to the right (wrapping off only), but no further than
+    /// One column to the right (wrapping off only), but no further than
     /// brings the end of the longest visible line on screen — scrolling into
     /// blank space would look like the file had ended. Never scrolls back
     /// (a search may already have revealed a hit beyond that limit).
@@ -397,7 +491,7 @@ impl FileViewer {
         let width = self.text_width(cols);
         let longest = (self.top..self.top + viewport)
             .filter_map(|i| self.cache.get(i))
-            .map(|l| l.chars().count())
+            .map(|line| line.width)
             .max()
             .unwrap_or(0);
         let limit = longest.saturating_sub(width);
@@ -426,7 +520,10 @@ impl FileViewer {
             let Some(text) = self.cache.get(line) else {
                 return false; // EOF, no match
             };
-            if let Some(start) = occurrences(query, text).into_iter().find(|&s| s >= from) {
+            if let Some(start) = occurrences(query, &text.text)
+                .into_iter()
+                .find(|&s| s >= from)
+            {
                 self.show_hit(query, line, start, viewport, cols);
                 return true;
             }
@@ -449,7 +546,7 @@ impl FileViewer {
             None => (self.top, 0),
         };
         for line in (0..=last).rev() {
-            let text = self.cache.get(line).map_or("", String::as_str);
+            let text = self.cache.get(line).map_or("", |line| &line.text);
             let found = occurrences(query, text)
                 .into_iter()
                 .rfind(|&start| line < last || start < before);
@@ -487,11 +584,19 @@ impl FileViewer {
         self.top = hit.line;
         self.top_row = 0;
         self.match_hit = Some(hit);
+        let Some(line) = self.cache.get(line) else {
+            return;
+        };
         if self.wrap {
-            let row = hit.start / width;
+            let starts = line.row_starts(width);
+            let row = starts.partition_point(|&start| start <= hit.start) - 1;
             self.top_row = row.saturating_sub(viewport.saturating_sub(1));
-        } else if hit.start < self.left || hit.start + hit.length > self.left + width {
-            self.left = hit.start.saturating_sub(width / 2);
+            return;
+        }
+        let first = line.column_of(hit.start);
+        let end = line.column_of(hit.start + hit.length);
+        if first < self.left || end > self.left + width {
+            self.left = first.saturating_sub(width / 2);
         }
     }
 
@@ -539,7 +644,8 @@ fn occurrences(query: &str, line: &str) -> Vec<usize> {
 }
 
 /// Make a line safe to print: expand tabs and replace control characters so they
-/// cannot corrupt the terminal layout.
+/// cannot corrupt the terminal layout. Characters that do not show are left out, as
+/// `text::fit` would do it later: the offsets of a hit must still be right then.
 fn sanitize(line: &str) -> String {
     let trimmed = line.strip_suffix('\r').unwrap_or(line); // handle CRLF
     let mut out = String::with_capacity(trimmed.len());
@@ -550,7 +656,7 @@ fn sanitize(line: &str) -> String {
             // C1 controls too: Latin-1 text may hold 0x9B, which means `ESC [`.
             out.push('.');
         } else {
-            out.push(ch);
+            out.extend(text::printable(ch));
         }
     }
     out

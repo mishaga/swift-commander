@@ -90,6 +90,9 @@ fn commands_cannot_run_in_a_vanished_directory() {
     sc.command("touch x");
     sc.expect_status("Could not run command", RED);
 
+    let world = World::new(&[]);
+    let mut sc = world.start();
+    std::fs::remove_dir(world.dir.join("left")).unwrap();
     sc.type_text("ls");
     let from = sc.screen.raw.len();
     sc.send(ENTER);
@@ -225,6 +228,7 @@ fn cd_into_an_unreadable_directory_is_refused() {
     let mut sc = world.start();
     sc.command("cd closed");
     sc.expect_status("/closed: Permission denied", RED);
+    world.dir.chmod("left/closed", 0o700);
 }
 
 #[test]

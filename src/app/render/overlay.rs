@@ -18,8 +18,15 @@ pub(super) fn error_line(error: Option<&str>, inner_w: usize) -> String {
     }
 }
 
+/// Width of a dialog: `margin` columns narrower than the screen, within `min` and
+/// `max`, but never wider than the screen itself.
+pub(super) fn dialog_width(cols: usize, margin: usize, min: usize, max: usize) -> usize {
+    cols.saturating_sub(margin).clamp(min, max).min(cols)
+}
+
 /// Draw a titled, centred box whose `body` lines are already exactly
 /// `width - 2` visible columns wide (they may contain styling escapes).
+/// On a screen too low for them all, only those around the focused one are shown.
 pub(super) fn box_overlay(
     title: &str,
     body: &[String],
@@ -28,13 +35,21 @@ pub(super) fn box_overlay(
     cols: usize,
 ) -> String {
     let inner_w = width.saturating_sub(2);
+    let visible = body.len().min(rows.saturating_sub(2));
+    let focused = body
+        .iter()
+        .position(|line| line.contains(style::REVERSE))
+        .unwrap_or(0);
+    let first = scrolled_to(0, focused, body.len(), visible);
+    let body = &body[first..first + visible];
     let box_h = body.len() + 2;
     let top = rows.saturating_sub(box_h) / 2 + 1;
     let left = cols.saturating_sub(width) / 2 + 1;
 
-    let mut out = style::RESET.to_string();
+    // Bold before the move: a reset followed by a move to the corner is how a
+    // frame starts, by which the end-to-end tests tell one from the next.
+    let mut out = format!("{}{}", style::RESET, style::BOLD);
     out.push_str(&move_cursor(top, left));
-    out.push_str(style::BOLD);
     out.push('┌');
     out.push_str(&title_dashes(title, inner_w));
     out.push('┐');
@@ -71,8 +86,14 @@ fn title_dashes(title: &str, inner_w: usize) -> String {
 /// for none). Result is exactly `inner_w` visible columns.
 pub(super) fn button_row(labels: &[&str], focused: i32, inner_w: usize) -> String {
     const GAP: usize = 4;
+    let gaps = labels.len().saturating_sub(1);
     let plain_w: usize = labels.iter().map(|l| text::width(l) + 4).sum(); // "[ " + label + " ]"
-    let total_w = plain_w + GAP * labels.len().saturating_sub(1);
+    // The buttons move closer together where there is little room.
+    let gap = inner_w
+        .saturating_sub(plain_w)
+        .checked_div(gaps)
+        .map_or(0, |room| room.min(GAP));
+    let total_w = plain_w + gap * gaps;
     let left_pad = inner_w.saturating_sub(total_w) / 2;
     let right_pad = inner_w.saturating_sub(left_pad + total_w);
     let rendered: Vec<String> = labels
@@ -90,7 +111,7 @@ pub(super) fn button_row(labels: &[&str], focused: i32, inner_w: usize) -> Strin
     format!(
         "{}{}{}",
         text::spaces(left_pad),
-        rendered.join(&text::spaces(GAP)),
+        rendered.join(&text::spaces(gap)),
         text::spaces(right_pad)
     )
 }
