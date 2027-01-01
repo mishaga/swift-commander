@@ -1,0 +1,170 @@
+//! The command prompt and external editors.
+
+use crate::grid::{GREEN, RED, YELLOW};
+use crate::keys::*;
+use crate::session::Session;
+use crate::world::{COLS, ROWS, World};
+
+const PROMPT: &str = "Press Enter to return to sc";
+
+#[test]
+fn prompt_opens_by_typing_and_closes_with_escape() {
+    let world = World::new(&[]);
+    let mut sc = world.start();
+    sc.press("l");
+    sc.expect_left("Command: l");
+    sc.press(ESC);
+    sc.expect_gone("Command:");
+    sc.press(&ctrl('c'));
+    sc.expect_left("Command:");
+    sc.press(ENTER); // nothing to run
+    sc.expect_gone("Command:");
+}
+
+#[test]
+fn command_gets_the_terminal_and_its_input() {
+    let world = World::new(&[]);
+    let mut sc = world.start();
+    sc.type_text("read x; echo \"got <$x>\"; echo $x > made");
+    let from = sc.screen.raw.len();
+    sc.send(ENTER);
+    sc.wait_for_output(from, "sc$");
+    sc.send("hello\n");
+    sc.wait_for_output(from, "got <hello>");
+    sc.wait_for_output(from, PROMPT);
+    sc.press("\n");
+    sc.expect_left("made");
+    assert_eq!(world.read("left/made"), "hello\n");
+}
+
+#[test]
+fn touch_and_mkdir_run_in_place() {
+    let world = World::new(&["z"]);
+    let mut sc = world.start();
+    sc.command("touch 'my file'");
+    sc.expect_status("Created my file", GREEN);
+    sc.expect_selected("my");
+    sc.command("mkdir -p deep/er");
+    sc.expect_status("Created deep/er", GREEN);
+    sc.expect_selected("deep");
+    sc.command("mkdir deep");
+    sc.expect_status(": File exists", RED);
+    sc.command("touch x; exit 3");
+    sc.expect_status("Command failed (exit 3)", RED);
+}
+
+#[test]
+fn cd_moves_the_panel() {
+    let world = World::new(&["sub/"]);
+    let mut sc = world.start();
+    for (command, title) in [
+        ("cd sub", "/left/sub "),
+        ("cd ..", "/left "),
+        ("cd", "/home "),
+        ("cd ~/../right", "/right "),
+    ] {
+        sc.command(command);
+        sc.expect_left(title);
+    }
+    sc.command("cd nowhere");
+    sc.expect_status("cd: no such directory: ", RED);
+}
+
+#[test]
+fn bare_cd_works_without_a_home_variable() {
+    let world = World::new(&[]);
+    let mut command = world.command();
+    command.env_remove("HOME");
+    let mut sc = Session::start(command, ROWS, COLS);
+    sc.command("cd");
+    sc.expect_gone("/left ─┐┌");
+    assert!(!sc.screen.shown.half(true).contains("/left "));
+}
+
+#[test]
+fn commands_cannot_run_in_a_vanished_directory() {
+    let world = World::new(&[]);
+    let mut sc = world.start();
+    std::fs::remove_dir(world.dir.join("left")).unwrap();
+    sc.command("touch x");
+    sc.expect_status("Could not run command", RED);
+
+    sc.type_text("ls");
+    let from = sc.screen.raw.len();
+    sc.send(ENTER);
+    sc.wait_for_output(from, "Could not run command — press Enter");
+    sc.press("\n");
+    sc.expect_status("Could not run command", RED);
+}
+
+#[test]
+fn chosen_editor_opens_the_file() {
+    let world = World::new(&["text"]);
+    world.program("nano", "printf edited > \"$1\"; touch beside");
+    let mut sc = world.start();
+    sc.select("text");
+    sc.press(F4);
+    sc.expect("Open in editor:");
+    sc.press_all(&[DOWN, TAB]);
+    assert!(sc.screen.shown.style_of("nano").underline);
+    sc.press_all(&[RIGHT, ENTER]);
+    sc.expect_left("beside");
+    sc.expect_selected("text");
+    assert_eq!(world.read("left/text"), "edited");
+    sc.press_all(&[F4, ESC]);
+    sc.expect_gone("Open in editor:");
+}
+
+#[test]
+fn default_editor_opens_without_asking() {
+    let world = World::new(&["text"]);
+    world.config("[editor]\ndefault_editor = \"emacs\"\n");
+    world.program("emacs", "echo \"$1\" > \"$2\"");
+    let mut sc = world.start();
+    sc.select("text");
+    sc.press(F4);
+    assert_eq!(world.read("left/text"), "-nw\n");
+    sc.expect_gone("Open in editor:");
+}
+
+#[test]
+fn unavailable_editors_are_reported() {
+    for (editor, problem) in [
+        ("kak", "kak: editor not found"),
+        ("ed", "ed: unknown editor"),
+    ] {
+        let world = World::new(&["text"]);
+        world.config(&format!("[editor]\ndefault_editor = \"{editor}\"\n"));
+        // An interpreter that does not exist makes the program unstartable.
+        world.dir.file("bin/joe", "#!/no/such/interpreter\n");
+        world.dir.chmod("bin/joe", 0o755);
+        let mut sc = world.start();
+        sc.select("text");
+        sc.press(F4);
+        sc.expect_status(problem, RED);
+        sc.expect("Open in editor:"); // pick another one
+        for _ in 0..9 {
+            sc.press(DOWN);
+        }
+        sc.press(ENTER);
+        sc.expect_status("kak: editor not found", RED);
+
+        sc.press(F4);
+        for _ in 0..8 {
+            sc.press(DOWN);
+        }
+        sc.press(ENTER);
+        sc.expect_status("Could not launch joe", RED);
+    }
+}
+
+#[test]
+fn directories_are_not_edited() {
+    let world = World::new(&["dir/"]);
+    let mut sc = world.start();
+    sc.press(F4); // on ".."
+    sc.expect_gone("Open in editor:");
+    sc.select("dir");
+    sc.press(F4);
+    sc.expect_status("Could not open dir in file editor", YELLOW);
+}

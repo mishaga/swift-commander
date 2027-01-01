@@ -89,3 +89,6 @@ impl TextField {
         out
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -150,3 +150,6 @@ impl SettingsDialog {
         ));
     }
 }
+
+#[cfg(test)]
+mod tests;

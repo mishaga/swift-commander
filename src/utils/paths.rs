@@ -222,3 +222,6 @@ fn strip_private_prefix(path: &str) -> String {
         path.to_string()
     }
 }
+
+#[cfg(test)]
+mod tests;

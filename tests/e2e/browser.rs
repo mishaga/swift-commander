@@ -1,0 +1,174 @@
+//! Moving around, marking, searching, and what the panels show.
+
+use crate::grid::{BLUE, GREEN, PURPLE, RED, YELLOW};
+use crate::keys::*;
+use crate::world::World;
+
+#[test]
+fn cursor_moves_and_pages() {
+    let names: Vec<String> = (10..80).map(|i| format!("f{i}")).collect();
+    let world = World::new(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut sc = world.start();
+    for (key, name) in [
+        (DOWN, "f10"),
+        (DOWN, "f11"),
+        (UP, "f10"),
+        (PAGE_DOWN, "f46"), // 36 rows fit
+        (PAGE_DOWN, "f79"),
+        (PAGE_UP, "f43"),
+        (END, "f79"),
+        (HOME, ".."),
+    ] {
+        sc.press(key);
+        sc.expect_selected(name);
+    }
+}
+
+#[test]
+fn tab_switches_the_active_panel() {
+    let world = World::new(&["a", "b"]);
+    let mut sc = world.start();
+    sc.press(DOWN);
+    sc.press(TAB);
+    sc.expect_selected("..");
+    sc.press_all(&[DOWN, DOWN]);
+    sc.expect_selected("b");
+    assert!(sc.screen.shown.half(true).entry_style("a").underline);
+    sc.press(TAB);
+    sc.expect_selected("a");
+}
+
+#[test]
+fn directories_are_entered_and_left() {
+    let world = World::new(&["sub/inner", "z"]);
+    let mut sc = world.start();
+    sc.select("sub");
+    sc.press(ENTER);
+    sc.expect_left("/left/sub ");
+    sc.expect_left("inner");
+    sc.press(BACKSPACE);
+    sc.expect_selected("sub");
+}
+
+#[test]
+fn entries_are_coloured_by_kind() {
+    let world = World::new(&["archive.zip", "plain", "run", "target"]);
+    world.dir.chmod("left/run", 0o755);
+    world.dir.symlink("target", "left/good");
+    world.dir.symlink("nowhere", "left/broken");
+    let mut sc = world.start();
+    for (name, colour) in [
+        ("archive.zip", PURPLE),
+        ("broken", RED),
+        ("good", BLUE),
+        ("plain", 0),
+        ("run", GREEN),
+    ] {
+        assert_eq!(sc.screen.shown.entry_style(name).colour, colour, "{name}");
+    }
+    sc.select("good");
+    assert!(sc.screen.shown.status().contains("→ target"));
+}
+
+#[test]
+fn columns_are_toggled() {
+    let world = World::new(&["a"]);
+    world.dir.file("left/big", vec![0u8; 4096]);
+    let mut sc = world.start();
+    for (digit, column, shown) in [
+        ('1', "Permission", true),
+        ('2', "Owner", true),
+        ('3', "Group", true),
+        ('4', "Size", true),
+        ('5', "Created", false),
+        ('6', "Modified", false),
+    ] {
+        for expected in [!shown, shown] {
+            sc.press(&ctrl(digit));
+            assert_eq!(sc.screen.shown.contains(column), expected, "{column}");
+        }
+    }
+    sc.expect("4.0K");
+    sc.press(&ctrl('h'));
+    sc.expect("4096");
+}
+
+#[test]
+fn marks_are_shown_and_limit_single_entry_commands() {
+    let world = World::new(&["a1", "b1", "c1"]);
+    let mut sc = world.start();
+    sc.press_all(&[DOWN, " ", INSERT]);
+    sc.expect_selected("c1");
+    for (name, colour) in [("a1", YELLOW), ("b1", YELLOW), ("c1", 0)] {
+        assert_eq!(sc.screen.shown.entry_style(name).colour, colour, "{name}");
+    }
+    for (key, name) in [(F2, "F2"), (F3, "F3"), (F4, "F4"), (&ctrl('l'), "Ctrl+L")] {
+        sc.press(key);
+        let message = format!("{name} works on one entry only, 2 are selected");
+        sc.expect_status(&message, YELLOW);
+    }
+    sc.press("*");
+    assert_eq!(sc.screen.shown.entry_style("a1").colour, 0);
+    assert_eq!(sc.screen.shown.entry_style("c1").colour, YELLOW);
+    sc.press_all(&[SHIFT_UP, SHIFT_DOWN]);
+    assert_eq!(sc.screen.shown.entry_style("b1").colour, YELLOW);
+    assert_eq!(sc.screen.shown.entry_style("c1").colour, 0);
+}
+
+#[test]
+fn incremental_search_jumps_to_a_prefix() {
+    let world = World::new(&["alpha", "beta", "bravo"]);
+    let mut sc = world.start();
+    sc.press(&ctrl('s'));
+    sc.expect_left("Search:");
+    sc.type_text("br");
+    sc.expect_selected("bravo");
+    sc.press("x");
+    assert_eq!(sc.screen.shown.style_of("Search:").colour, RED);
+    sc.press(F12); // not an editing key
+    sc.press_all(&[BACKSPACE, BACKSPACE, BACKSPACE]);
+    assert_eq!(sc.screen.shown.style_of("Search:").colour, 0);
+    sc.press(ESC);
+    sc.expect_gone("Search:");
+
+    // Moving through the list ends the search and acts at once.
+    sc.press(&ctrl('s'));
+    sc.press_all(&["a", DOWN]);
+    sc.expect_gone("Search:");
+    sc.expect_selected("beta");
+
+    sc.press(TAB);
+    sc.press(&ctrl('s'));
+    sc.expect_right("Search:");
+}
+
+#[test]
+fn refresh_picks_up_outside_changes() {
+    let world = World::new(&["a"]);
+    let mut sc = world.start();
+    world.dir.file("left/newcomer", "");
+    sc.press(&ctrl('r'));
+    sc.expect_left("newcomer");
+    sc.expect_right("newcomer");
+}
+
+#[test]
+fn help_opens_and_closes() {
+    let world = World::new(&[]);
+    let mut sc = world.start();
+    sc.press(F1);
+    sc.expect("Switch panel");
+    sc.press(DOWN);
+    sc.expect("Switch panel");
+    sc.press(ENTER);
+    sc.expect_gone("Switch panel");
+}
+
+#[test]
+fn unbound_keys_do_nothing() {
+    let world = World::new(&["a"]);
+    let mut sc = world.start();
+    let before = sc.screen.shown.text();
+    sc.press_all(&[F12, LEFT, RIGHT, "\x1b[99~"]);
+    assert_eq!(sc.screen.shown.text(), before);
+}

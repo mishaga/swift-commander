@@ -525,3 +525,6 @@ fn sanitize(line: &str) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests;

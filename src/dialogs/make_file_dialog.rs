@@ -178,3 +178,6 @@ impl MakeFileDialog {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -38,3 +38,6 @@ pub fn compact(time: Option<SystemTime>) -> String {
         tm.tm_min
     )
 }
+
+#[cfg(test)]
+mod tests;

@@ -68,3 +68,6 @@ impl PermissionsEditor {
         out
     }
 }
+
+#[cfg(test)]
+mod tests;

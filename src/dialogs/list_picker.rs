@@ -68,3 +68,6 @@ impl ListPicker {
         PickerOutcome::Stay
     }
 }
+
+#[cfg(test)]
+mod tests;

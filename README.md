@@ -1,7 +1,7 @@
 # Swift Commander (sc)
 
 A small two-panel terminal file manager (à la Norton Commander), written in Rust.
-Runs on **macOS** and **Linux**.
+Runs on **macOS** (15 Sequoia or later) and **Linux**.
 
 ![sc with two panels](docs/screenshot.png)
 
@@ -244,6 +244,12 @@ The release profile already enables LTO and strips symbols.
 
 The app must be run in an interactive terminal (it puts the terminal into raw
 mode and uses the alternate screen buffer, restoring everything on exit).
+
+## Tests
+
+```sh
+cargo test   # needs zip, unzip and tar
+```
 
 ## Build a static Linux binary
 

@@ -165,3 +165,6 @@ impl LinkDialog {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

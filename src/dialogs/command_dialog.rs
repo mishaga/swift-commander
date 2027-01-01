@@ -44,3 +44,6 @@ impl CommandDialog {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

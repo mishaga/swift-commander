@@ -101,3 +101,6 @@ impl ViewerSearchDialog {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

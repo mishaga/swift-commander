@@ -111,3 +111,6 @@ impl OwnerGroupSelector {
         true
     }
 }
+
+#[cfg(test)]
+mod tests;
