@@ -3,7 +3,6 @@
 //! extracted before that, or before a cancel, stay in place.
 
 use std::ffi::OsString;
-use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::vec;
@@ -77,16 +76,13 @@ impl ExtractJob {
             };
             let extracted = result?;
             self.written_bytes = self.done_bytes + extraction.written();
-            match fs::rename(&extracted, &*dest) {
+            match fs_util::rename_new_unlocked(&extracted, dest) {
                 Ok(()) => self.entry_done(),
                 Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
                     // Not a move: the original goes with its directory.
                     self.carrying = Some(CopyJob::new(vec![(extracted, dest.clone())], false));
                 }
-                Err(_) => {
-                    let name = fs_util::to_string(paths::last_component(dest));
-                    return Err(format!("cannot write {name}"));
-                }
+                Err(e) => return Err(format!("cannot write {}", fs_util::explain(dest, &e))),
             }
             return Ok(Pace::Busy);
         }

@@ -86,7 +86,7 @@ fn failed_copy_and_move_are_reported() {
     sc.select("a");
     std::fs::remove_dir(world.dir.join("right")).unwrap();
     sc.press_all(&[F6, ENTER]);
-    sc.expect_status("Move failed: No such file or directory", RED);
+    sc.expect_status("Move failed: a: No such file or directory", RED);
 }
 
 #[test]

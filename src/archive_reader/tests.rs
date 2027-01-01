@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::rc::Rc;
 
 use super::*;
@@ -88,11 +89,11 @@ fn check_sample(dir: &TempDir, path: &str) {
     );
     assert_eq!(
         extract(&reader, "a.txt", out.join("no/dir"), false).as_deref(),
-        Some("cannot write dir")
+        Some("cannot write dir: No such file or directory")
     );
     assert_eq!(
         extract(&reader, "no such", out.join("no/dir"), true).as_deref(),
-        Some("cannot write dir")
+        Some("cannot write dir: No such file or directory")
     );
     assert!(reader.path.starts_with(dir.path()));
 }
@@ -333,7 +334,7 @@ fn member_called_like_an_option_runs_nothing() {
         assert_eq!(extract(&reader, &name, &dest, false), None);
         assert_eq!(fs::read_to_string(dest).unwrap(), "data");
     }
-    assert!(!fs_util::exists(&marker) && !fs_util::exists("pwned"));
+    assert!(!fs_util::entry_exists(&marker) && !fs_util::entry_exists("pwned"));
 }
 
 #[test]
@@ -349,7 +350,7 @@ fn password_is_not_waited_for() {
         extract(&reader, "a", &dest, false).as_deref(),
         Some(problem)
     );
-    assert!(!fs_util::exists(&dest));
+    assert!(!fs_util::entry_exists(&dest));
 }
 
 #[test]
@@ -365,7 +366,7 @@ fn damaged_member_is_not_extracted() {
         let dest = dir.join("out");
         let problem = "could not extract ".to_string() + inner.rsplit('/').next().unwrap();
         assert_eq!(extract(&reader, inner, &dest, is_dir), Some(problem));
-        assert!(!fs_util::exists(&dest));
+        assert!(!fs_util::entry_exists(&dest));
     }
 }
 
@@ -391,7 +392,7 @@ fn directory_brings_the_targets_of_its_hard_links() {
     let reader = open(&dir.join("x.tar"));
     assert_eq!(extract(&reader, "two", dir.join("out"), true), None);
     assert_eq!(fs::read_to_string(dir.join("out/b")).unwrap(), "data");
-    assert!(!fs_util::exists(dir.join("out/a")));
+    assert!(!fs_util::entry_exists(dir.join("out/a")));
 }
 
 #[test]
@@ -505,4 +506,27 @@ fn zip_made_by_russian_windows_is_read() {
         None
     );
     assert_eq!(fs::read_to_string(dir.join("f")).unwrap(), "data");
+}
+
+#[test]
+fn write_protected_directories_are_extracted() {
+    let dir = TempDir::new();
+    dir.file("in/ro/deep/a", "A");
+    dir.chmod("in/ro/deep", 0o555);
+    dir.chmod("in/ro", 0o555);
+    tool(&dir.join("in"), "tar", &["-cf", "../x.tar", "ro"]);
+    tool(&dir.join("in"), "zip", &["-qr", "../x.zip", "ro"]);
+    for archive in ["x.tar", "x.zip"] {
+        let out = format!("out-{archive}");
+        let result = extract(&open(&dir.join(archive)), "ro", dir.join(&out), true);
+        assert_eq!(result, None, "{archive}");
+        let meta = fs::metadata(dir.join(&out)).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o555, "{archive}");
+        let file = dir.join(&format!("{out}/deep/a"));
+        assert_eq!(fs::read_to_string(file).unwrap(), "A");
+        dir.chmod(&out, 0o755);
+        dir.chmod(&format!("{out}/deep"), 0o755);
+    }
+    dir.chmod("in/ro", 0o755);
+    dir.chmod("in/ro/deep", 0o755);
 }

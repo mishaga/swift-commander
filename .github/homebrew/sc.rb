@@ -10,6 +10,7 @@ class Sc < Formula
   desc "Two-panel terminal file manager"
   homepage "https://github.com/mishaga/sc"
   version "@VERSION@"
+  license "MIT"
 
   on_macos do
     # the minimum the release binaries are linked for, see release.yml

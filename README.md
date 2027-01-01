@@ -89,8 +89,10 @@ The binaries are ad-hoc signed, not notarized with an Apple Developer ID.
   `bsdtar` (Debian/Ubuntu: `libarchive-tools`). It also reads the Russian names in
   old ZIP files made on Windows (CP866). Password-protected files are refused. When no tool can read a format,
   `Enter` says so in the status bar instead of doing nothing.
-- Directories are listed before files. Both are sorted by name, or, after `Ctrl+O`,
-  by extension, size or date, in either direction; each panel has its own order.
+- Directories (and symlinks to them) are listed before files. Both are sorted by
+  name, or, after `Ctrl+O`, by extension, size or date, in either direction; each
+  panel has its own order. Numbers in names go by their value: `file2` comes before
+  `file10`.
 - Copying, moving to another disk, deleting and extracting show their progress when
   they take long, and `Esc` cancels them.
 - A panel whose directory is deleted moves to the nearest one above it.
@@ -102,15 +104,19 @@ The binaries are ad-hoc signed, not notarized with an Apple Developer ID.
   copy, `F6` move and `F8` delete act on the whole marked set (each entry keeps
   its own name); with nothing marked they act on the cursor entry as usual.
   Marks are cleared by navigating away.
-- Copying keeps permissions and timestamps, and never overwrites anything. If
+- Copying keeps permissions, timestamps, extended attributes (Finder tags among
+  them) and access control lists, as far as the target disk supports them, and never
+  overwrites anything. Moving to another disk also keeps the owner, where that is
+  permitted, and deletes the original only once the copy is safely stored. If
   some entry cannot be read, or is a pipe, socket or device, nothing is copied.
 - A status bar at the bottom.
 - Mostly relies on the terminal's own colour scheme — layout uses only
   reverse/bold/underline attributes, so it inherits your background and text
   colour (e.g. black background, grey text). A few foreground colours are added
   for meaning: green for executable files, purple for archives, blue for
-  symlinks (red when the link is broken), yellow for marked entries, and a red
-  status bar when a notice is shown.
+  symlinks (red when the link is broken), yellow for marked entries. A message
+  colours the status bar: green for success, yellow for a refusal, red for an
+  error.
 
 ## Usage
 
@@ -201,7 +207,8 @@ A few commands are special-cased: `touch` and `mkdir` need no terminal, so
 they run in place (no suspend, no extra Enter) and the cursor moves to the
 created entry; `cd` would change nothing in a subshell, so instead the active
 panel navigates to the directory (`~` is expanded, relative paths resolve
-against the panel, and a bare `cd` goes home). `cd dir && make` and the like go
+against the panel, variables and patterns work as in the shell, a bare `cd` goes
+home and `cd -` returns to the previous directory). `cd dir && make` and the like go
 to the shell as a whole and leave the panel where it is; so do `mkdir dir && …`
 and `touch file; …`, which get the terminal like any other command.
 
@@ -231,13 +238,13 @@ number only on the first. Bytes that are not valid UTF-8 are shown as Latin-1.
 `F9` opens the settings dialog. `Tab` or `↑` / `↓` move between the rows,
 `Space` or `Enter` changes the focused one, and nothing applies until `Save`.
 
-- **Sort columns by** — the order both panels start in; `Ctrl+O` picks another for one
+- **Sort entries by** — the order both panels start in; `Ctrl+O` picks another for one
   panel and the current session.
 - **Default editor** — what `F4` opens files in. With `Not set`, `F4` asks each
   time; it also asks when the chosen editor is not installed.
 - **Show hidden files and directories** — entries whose name starts with a dot.
-- **Human-readable file sizes** — `Ctrl+H` still flips this, for the current
-  session only.
+- **Human-readable file sizes** — otherwise in bytes, unless that takes more than 12
+  digits; `Ctrl+H` still flips this, for the current session only.
 - **Show the column …** — the columns shown at the start; `Ctrl+1` … `Ctrl+6` still
   flip them for the session.
 - **Wrap long lines in the file viewer** — how files open; `W` still flips it for
@@ -343,3 +350,7 @@ Three direct ones:
 
 Everything else — the terminal driver, key decoding, layout, archive browsing,
 the copy engine — is written by hand.
+
+## License
+
+[MIT](LICENSE)

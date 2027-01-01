@@ -172,3 +172,23 @@ fn paste_goes_only_where_text_is_typed() {
     dialog.focus = MkdirFocus::Create;
     assert_eq!(app.paste_target(), PasteTarget::Nothing);
 }
+
+#[test]
+fn nothing_but_quitting_works_on_a_screen_too_small() {
+    let mut app = App::new();
+    app.too_small = true;
+    app.handle(Key::Char('x'));
+    app.handle(Key::Function(8));
+    assert!(app.command_dialog.is_none() && app.delete_dialog.is_none() && app.running);
+    app.handle(Key::Function(10));
+    assert!(!app.running);
+}
+
+#[test]
+fn rename_explains_its_failure() {
+    let dir = TempDir::new();
+    let (a, b) = (dir.file("a", ""), dir.file("b", ""));
+    let (a, b) = (Path::new(&a), Path::new(&b));
+    assert_eq!(rename(a, b), Err("File exists".to_string()));
+    assert_eq!(rename(a, &b.with_file_name("c")), Ok(()));
+}

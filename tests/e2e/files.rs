@@ -119,7 +119,7 @@ fn failed_deletion_is_reported() {
     sc.press(F8);
     std::fs::remove_file(world.dir.join("left/a")).unwrap();
     sc.press(ENTER);
-    sc.expect_status("Delete failed: No such file or directory", RED);
+    sc.expect_status("Delete failed: a: No such file or directory", RED);
 }
 
 #[test]
@@ -307,4 +307,42 @@ fn name_that_is_not_utf8_is_copied_renamed_and_deleted() {
     sc.press_all(&[F8, ENTER]);
     sc.expect_status("Deleted x", GREEN);
     assert!(!renamed.exists());
+}
+
+#[test]
+fn set_id_bits_survive_a_change_of_the_owner() {
+    if !is_root() {
+        return; // may not give files away
+    }
+    let world = World::new(&["a", "b"]);
+    for name in ["left/a", "left/b"] {
+        world.dir.chmod(name, 0o4755);
+    }
+    let mut sc = world.start();
+    let change_owner = [F2, TAB, " ", HOME, ENTER];
+    // Once with the mode left alone, and once with the last bit taken away.
+    for (name, keys, mode) in [
+        ("a", &[TAB, TAB, TAB, TAB, ENTER][..], 0o4755),
+        ("b", &[TAB, TAB, " ", TAB, TAB, ENTER], 0o4355),
+    ] {
+        sc.select(name);
+        sc.press_all(&change_owner);
+        sc.press_all(keys);
+        sc.expect_status("Updated", GREEN);
+        let meta = std::fs::metadata(world.dir.join(&format!("left/{name}"))).unwrap();
+        assert_ne!(meta.uid(), 0);
+        assert_eq!(meta.mode() & 0o7777, mode, "{name}");
+    }
+}
+
+#[test]
+fn nothing_is_deleted_blindly() {
+    let world = World::new(&["a"]);
+    let mut sc = world.start();
+    sc.select("a");
+    sc.resize(5, 100);
+    sc.press_all(&[F8, ENTER]);
+    sc.resize(crate::world::ROWS, crate::world::COLS);
+    sc.expect_selected("a");
+    assert!(world.exists("left/a"));
 }

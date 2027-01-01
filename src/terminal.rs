@@ -177,6 +177,14 @@ impl Terminal {
         TAKEN.store(false, Ordering::SeqCst);
     }
 
+    /// Undo what a program did to the modes of the terminal while it had it. Unlike
+    /// `disable_raw_mode` this keeps what has been typed meanwhile.
+    pub fn restore_modes(&self) {
+        if let Some(original) = ORIGINAL.get() {
+            unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, original) };
+        }
+    }
+
     // MARK: - Resize (SIGWINCH)
 
     /// Start reacting to terminal resizes. A resize then either interrupts a

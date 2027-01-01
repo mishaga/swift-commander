@@ -30,17 +30,16 @@ env:
 
 
 jobs:
-  semantic-release:
+  # Only finds out what the next version is. Nothing is tagged until everything is
+  # tested and built, so a failure on the way leaves no release without files.
+  version:
     runs-on: ubuntu-latest
     permissions:
-      # push the tag and create the GitHub release
+      # even a dry run refuses to start if it would not be allowed to push the tag
       contents: write
-      # @semantic-release/github comments on the issues/PRs a release resolves
-      issues: write
-      pull-requests: write
     outputs:
       # empty when the commits since the last tag call for no release
-      version: ${{ steps.release.outputs.version }}
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -52,7 +51,8 @@ jobs:
         with:
           node-version: 26
 
-      - id: release
+      # .releaserc.json has the version written to the step's output
+      - id: version
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: >-
@@ -60,14 +60,20 @@ jobs:
           -p semantic-release@26
           -p @semantic-release/exec@8
           -p @semantic-release/github@13
-          semantic-release --debug
+          semantic-release --debug --dry-run
+
+
+  # The checks of a pull request, on what `main` has become after the merges
+  check:
+    needs: version
+    if: needs.version.outputs.version != ''
+    uses: ./.github/workflows/check.yml
 
 
   build:
-    needs: semantic-release
-    # with no releasable commits since the last tag nothing is tagged, so there is
-    # nothing to build for
-    if: needs.semantic-release.outputs.version != ''
+    needs: version
+    # with no releasable commits since the last tag there is nothing to build for
+    if: needs.version.outputs.version != ''
     runs-on: ubuntu-latest
     # `container` cannot read `env`, so the image is pinned right here
     container: rust:1.101-trixie
@@ -81,11 +87,11 @@ jobs:
           - { triple: aarch64-apple-darwin, os: macos, arch: arm64 }
           - { triple: x86_64-apple-darwin, os: macos, arch: amd64 }
     env:
-      VERSION: ${{ needs.semantic-release.outputs.version }}
+      VERSION: ${{ needs.version.outputs.version }}
       TRIPLE: ${{ matrix.triple }}
       ASSET: sc-${{ matrix.os }}-${{ matrix.arch }}.tar.gz
       # Debian's architecture names happen to be the matrix's `arch` values
-      DEB: swift-commander_${{ needs.semantic-release.outputs.version }}_${{ matrix.arch }}.deb
+      DEB: swift-commander_${{ needs.version.outputs.version }}_${{ matrix.arch }}.deb
     steps:
       - uses: actions/checkout@v7
         with:
@@ -155,8 +161,58 @@ jobs:
           if-no-files-found: error
 
 
+  # Push the tag and create the GitHub release, still without files
+  semantic-release:
+    needs:
+      - version
+      - check
+      - build
+    runs-on: ubuntu-latest
+    permissions:
+      # push the tag and create the GitHub release
+      contents: write
+      # @semantic-release/github comments on the issues/PRs a release resolves
+      issues: write
+      pull-requests: write
+    env:
+      # .releaserc.json refuses to release any other version than the one built
+      EXPECTED_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # semantic-release reads every tag and commit since the last release
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+
+      - id: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: >-
+          npx --yes
+          -p semantic-release@26
+          -p @semantic-release/exec@8
+          -p @semantic-release/github@13
+          semantic-release --debug
+
+      # semantic-release releases nothing, and calls that a success, if `main` has
+      # got new commits since this run was started: they are not in what was built.
+      - name: Make sure that there is a release
+        env:
+          RELEASED_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          if [ "${RELEASED_VERSION}" != "${EXPECTED_VERSION}" ]; then
+            echo "::error::${EXPECTED_VERSION} was not released. If main has new commits, start the workflow again."
+            exit 1
+          fi
+
+
   publish:
     needs:
+      - version
       - semantic-release
       - build
     runs-on: ubuntu-latest
@@ -176,17 +232,17 @@ jobs:
       - name: Attach tarballs and packages to the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ needs.semantic-release.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: gh release upload "${VERSION}" dist/sc-*.tar.gz dist/swift-commander_*.deb --clobber --repo "${GITHUB_REPOSITORY}"
 
 
   homebrew:
     needs:
-      - semantic-release
+      - version
       - publish
     runs-on: ubuntu-latest
     env:
-      VERSION: ${{ needs.semantic-release.outputs.version }}
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -240,7 +296,7 @@ jobs:
 
   apt:
     needs:
-      - semantic-release
+      - version
       - publish
     runs-on: ubuntu-latest
     # deploy-pages authenticates to Pages with an OIDC token
@@ -251,7 +307,7 @@ jobs:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     env:
-      VERSION: ${{ needs.semantic-release.outputs.version }}
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:

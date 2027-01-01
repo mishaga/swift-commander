@@ -2,7 +2,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use super::*;
 use crate::file_item::FileItem;
-use crate::test_support::{TempDir, is_root, tool};
+use crate::test_support::{TempDir, attribute, is_root, set_attribute, tool};
 
 fn job(dir: &TempDir, pairs: &[(&str, &str)], is_move: bool) -> CopyJob {
     let pairs: Vec<_> = pairs
@@ -61,7 +61,7 @@ fn copies_a_tree_with_modes_and_links() {
     for name in ["src/sub", "dst/sub"] {
         dir.chmod(name, 0o700); // so that they can be removed
     }
-    assert!(fs_util::exists(dir.join("src")));
+    assert!(fs_util::entry_exists(dir.join("src")));
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn move_removes_the_sources_at_the_end() {
     let mut j = job(&dir, &[("a", "to-a"), ("b", "to-b")], true);
     run(&mut j);
     assert_eq!(j.error, None);
-    assert!(!fs_util::exists(dir.join("a")) && !fs_util::exists(dir.join("b")));
+    assert!(!fs_util::entry_exists(dir.join("a")) && !fs_util::entry_exists(dir.join("b")));
     assert_eq!(fs::read_to_string(dir.join("to-b")).unwrap(), "2");
 }
 
@@ -115,7 +115,7 @@ fn source_that_cannot_be_removed_is_reported() {
     run(&mut j);
     assert_eq!(
         j.error.as_deref(),
-        Some("copied, but source not removed: No such file or directory")
+        Some("copied, but source not removed: a: No such file or directory")
     );
 }
 
@@ -131,8 +131,8 @@ fn cancel_removes_only_the_unfinished_destination() {
     assert_eq!(j.current_name, "to-b");
     j.cancel();
     assert!(j.was_cancelled && j.is_finished);
-    assert!(fs_util::exists(dir.join("to-a")));
-    assert!(!fs_util::exists(dir.join("to-b")));
+    assert!(fs_util::entry_exists(dir.join("to-a")));
+    assert!(!fs_util::entry_exists(dir.join("to-b")));
 }
 
 #[test]
@@ -147,7 +147,7 @@ fn vanished_source_fails_the_job() {
         j.error.as_deref(),
         Some("cannot copy b: No such file or directory")
     );
-    assert!(!fs_util::exists(dir.join("b")));
+    assert!(!fs_util::entry_exists(dir.join("b")));
 }
 
 #[test]
@@ -207,6 +207,8 @@ fn unreadable_entry_fails_the_job_before_it_writes() {
     tool(&dir.join("src"), "mkfifo", &["pipe"]);
     dir.file("locked/closed/a", "1");
     dir.chmod("locked/closed", 0);
+    dir.file("secret", "1");
+    dir.chmod("secret", 0);
 
     let mut cases = vec![
         ("gone", "cannot read gone: No such file or directory"),
@@ -214,13 +216,16 @@ fn unreadable_entry_fails_the_job_before_it_writes() {
     ];
     if !is_root() {
         cases.push(("locked", "cannot read closed: Permission denied"));
+        cases.push(("secret", "cannot read secret: Permission denied"));
     }
     for (source, problem) in cases {
         let mut j = job(&dir, &[("src/a", "first"), (source, "dst")], true);
         run(&mut j);
         assert_eq!(j.error.as_deref(), Some(problem));
-        assert!(fs_util::exists(dir.join("src/a")), "nothing is moved");
-        assert!(!fs_util::exists(dir.join("first")) && !fs_util::exists(dir.join("dst")));
+        assert!(fs_util::entry_exists(dir.join("src/a")), "nothing is moved");
+        assert!(
+            !fs_util::entry_exists(dir.join("first")) && !fs_util::entry_exists(dir.join("dst"))
+        );
     }
     dir.chmod("locked/closed", 0o700);
 }
@@ -243,7 +248,7 @@ fn taken_destination_is_neither_overwritten_nor_removed() {
     }
     assert_eq!(fs::read_to_string(dir.join("taken")).unwrap(), "old");
     assert!(fs_util::entry_exists(dir.join("dangling")));
-    assert!(!fs_util::exists(dir.join("outside")));
+    assert!(!fs_util::entry_exists(dir.join("outside")));
 }
 
 /// macOS filesystems do not allow such names.
@@ -288,7 +293,7 @@ fn cancel_while_scanning_writes_nothing() {
     j.pump(1);
     j.cancel();
     assert!(j.is_finished && j.was_cancelled);
-    assert!(fs_util::exists(dir.join("src/a")) && !fs_util::exists(dir.join("dst")));
+    assert!(fs_util::entry_exists(dir.join("src/a")) && !fs_util::entry_exists(dir.join("dst")));
 }
 
 #[test]
@@ -304,5 +309,23 @@ fn cancel_while_removing_the_source_keeps_the_copy() {
         j.error.as_deref(),
         Some("copied, but source not removed: cancelled")
     );
-    assert!(fs_util::exists(dir.join("src/a")) && fs_util::exists(dir.join("dst/a")));
+    assert!(fs_util::entry_exists(dir.join("src/a")) && fs_util::entry_exists(dir.join("dst/a")));
+}
+
+#[test]
+fn extended_attributes_are_kept() {
+    let dir = TempDir::new();
+    for path in [dir.file("src/a", "1"), dir.join("src")] {
+        if !set_attribute(&path, b"kept") {
+            return; // none on this filesystem
+        }
+    }
+    for (is_move, copy) in [(false, "copy"), (true, "moved")] {
+        let mut j = job(&dir, &[("src", copy)], is_move);
+        run(&mut j);
+        assert_eq!(j.error, None);
+        for path in [dir.join(copy), dir.join(&format!("{copy}/a"))] {
+            assert_eq!(attribute(&path).as_deref(), Some(&b"kept"[..]), "{path}");
+        }
+    }
 }

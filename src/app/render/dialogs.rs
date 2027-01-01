@@ -413,7 +413,7 @@ pub(super) fn render_settings_dialog(d: &SettingsDialog, rows: usize, cols: usiz
     let settings_rows = [
         (
             SettingsFocus::SortBy,
-            format!(" Sort columns by: {}", settings.panels.sorting().label()),
+            format!(" Sort entries by: {}", settings.panels.sorting().label()),
         ),
         (
             SettingsFocus::Editor,

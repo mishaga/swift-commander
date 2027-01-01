@@ -51,21 +51,32 @@ pub fn run(
     command.status().is_ok()
 }
 
+/// What a program run by `capture` has left.
+pub struct Output {
+    /// The exit status, or -1 if a signal ended it.
+    pub status: i32,
+    pub stdout: Vec<u8>,
+    /// For a failure notice.
+    pub stderr: String,
+}
+
 /// Run `path` with `arguments` non-interactively: standard output and error are
 /// captured so the child cannot scribble on the TUI, and the call blocks until
-/// it exits. Returns the exit status and whatever the child wrote to stderr (for
-/// a failure notice), or `None` if it could not be launched. Unlike `run`, the
+/// it exits. Returns `None` if it could not be launched. Unlike `run`, the
 /// TUI stays up — use this for quick commands that need no terminal, like the
 /// `touch` / `mkdir` shortcuts of the command prompt.
-pub fn capture(path: &str, arguments: &[&str], directory: Option<&Path>) -> Option<(i32, String)> {
+pub fn capture(path: &str, arguments: &[&str], directory: Option<&Path>) -> Option<Output> {
     let mut command = Command::new(path);
     command.args(arguments);
     if let Some(directory) = directory {
         command.current_dir(directory);
     }
     let output = command.output().ok()?;
-    let status = output.status.code().unwrap_or(-1);
-    Some((status, String::from_utf8_lossy(&output.stderr).into_owned()))
+    Some(Output {
+        status: output.status.code().unwrap_or(-1),
+        stdout: output.stdout,
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
 }
 
 #[cfg(test)]

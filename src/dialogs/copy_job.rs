@@ -13,7 +13,7 @@
 //! this type). A cancelled or failed job leaves the sources untouched and
 //! removes only the partially-written destination — destinations already
 //! completed stay in place. Only when everything has been copied are the sources
-//! removed; a cancel then keeps what is left of them, and the copies.
+//! removed, once the copies are safely on the disk; a cancel then keeps what is left of them, and the copies.
 //!
 //! Nothing is skipped and nothing is overwritten. An entry that cannot be read
 //! or copied (a pipe, a device) fails the job before it writes anything, because
@@ -22,13 +22,13 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use super::job::{Job, Pace, Progress};
 use crate::utils::removal::Removal;
-use crate::utils::{byte_size, fs_util, paths};
+use crate::utils::{byte_size, fs_util, metadata, paths};
 
 enum Op {
     MakeDir {
@@ -37,16 +37,18 @@ enum Op {
     Symlink {
         target: PathBuf,
         dst: PathBuf,
+        meta: Metadata,
     },
     CopyFile {
         src: PathBuf,
         dst: PathBuf,
         meta: Metadata,
     },
-    /// Give a directory its mode and timestamps. Done after everything else in
+    /// Give a directory its mode, timestamps and so on. Done after everything else in
     /// the tree: writing into a directory changes its mtime, and a read-only one
     /// cannot be written into, nor removed again if the job fails.
     StampDir {
+        src: PathBuf,
         dst: PathBuf,
         meta: Metadata,
     },
@@ -188,12 +190,12 @@ impl CopyJob {
             return Ok(());
         };
 
-        let unreadable = |e: io::Error| format!("cannot read {}", explain(&src, &e));
+        let unreadable = |e: io::Error| format!("cannot read {}", fs_util::explain(&src, &e));
         // symlink_metadata does not follow symlinks, so links are detectable.
         let meta = fs::symlink_metadata(&src).map_err(unreadable)?;
         if meta.is_symlink() {
             let target = fs::read_link(&src).map_err(unreadable)?;
-            self.ops.push(Op::Symlink { target, dst });
+            self.ops.push(Op::Symlink { target, dst, meta });
         } else if meta.is_dir() {
             self.ops.push(Op::MakeDir { dst: dst.clone() });
             for child in fs_util::children(&src)
@@ -204,8 +206,9 @@ impl CopyJob {
                 let copy = dst.join(child.file_name().unwrap_or_default());
                 scan.pending.push((child, copy));
             }
-            scan.stamps.push(Op::StampDir { dst, meta });
+            scan.stamps.push(Op::StampDir { src, dst, meta });
         } else if meta.is_file() {
+            fs_util::check_readable(&src).map_err(unreadable)?;
             self.total_bytes += meta.len();
             self.ops.push(Op::CopyFile { src, dst, meta });
         } else {
@@ -245,7 +248,7 @@ impl CopyJob {
             if let (Some(input), Some(output)) = (&mut self.input, &mut self.output) {
                 let want = budget.min(CHUNK_SIZE);
                 let mut buffer = vec![0u8; want];
-                let read = match input.read(&mut buffer) {
+                let read = match fs_util::read(input, &mut buffer) {
                     Ok(n) => n,
                     Err(e) => {
                         let problem = format!(
@@ -258,10 +261,24 @@ impl CopyJob {
                     }
                 };
                 if read == 0 {
-                    // The file is fully written; now stamp the source's real
-                    // permissions (which may be read-only).
-                    if let (Some(out), Some(meta)) = (&self.output, self.current_meta.take()) {
-                        fs_util::stamp(out, &meta);
+                    // The file is fully written; now give it the source's real
+                    // permissions (which may be read-only) and the rest.
+                    if let Some(meta) = self.current_meta.take() {
+                        metadata::copy(input, output, &meta, self.is_move);
+                    }
+                    if self.is_move {
+                        // The source is going to be deleted, so the copy has to be
+                        // on the disk by then, and not just on its way there.
+                        if let Err(e) = fs_util::flush(output) {
+                            let problem = format!(
+                                "cannot write {}: {}",
+                                self.current_name,
+                                fs_util::message(&e)
+                            );
+                            self.fail(&problem);
+                            return;
+                        }
+                        budget = 0; // that may have taken long
                     }
                     self.close_streams();
                     self.advance();
@@ -289,15 +306,17 @@ impl CopyJob {
             budget = budget.saturating_sub(OPERATION_COST);
             let started = match &self.ops[self.op_index] {
                 Op::MakeDir { dst } => fs_util::create_private_dir(dst)
-                    .map_err(|e| format!("cannot create {}", explain(dst, &e))),
-                Op::Symlink { target, dst } => std::os::unix::fs::symlink(target, dst)
-                    .map_err(|e| format!("cannot create {}", explain(dst, &e))),
-                Op::StampDir { dst, meta } => {
-                    if let Ok(directory) = File::open(dst) {
-                        fs_util::stamp(&directory, meta);
-                    }
-                    Ok(())
-                }
+                    .map_err(|e| format!("cannot create {}", fs_util::explain(dst, &e))),
+                Op::Symlink { target, dst, meta } => std::os::unix::fs::symlink(target, dst)
+                    .map(|()| {
+                        if self.is_move {
+                            metadata::give_link_to_owner(dst, meta);
+                        }
+                    })
+                    .map_err(|e| format!("cannot create {}", fs_util::explain(dst, &e))),
+                Op::StampDir { src, dst, meta } => self
+                    .finish_directory(src, dst, meta)
+                    .map_err(|e| format!("cannot write {}", fs_util::explain(dst, &e))),
                 Op::CopyFile { src, dst, meta } => {
                     self.current_name = name_of(dst);
                     match open_pair(src, dst) {
@@ -307,7 +326,7 @@ impl CopyJob {
                             self.current_meta = Some(meta.clone());
                             Ok(())
                         }
-                        Err(e) => Err(format!("cannot copy {}", explain(dst, &e))),
+                        Err(e) => Err(format!("cannot copy {}", fs_util::explain(dst, &e))),
                     }
                 }
             };
@@ -324,6 +343,19 @@ impl CopyJob {
                 self.advance();
             }
         }
+    }
+
+    /// Give a directory that is complete the metadata of its original. Where it
+    /// cannot be opened it stays without: that is no reason to fail.
+    fn finish_directory(&self, src: &Path, dst: &Path, meta: &Metadata) -> io::Result<()> {
+        let (Ok(original), Ok(copy)) = (File::open(src), File::open(dst)) else {
+            return Ok(());
+        };
+        metadata::copy(&original, &copy, meta, self.is_move);
+        if self.is_move {
+            fs_util::flush(&copy)?;
+        }
+        Ok(())
     }
 
     /// The root whose first operation is `op`, if there is one.
@@ -357,10 +389,29 @@ impl CopyJob {
     /// Everything is copied. For a move, go on to remove the source trees.
     fn finish(&mut self) {
         if self.is_move {
+            if let Err(e) = self.settle() {
+                self.fail(&format!("cannot write the copy: {}", fs_util::message(&e)));
+                return;
+            }
             let sources = self.roots.iter().map(|root| root.source.clone());
             self.stage = Stage::Removing(Removal::new(sources));
         } else {
             self.is_finished = true;
+        }
+    }
+
+    /// Have the disk itself store everything that was flushed to it, along with the
+    /// names of the copies. All of them are in one directory.
+    fn settle(&self) -> io::Result<()> {
+        let Some(root) = self.roots.first() else {
+            return Ok(());
+        };
+        let Ok(directory) = File::open(paths::deleting_last_component(&root.dest)) else {
+            return Ok(()); // it may be writable without being readable
+        };
+        match directory.sync_all() {
+            Err(e) if !matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) => Err(e),
+            _ => Ok(()),
         }
     }
 
@@ -374,7 +425,7 @@ impl CopyJob {
         match removal.step() {
             Ok(more) => self.is_finished = !more,
             Err(e) => {
-                let problem = source_not_removed(&fs_util::message(&e));
+                let problem = source_not_removed(&fs_util::explain(&removal.failed, &e));
                 self.error.get_or_insert(problem);
             }
         }
@@ -456,11 +507,6 @@ fn open_pair(src: &Path, dst: &Path) -> io::Result<(File, File)> {
 
 fn name_of(path: &Path) -> String {
     fs_util::to_string(paths::last_component(path))
-}
-
-/// The entry a problem is about, and the problem: `name: Permission denied`.
-fn explain(path: &Path, error: &io::Error) -> String {
-    format!("{}: {}", name_of(path), fs_util::message(error))
 }
 
 #[cfg(test)]

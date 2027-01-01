@@ -19,7 +19,7 @@ fn saved_settings_apply_now_and_next_time() {
     sc.press(ENTER);
     sc.expect("Size, smallest first");
     sc.press_all(&[DOWN, DOWN, DOWN, DOWN, ENTER]);
-    sc.expect("Sort columns by: Size, largest first");
+    sc.expect("Sort entries by: Size, largest first");
     sc.press_all(&[DOWN, ENTER, DOWN, DOWN]);
     sc.expect("neovim (nvim)");
     sc.press(ENTER);

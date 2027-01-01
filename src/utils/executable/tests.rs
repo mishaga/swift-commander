@@ -20,40 +20,34 @@ fn run_reports_only_whether_the_program_started() {
     let dir = TempDir::new();
     let args = ["-c", "touch made; exit 3"];
     assert!(run("/bin/sh", &args, Some(Path::new(&dir.path()))));
-    assert!(fs_util::exists(dir.join("made")));
+    assert!(fs_util::entry_exists(dir.join("made")));
     assert!(!run("/no/such/program", &args, None));
 }
 
 #[test]
-fn capture_returns_status_and_stderr() {
+fn capture_returns_the_status_and_the_output() {
     let script = "echo out; echo oops >&2; exit 3";
-    assert_eq!(
-        capture("/bin/sh", &["-c", script], None),
-        Some((3, "oops\n".to_string()))
-    );
+    let output = capture("/bin/sh", &["-c", script], None).unwrap();
+    assert_eq!((output.status, output.stderr.as_str()), (3, "oops\n"));
+    assert_eq!(output.stdout, b"out\n");
 }
 
 #[test]
 fn capture_runs_in_the_given_directory() {
     let dir = TempDir::new();
-    assert_eq!(
-        capture(
-            "/bin/sh",
-            &["-c", "touch made"],
-            Some(Path::new(&dir.path()))
-        ),
-        Some((0, String::new()))
-    );
-    assert!(fs_util::exists(dir.join("made")));
+    let path = dir.path();
+    let output = capture("/bin/sh", &["-c", "touch made"], Some(Path::new(&path))).unwrap();
+    assert_eq!((output.status, output.stderr.as_str()), (0, ""));
+    assert!(fs_util::entry_exists(dir.join("made")));
 }
 
 #[test]
 fn capture_reports_a_killed_child_as_minus_one() {
-    let (status, _) = capture("/bin/sh", &["-c", "kill -9 $$"], None).unwrap();
-    assert_eq!(status, -1);
+    let output = capture("/bin/sh", &["-c", "kill -9 $$"], None).unwrap();
+    assert_eq!(output.status, -1);
 }
 
 #[test]
 fn capture_fails_when_the_program_cannot_start() {
-    assert_eq!(capture("/no/such/program", &[], None), None);
+    assert!(capture("/no/such/program", &[], None).is_none());
 }

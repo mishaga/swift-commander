@@ -69,3 +69,40 @@ fn labels_lead_back_to_their_order() {
     assert_eq!(Sorting::from_label("none"), None);
     assert_eq!(Sorting::default().label(), "Name, A to Z");
 }
+
+fn sorted_names(items: &mut [FileItem]) -> String {
+    Sorting::default().sort(items);
+    let names: Vec<_> = items.iter().map(|i| i.display_name()).collect();
+    names.join(" ")
+}
+
+#[test]
+fn numbers_in_names_go_by_their_value() {
+    let expected = "1 a a1b2 a1b10 a2 a002 a10 a99999999999999999999998 a99999999999999999999999 b";
+    let mut items: Vec<_> = expected
+        .split(' ')
+        .rev()
+        .map(|name| item(name, false, 0, 0))
+        .collect();
+    // The same number: as it is written.
+    assert_eq!(
+        sorted_names(&mut items),
+        expected.replace("a2 a002", "a002 a2")
+    );
+}
+
+#[test]
+fn links_to_directories_are_among_the_directories() {
+    let link = |name: &str, link_to_dir| FileItem {
+        is_symlink: true,
+        link_to_dir,
+        ..item(name, false, 0, 0)
+    };
+    let mut items = [
+        link("a-file", false),
+        item("c", true, 0, 0),
+        link("b", true),
+        item("a", false, 0, 0),
+    ];
+    assert_eq!(sorted_names(&mut items), "b c a a-file");
+}

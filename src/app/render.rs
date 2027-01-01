@@ -18,7 +18,8 @@ impl App {
         let rows = self.term.rows;
         let cols = self.term.cols;
 
-        if rows < 6 || cols < 30 {
+        self.too_small = rows < 6 || cols < 30;
+        if self.too_small {
             self.term
                 .present(&format!("{}Terminal too small", move_cursor(1, 1)));
             return;

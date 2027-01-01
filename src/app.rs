@@ -19,7 +19,7 @@ mod render;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::BufRead;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -52,7 +52,8 @@ use crate::panel::Panel;
 use crate::settings::{ColumnSettings, Settings};
 use crate::sorting::Sorting;
 use crate::terminal::{Key, Terminal};
-use crate::utils::{executable, fs_util, paths, system_accounts, text};
+use crate::utils::executable::{self, Output};
+use crate::utils::{fs_util, paths, system_accounts, text};
 
 /// Severity of a status-bar notice; picks the bar's colour (green / amber / red)
 /// so the message reads as a confirmation, a refusal, or a failure.
@@ -110,6 +111,9 @@ enum PasteTarget {
 /// land on.
 const CREATE_COMMANDS: [&str; 2] = ["touch", "mkdir"];
 
+/// Characters of variables and patterns, whose meaning only the shell knows.
+const EXPANDED_BY_SHELL: [char; 5] = ['$', '*', '?', '[', '{'];
+
 pub struct App {
     term: Terminal,
     left: Panel,
@@ -117,6 +121,8 @@ pub struct App {
     active_is_left: bool,
     running: bool,
 
+    /// Whether the last frame was only a notice that the terminal is too small.
+    too_small: bool,
     /// Number of file rows currently visible in a panel — kept in sync during
     /// rendering so Page Up / Page Down can move by a screenful.
     content_rows: usize,
@@ -198,6 +204,7 @@ impl App {
             right: panel(),
             active_is_left: true,
             running: true,
+            too_small: false,
             content_rows: 1,
             viewer: None,
             viewer_rows: 1,
@@ -310,7 +317,8 @@ impl App {
         self.work();
     }
 
-    /// Work on the task in progress for a moment. Esc or Enter cancels it.
+    /// Work on the task in progress for a moment. Esc or Enter cancels it, unless
+    /// there is no room to show what would be cancelled.
     fn work(&mut self) {
         let Some(task) = self.task.as_mut() else {
             return;
@@ -327,7 +335,7 @@ impl App {
                 Pace::Waiting => TASK_WAIT_MS,
             };
             match self.term.read_key_if_ready(wait) {
-                Some(Key::Escape | Key::Enter) => job.cancel(),
+                Some(Key::Escape | Key::Enter) if !self.too_small => job.cancel(),
                 Some(_) => break, // it may have been a resize
                 None => {}
             }
@@ -521,7 +529,7 @@ impl App {
         let mut pending: Vec<(PathBuf, PathBuf)> = Vec::new(); // needs the copy job
         let mut last_name = OsString::new();
         for request in requests {
-            match fs::rename(&request.source, &request.dest) {
+            match fs_util::rename_new(&request.source, &request.dest) {
                 Ok(()) => last_name = paths::last_component(&request.dest),
                 Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
                     // Different filesystems: rename can't cross them, so copy
@@ -530,7 +538,7 @@ impl App {
                 }
                 Err(e) => {
                     self.notice = Some((
-                        format!("Move failed: {}", fs_util::message(&e)),
+                        format!("Move failed: {}", fs_util::explain(&request.source, &e)),
                         NoticeKind::Error,
                     ));
                     self.active_mut().reload();
@@ -735,24 +743,32 @@ impl App {
 
         if new_name != old_name {
             final_path = dir.join(new_name);
-            if let Err(e) = fs_util::move_item(old_path, &final_path) {
-                self.fail_update(&e);
+            if let Err(problem) = rename(old_path, &final_path) {
+                self.fail_update(&problem);
                 self.active_mut().reload();
                 return;
             }
         }
-        if let Some(perm) = perm
-            && let Err(e) = fs_util::set_mode(&final_path, perm)
+        // A change of the owner or the group takes the set-id bits away, so the
+        // mode comes after it, and those bits are put back even if the mode was
+        // not touched: the dialog showed them.
+        let set_id_mode = fs::symlink_metadata(&final_path)
+            .ok()
+            .filter(|meta| !meta.is_symlink() && (owner.is_some() || group.is_some()))
+            .map(|meta| meta.permissions().mode() & 0o7777)
+            .filter(|mode| mode & 0o6000 != 0);
+        // Changing them usually needs elevated privileges, so it may fail on its
+        // own. That is reported as an error even though the rest of the update
+        // goes through.
+        let refusal = change_ownership(owner.as_deref(), group.as_deref(), &final_path);
+        if let Some(mode) = perm.or(set_id_mode)
+            && let Err(e) = fs_util::set_mode(&final_path, mode)
         {
-            self.fail_update(&e);
+            self.fail_update(&fs_util::message(&e));
             self.active_mut().reload_selecting(new_name);
             return;
         }
-        // Owner / group are applied separately: changing them usually needs
-        // elevated privileges, so they may fail on their own after the rename
-        // and chmod above have already succeeded — report that as an error even
-        // though the rest of the update went through.
-        match change_ownership(owner.as_deref(), group.as_deref(), &final_path) {
+        match refusal {
             Some(failure) => self.notice = Some((failure, NoticeKind::Error)),
             None => {
                 let name = fs_util::to_string(new_name);
@@ -763,11 +779,8 @@ impl App {
         self.other_mut().reload();
     }
 
-    fn fail_update(&mut self, error: &std::io::Error) {
-        self.notice = Some((
-            format!("Update failed: {}", fs_util::message(error)),
-            NoticeKind::Error,
-        ));
+    fn fail_update(&mut self, problem: &str) {
+        self.notice = Some((format!("Update failed: {problem}"), NoticeKind::Error));
         self.other_mut().reload();
     }
 
@@ -819,11 +832,18 @@ impl App {
         group: Option<String>,
     ) {
         let name = paths::last_component(path);
+        // Owner / group usually need elevated privileges, so they may fail on
+        // their own — that is reported as an error even though the file was
+        // created. The mode comes last: such a change takes the set-id bits away.
+        let mut refusal = None;
         let created = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(path)
-            .and_then(|_| fs::set_permissions(path, Permissions::from_mode(perm)));
+            .and_then(|_| {
+                refusal = change_ownership(owner.as_deref(), group.as_deref(), path);
+                fs::set_permissions(path, Permissions::from_mode(perm))
+            });
         if let Err(e) = created {
             self.notice = Some((
                 format!("Create failed: {}", fs_util::message(&e)),
@@ -833,10 +853,7 @@ impl App {
             self.other_mut().reload();
             return;
         }
-        // Owner / group usually need elevated privileges, so they may fail on
-        // their own after the file and its mode are already in place — report
-        // that as an error even though the file was created.
-        match change_ownership(owner.as_deref(), group.as_deref(), path) {
+        match refusal {
             Some(failure) => self.notice = Some((failure, NoticeKind::Error)),
             None => {
                 let shown_name = fs_util::to_string(&name);
@@ -1118,7 +1135,13 @@ impl App {
                 if let Some(target) = create_target(&command) {
                     self.run_create(&command, &target);
                 } else if let Some(dir) = self.cd_target(&command) {
-                    self.perform_cd(&dir);
+                    match dir {
+                        Some(dir) => self.perform_cd(&dir),
+                        None => {
+                            let problem = "cd: no previous directory".to_string();
+                            self.notice = Some((problem, NoticeKind::Error));
+                        }
+                    }
                 } else {
                     self.run_interactive(&command);
                 }
@@ -1128,10 +1151,11 @@ impl App {
 
     /// If `command` is a `cd` invocation, the absolute directory it targets:
     /// resolved against the active panel's directory, with `~` expanded and `..`
-    /// collapsed, and a bare `cd` going home. `None` for anything else, which
+    /// collapsed, a bare `cd` going home, and `cd -` to where the panel was before
+    /// — `Some(None)` if it was nowhere else yet. `None` for anything else, which
     /// includes `cd dir && make`: there `cd` is only the start of a command for
     /// the shell.
-    fn cd_target(&self, command: &str) -> Option<PathBuf> {
+    fn cd_target(&self, command: &str) -> Option<Option<PathBuf>> {
         if has_operators(command) {
             return None;
         }
@@ -1139,12 +1163,25 @@ impl App {
         if words.first().map(String::as_str) != Some("cd") {
             return None;
         }
-        let Some(arg) = words.get(1) else {
-            return Some(paths::home_dir());
+        let panel = self.active();
+        let plain_argument = || {
+            let mut arguments = words[1..].iter();
+            arguments.find(|word| *word != "--").map(OsString::from)
         };
+        let argument = if command.contains(EXPANDED_BY_SHELL) {
+            expanded_cd_argument(command, &panel.path).or_else(plain_argument)
+        } else {
+            plain_argument()
+        };
+        let Some(argument) = argument.filter(|argument| !argument.is_empty()) else {
+            return Some(Some(paths::home_dir()));
+        };
+        if argument == "-" {
+            return Some(panel.previous_path.clone());
+        }
         // An absolute target replaces the panel's directory.
-        let dir = self.active().path.join(paths::expanding_tilde(arg));
-        Some(paths::standardizing(dir))
+        let dir = panel.path.join(paths::expanding_tilde(argument));
+        Some(Some(paths::standardizing(dir)))
     }
 
     /// Apply a `cd` from the command prompt: point the active panel at `dir`,
@@ -1172,7 +1209,7 @@ impl App {
     /// entry. A failure surfaces the command's own stderr in the status bar.
     fn run_create(&mut self, command: &str, target: &str) {
         let directory = self.active().path.clone();
-        let Some((status, stderr)) =
+        let Some(Output { status, stderr, .. }) =
             executable::capture("/bin/sh", &["-c", command], Some(&directory))
         else {
             self.notice = Some(("Could not run command".to_string(), NoticeKind::Error));
@@ -1209,6 +1246,8 @@ impl App {
         } else {
             "\n\x1b[7m Could not run command — press Enter \x1b[0m"
         };
+        // Enter might not end the line in the mode the command has left behind.
+        self.term.restore_modes();
         self.term.write(footer);
         // Cooked mode is restored by suspend(); this waits for Enter.
         let mut line = String::new();
@@ -1226,6 +1265,11 @@ impl App {
         // The terminal is gone, whatever is open: no dialog could ever be closed.
         if key == Key::Eof {
             self.running = false;
+        } else if self.too_small {
+            // Nobody sees what the other keys would do.
+            if key == Key::Function(10) {
+                self.running = false;
+            }
         } else if key == Key::Paste {
             let text = self.term.take_paste();
             self.paste(&text);
@@ -1559,7 +1603,23 @@ impl App {
     }
 }
 
-// MARK: - Ownership
+// MARK: - Renaming and ownership
+
+/// Rename an entry. In one directory that is always instant, except that a layered
+/// filesystem (of a container) may treat a directory from a lower layer like one
+/// on another disk; then it is copied.
+fn rename(old: &Path, new: &Path) -> Result<(), String> {
+    match fs_util::rename_new(old, new) {
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            let mut job = CopyJob::new(vec![(old.to_path_buf(), new.to_path_buf())], true);
+            while !job.is_finished {
+                job.advance();
+            }
+            job.error.map_or(Ok(()), Err)
+        }
+        result => result.map_err(|e| fs_util::message(&e)),
+    }
+}
 
 /// Apply an owner / group change to `path`, resolving names to ids. Returns
 /// `None` on success (or when nothing changed), or a message describing why it
@@ -1633,6 +1693,16 @@ fn shell_words(command: &str) -> Vec<String> {
         words.push(current);
     }
     words
+}
+
+/// What `cd` is given in `command` once the shell has expanded variables and
+/// patterns: nothing if that is empty, and `None` if the shell refuses. The command
+/// runs as it is, but with a `cd` that only prints its argument.
+fn expanded_cd_argument(command: &str, directory: &Path) -> Option<OsString> {
+    const PRINTING_CD: &str = r#"cd() { [ "$1" = -- ] && shift; printf %s "$1"; }"#;
+    let script = format!("{PRINTING_CD}\n{command}");
+    let output = executable::capture("/bin/sh", &["-c", &script], Some(directory))?;
+    (output.status == 0).then(|| OsString::from_vec(output.stdout))
 }
 
 /// Whether the shell would see more than one plain command in `command`: an

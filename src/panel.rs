@@ -18,6 +18,8 @@ use crate::utils::{fs_util, paths};
 
 pub struct Panel {
     pub path: PathBuf,
+    /// The directory shown before this one, for `cd -`.
+    pub previous_path: Option<PathBuf>,
     pub items: Vec<FileItem>,
     pub selected_index: usize,
     pub scroll_offset: usize,
@@ -44,6 +46,7 @@ impl Panel {
     pub fn new(path: impl Into<PathBuf>, show_hidden: bool, sorting: Sorting) -> Panel {
         let mut panel = Panel {
             path: path.into(),
+            previous_path: None,
             items: Vec::new(),
             selected_index: 0,
             scroll_offset: 0,
@@ -352,11 +355,14 @@ impl Panel {
     }
 
     fn navigate(&mut self, dir: &Path, select: Option<&OsStr>) {
-        self.path = if dir.as_os_str().is_empty() {
+        let path = if dir.as_os_str().is_empty() {
             "/".into()
         } else {
             dir.to_path_buf()
         };
+        if path != self.path {
+            self.previous_path = Some(std::mem::replace(&mut self.path, path));
+        }
         self.scroll_offset = 0;
         self.marked.clear();
         self.reload();

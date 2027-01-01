@@ -6,12 +6,12 @@
 //! being removed must not get us to empty the place the link leads to.
 
 use std::collections::VecDeque;
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
-use std::os::unix::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 
 /// A directory being emptied.
 struct Level {
@@ -28,6 +28,8 @@ pub struct Removal {
     levels: Vec<Level>,
     /// Entries removed so far, at any depth.
     pub removed: usize,
+    /// The entry the last failure was about: a path for a root, or just a name.
+    pub failed: PathBuf,
 }
 
 impl Removal {
@@ -36,6 +38,7 @@ impl Removal {
             roots: roots.into_iter().collect(),
             levels: Vec::new(),
             removed: 0,
+            failed: PathBuf::new(),
         }
     }
 
@@ -53,35 +56,46 @@ impl Removal {
     fn advance(&mut self) -> io::Result<bool> {
         if let Some(level) = self.levels.last_mut() {
             if let Some(name) = level.entries.pop() {
-                self.remove(name)?;
+                let result = self.remove(&name);
+                self.note_failure(&name, result)?;
             } else if let Some(Level { name, .. }) = self.levels.pop() {
-                self.unlink(&name, libc::AT_REMOVEDIR)?;
+                let result = self.unlink(&name, libc::AT_REMOVEDIR);
+                self.note_failure(&name, result)?;
             }
             return Ok(true);
         }
         let Some(root) = self.roots.pop_front() else {
             return Ok(false);
         };
-        self.remove(CString::new(root.into_os_string().into_vec())?)?;
+        let name = CString::new(root.into_os_string().into_vec())?;
+        let result = self.remove(&name);
+        self.note_failure(&name, result)?;
         Ok(true)
     }
 
-    fn remove(&mut self, name: CString) -> io::Result<()> {
-        if !is_directory(self.parent(), &name)? {
-            return self.unlink(&name, 0);
+    fn note_failure(&mut self, name: &CStr, result: io::Result<()>) -> io::Result<()> {
+        if result.is_err() {
+            self.failed = Path::new(OsStr::from_bytes(name.to_bytes())).to_path_buf();
         }
-        match open_directory(self.parent(), &name) {
+        result
+    }
+
+    fn remove(&mut self, name: &CStr) -> io::Result<()> {
+        if !is_directory(self.parent(), name)? {
+            return self.unlink(name, 0);
+        }
+        match open_directory(self.parent(), name) {
             Ok(directory) => {
                 let entries = names_in(&directory)?;
                 self.levels.push(Level {
                     directory,
-                    name,
+                    name: name.to_owned(),
                     entries,
                 });
                 Ok(())
             }
             // An empty directory can go even if we may not look inside.
-            Err(e) => self.unlink(&name, libc::AT_REMOVEDIR).map_err(|_| e),
+            Err(e) => self.unlink(name, libc::AT_REMOVEDIR).map_err(|_| e),
         }
     }
 

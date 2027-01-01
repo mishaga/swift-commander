@@ -1,6 +1,7 @@
 //! What comes out of an archive is covered by the tests of `ArchiveReader`.
 
 use std::ffi::OsStr;
+use std::fs;
 
 use super::*;
 use crate::test_support::{TempDir, tool};

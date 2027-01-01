@@ -20,7 +20,6 @@ pub use extraction::Extraction;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::Read;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
@@ -659,7 +658,7 @@ impl Backend {
         let started = child
             .stdout
             .take()
-            .is_some_and(|mut output| output.read(&mut [0]).is_ok_and(|n| n > 0));
+            .is_some_and(|mut output| fs_util::read(&mut output, &mut [0]).is_ok_and(|n| n > 0));
         if started {
             let _ = child.kill();
         }

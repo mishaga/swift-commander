@@ -86,6 +86,46 @@ fn cd_moves_the_panel() {
 }
 
 #[test]
+fn cd_understands_the_shell() {
+    let world = World::new(&["some dir/", "$odd/"]);
+    let mut command = world.command();
+    command.env("PLACE", world.dir.join("right"));
+    let mut sc = Session::start(command, ROWS, COLS);
+    sc.command("cd -");
+    sc.expect_status("cd: no previous directory", RED);
+    for (command, title) in [
+        ("cd $HOME", "/home "),
+        ("cd -", "/left "),
+        ("cd some*", "/left/some dir "),
+        ("cd ..", "/left "),
+        ("cd -- some\\ dir", "/left/some dir "),
+        ("cd \"$PLACE\"", "/right "),
+        ("cd ../left/'$odd'", "/left/$odd "),
+        ("cd $SC_NO_SUCH_VARIABLE", "/home "),
+    ] {
+        sc.command(command);
+        sc.expect_left(title);
+    }
+    sc.press(BACKSPACE); // moving by keys counts as well
+    sc.command("cd -");
+    sc.expect_left("/home ");
+    sc.command("cd no*");
+    sc.expect_status("/home/no*", RED);
+}
+
+#[test]
+fn enter_works_after_a_command_that_broke_the_terminal() {
+    let world = World::new(&["a"]);
+    let mut sc = world.start();
+    sc.type_text("stty raw -echo");
+    let from = sc.screen.raw.len();
+    sc.send(ENTER);
+    sc.wait_for_output(from, PROMPT);
+    sc.press("\r");
+    sc.expect_left("/left ");
+}
+
+#[test]
 fn bare_cd_works_without_a_home_variable() {
     let world = World::new(&[]);
     let mut command = world.command();

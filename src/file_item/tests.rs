@@ -50,6 +50,12 @@ fn metadata_is_read_without_following_links() {
     assert!(get("good").is_symlink && !get("good").link_broken);
     assert_eq!(get("good").link_target.as_deref(), Some(Path::new("file")));
     assert!(get("broken").link_broken);
+
+    dir.dir("sub");
+    dir.symlink("sub", "to-dir");
+    let items = FileItem::list(dir.path());
+    let leading: Vec<_> = items.iter().filter(|i| i.leads_to_dir()).collect();
+    assert_eq!(leading.len(), 3); // "..", "sub" and the link
 }
 
 #[test]

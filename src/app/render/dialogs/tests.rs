@@ -123,7 +123,7 @@ fn long_help_scrolls() {
 fn focused_row_is_shown_on_a_low_screen() {
     let mut d = SettingsDialog::new(&Settings::default());
     for row in [
-        "Sort columns by",
+        "Sort entries by",
         "Default editor",
         "Show hidden",
         "Human",

@@ -45,7 +45,7 @@ impl Job for DeleteJob {
                     break;
                 }
                 Err(e) => {
-                    self.error = Some(fs_util::message(&e));
+                    self.error = Some(fs_util::explain(&self.removal.failed, &e));
                     self.is_finished = true;
                     break;
                 }

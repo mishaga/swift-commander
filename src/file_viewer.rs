@@ -1,10 +1,10 @@
 //! A read-only, scrollable text view of a single file (the F3 "view" mode).
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
 
-use crate::utils::text;
+use crate::utils::{fs_util, text};
 
 /// Sequential byte source for the viewer: a file on disk (read in chunks, never
 /// fully loaded) or an in-memory blob (e.g. a file extracted from an archive).
@@ -12,7 +12,7 @@ pub trait ByteSource {
     /// Total size in bytes, for the position percentage.
     fn size(&self) -> u64;
     /// Read up to `count` bytes from the current position; an empty vector at EOF.
-    fn read(&mut self, count: usize) -> Vec<u8>;
+    fn read(&mut self, count: usize) -> io::Result<Vec<u8>>;
 }
 
 /// Reads a file lazily through an open file handle — the file is never loaded
@@ -35,15 +35,11 @@ impl ByteSource for FileByteSource {
         self.size
     }
 
-    fn read(&mut self, count: usize) -> Vec<u8> {
+    fn read(&mut self, count: usize) -> io::Result<Vec<u8>> {
         let mut buf = vec![0u8; count];
-        match self.handle.read(&mut buf) {
-            Ok(n) => {
-                buf.truncate(n);
-                buf
-            }
-            Err(_) => Vec::new(),
-        }
+        let n = fs_util::read(&mut self.handle, &mut buf)?;
+        buf.truncate(n);
+        Ok(buf)
     }
 }
 
@@ -64,14 +60,14 @@ impl ByteSource for DataByteSource {
         self.data.len() as u64
     }
 
-    fn read(&mut self, count: usize) -> Vec<u8> {
+    fn read(&mut self, count: usize) -> io::Result<Vec<u8>> {
         if self.cursor >= self.data.len() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let end = (self.cursor + count).min(self.data.len());
         let slice = self.data[self.cursor..end].to_vec();
         self.cursor = end;
-        slice
+        Ok(slice)
     }
 }
 
@@ -249,7 +245,11 @@ pub struct FileViewer {
     line_start: u64,  // byte offset where `carry` began
     is_cut: bool,     // `carry` goes on with the last cached line
     pos: u64,         // absolute offset of the next byte to read
-    finished: bool,   // whole source consumed
+    finished: bool,   // nothing more to read
+    is_damaged: bool, // the source failed before its end
+
+    /// Why reading stopped early, until it is reported.
+    pub problem: Option<String>,
 }
 
 impl FileViewer {
@@ -270,6 +270,8 @@ impl FileViewer {
             is_cut: false,
             pos: 0,
             finished: false,
+            is_damaged: false,
+            problem: None,
         }
     }
 
@@ -340,7 +342,12 @@ impl FileViewer {
     /// Ensure lines `0…index` are scanned (or EOF reached).
     fn scan(&mut self, through_line: usize) {
         while !self.finished && self.cache.len() <= through_line {
-            let chunk = self.source.read(CHUNK_SIZE);
+            let chunk = self.source.read(CHUNK_SIZE).unwrap_or_else(|e| {
+                // What there is so far can still be looked at.
+                self.is_damaged = true;
+                self.problem = Some(fs_util::message(&e));
+                Vec::new()
+            });
             if chunk.is_empty() {
                 // Flush the final segment (bytes after the last newline, possibly
                 // empty — matching the trailing blank line of a file ending in \n).
@@ -691,7 +698,7 @@ impl FileViewer {
             first,
             last,
             loaded: self.line_count(),
-            complete: self.finished,
+            complete: self.finished && !self.is_damaged,
             percent,
         }
     }

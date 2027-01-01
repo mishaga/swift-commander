@@ -89,9 +89,9 @@ fn home_of_user(user: &[u8]) -> Option<PathBuf> {
 ///   never rewritten through a link.
 /// * In a **relative** path `..` is kept verbatim — there is no base directory
 ///   to resolve it against — and an empty result becomes `.`.
-/// * A leading `/private` is dropped when the shortened path exists, so the
-///   panel shows `/tmp/x` rather than `/private/tmp/x` on systems where the
-///   short forms are symlinks into `/private`.
+/// * A leading `/private` is dropped when the shortened path leads to the same
+///   place, so the panel shows `/tmp/x` rather than `/private/tmp/x` on macOS,
+///   where the short forms are symlinks into `/private`.
 pub fn standardizing(path: impl AsRef<Path>) -> PathBuf {
     let expanded = expanding_tilde(path);
     let clean: PathBuf = expanded
@@ -149,20 +149,24 @@ fn step(path: &mut PathBuf, component: Component) {
     }
 }
 
-/// Drop a leading `/private` when the shortened path still names something that
-/// exists. On macOS `/tmp`, `/var` and `/etc` are symlinks into `/private`, so
-/// this is what keeps the panel title showing the short form the user typed.
+/// Drop a leading `/private` when the shortened path leads to the same place. On
+/// macOS `/tmp`, `/var` and `/etc` are symlinks into `/private`, so this is what
+/// keeps the panel title showing the short form the user typed. Elsewhere
+/// `/private/x` and `/x` may well be two different directories.
 fn strip_private_prefix(path: PathBuf) -> PathBuf {
-    match path.strip_prefix("/private") {
-        Ok(rest) if !rest.as_os_str().is_empty() => {
-            let short = Path::new("/").join(rest);
-            if std::fs::symlink_metadata(&short).is_ok() {
-                short
-            } else {
-                path
-            }
-        }
-        _ => path,
+    let Ok(rest) = path.strip_prefix("/private") else {
+        return path;
+    };
+    let Some(first) = rest.components().next() else {
+        return path;
+    };
+    // Only the first component can be such a link; the rest is the same below it.
+    let leads_back = std::fs::canonicalize(Path::new("/").join(first))
+        .is_ok_and(|real| real == Path::new("/private").join(first));
+    if leads_back {
+        Path::new("/").join(rest)
+    } else {
+        path
     }
 }
 

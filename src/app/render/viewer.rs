@@ -1,7 +1,7 @@
 //! The F3 file viewer, which takes the whole screen.
 
 use super::notice_colour;
-use crate::app::App;
+use crate::app::{App, NoticeKind};
 use crate::terminal::move_cursor;
 use crate::utils::{style, text};
 
@@ -16,6 +16,9 @@ impl App {
         };
         // Scan only as far as this viewport needs, and clamp the scroll offset.
         viewer.prepare(content_height, cols);
+        if let Some(problem) = viewer.problem.take() {
+            self.notice = Some((format!("Cannot read on: {problem}"), NoticeKind::Error));
+        }
 
         // Header bar with the file path.
         let mut frame = format!(

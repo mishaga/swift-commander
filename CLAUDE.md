@@ -85,7 +85,8 @@ with its `render_x` in `render/dialogs.rs`, a `start_x`/`handle_x` pair, and a k
 in `handle_browser`. `Tab` and `Shift+Tab` walk the focus in opposite orders. `InfoDialog` is the richest example — it nests a
 `ListPicker` sub-modal (the owner/group choosers) and routes keys to it while open.
 
-Dialogs must fit any terminal from 30×6 up: take the width from `overlay::dialog_width`.
+Below 30×6 only a notice is drawn, and every key but `F10` is ignored (`App::too_small`).
+Dialogs must fit any terminal from there up: take the width from `overlay::dialog_width`.
 `box_overlay` shows only the part of a too tall body around the focused line, which it finds
 by `style::REVERSE`, so the focused control must be the first thing drawn reversed.
 
@@ -182,7 +183,8 @@ Three things about tar shape the code and are easy to regress:
 `style` ([src/utils/style.rs](src/utils/style.rs)) is mostly **terminal attributes**
 (reverse/bold/underline) so the user's own colour scheme shows through; only a few
 sparse foreground colours carry meaning (green = executable, purple = archive, blue =
-symlink / red = broken symlink, red status bar = a notice). Entry colour is decided in
+symlink / red = broken symlink; a notice turns the status bar green, yellow or red, see
+`NoticeKind`). Entry colour is decided in
 `colour_for()`, driven by `FileItem` flags (`is_executable()`, `is_archive()`,
 `is_symlink`/`link_broken`).
 
@@ -213,13 +215,20 @@ of them (or `text::printable`).
   and never overwrites: an entry that cannot be read (or is a pipe or a device) fails the
   job before anything is written, since a move would then delete it, and destinations are
   created exclusively. Paths inside it are `PathBuf`s, as names need not be UTF-8.
-  Directory modes and timestamps are applied last (`Op::StampDir`).
+  Directory modes and timestamps are applied last (`Op::StampDir`). A move flushes every
+  copy, and fails if that does, before the first source is removed.
 - `Removal` ([src/utils/removal.rs](src/utils/removal.rs)) deletes a tree entry by entry,
   relative to open directories, so that a directory swapped for a symlink meanwhile is not
   followed.
 
-Whether a name is free is a question for `fs_util::entry_exists`, not `exists`: the latter
-follows symlinks, so a broken one looks like a free name and gets written through.
+Whether a name is free is a question for `fs_util::entry_exists`, not `Path::exists`: the
+latter follows symlinks, so a broken one looks like a free name and gets written through.
+Even so the name may be taken a moment later, so entries are renamed with
+`fs_util::rename_new`, never with `fs::rename`, which replaces what is there.
+
+`metadata::copy` ([src/utils/metadata.rs](src/utils/metadata.rs)) gives a copy the mode,
+timestamps, extended attributes and ACL of its original, and the owner if it is a move. The
+order matters: `chown` clears set-id bits, so the mode comes after it (F2 too).
 
 ### Cross-platform & terminal
 
@@ -262,7 +271,7 @@ focus (and its place in `ORDER`) in `SettingsDialog`, a row in `render_settings_
 `paths::standardizing` ([src/utils/paths.rs](src/utils/paths.rs)) normalises paths
 with two deliberate surprises: `..` in an **absolute** path is resolved *through
 symlinks*, while in a relative path it is left alone; and a leading `/private` is
-dropped when the shortened path exists (which is what makes the panel show `/tmp/x`,
+dropped when the shortened path leads to the same place (which is what makes the panel show `/tmp/x`,
 not `/private/tmp/x`, on macOS). Both behaviours are user-visible in the panel title —
 keep them when touching this function.
 
@@ -282,25 +291,30 @@ keep them when touching this function.
 
 ## PR checks (GitHub Actions)
 
-[.github/workflows/check.yml](.github/workflows/check.yml) runs on every pull request:
+[.github/workflows/check.yml](.github/workflows/check.yml) runs on every pull request, and before every release:
 `fmt`, `clippy` (warnings are errors), `test-linux` and `test-macos`. Its Rust version is
-pinned to the one release.yml builds with; bump both together.
+pinned to the one release.yml builds with, and `rust-version` in `Cargo.toml` names the same
+one, as no older compiler is tested; bump all three together.
 
 ## Releases (GitHub Actions)
 
 [.github/workflows/release.yml](.github/workflows/release.yml) is started by hand
 (`workflow_dispatch`: the *Run workflow* button, or `gh workflow run release.yml`), always
 from `main` — semantic-release releases from no other branch. Merging to `main` releases
-nothing by itself, so several PRs can go out in one release. Five jobs:
+nothing by itself, so several PRs can go out in one release. Seven jobs; nothing is
+tagged before everything is tested and built:
 
-1. **`semantic-release`** ([.releaserc.json](.releaserc.json)) picks the next version
+1. **`version`** is a dry run of semantic-release ([.releaserc.json](.releaserc.json)),
+   which picks the next version
    from the Conventional Commits since the last tag, the most significant one winning —
    breaking change or type `release` → major, `feat` → minor, anything else → patch.
    Commits with scope `no-release` do not count towards the version; if there are no
    others, there is no release (and so no build). Tags are bare `X.Y.Z`, no `v` prefix.
    The version reaches the other jobs as the step output `version`, written to
-   `$GITHUB_OUTPUT` by `@semantic-release/exec`.
-2. **`build`** — a matrix of four targets (`{aarch64,x86_64}-unknown-linux-musl`,
+   `$GITHUB_OUTPUT` by `@semantic-release/exec` (`verifyReleaseCmd`, the last step a dry
+   run still executes a command for).
+2. **`check`** runs check.yml.
+3. **`build`** — a matrix of four targets (`{aarch64,x86_64}-unknown-linux-musl`,
    `{aarch64,x86_64}-apple-darwin`) cross-compiled on one Linux runner in
    `rust:1.101-trixie` with `cargo-zigbuild`. Before building it stamps the release
    version into `src/version.rs` and `Cargo.toml`, so the committed values are
@@ -308,16 +322,19 @@ nothing by itself, so several PRs can go out in one release. Five jobs:
    `swift-commander_<version>_<arch>.deb` by
    [.github/debian/build-deb.sh](.github/debian/build-deb.sh) from the
    [control template](.github/debian/control).
-3. **`publish`** attaches all four `sc-<os>-<arch>.tar.gz` and both `.deb` to the GitHub
+4. **`semantic-release`** pushes the tag and creates the GitHub release. It fails if the
+   version would not be the one that was built (`EXPECTED_VERSION`), or if `main` has
+   moved on meanwhile: then start the workflow again.
+5. **`publish`** attaches all four `sc-<os>-<arch>.tar.gz` and both `.deb` to the GitHub
    release in one go, so a release never carries only some platforms.
-4. **`homebrew`** renders [.github/homebrew/sc.rb](.github/homebrew/sc.rb) (version +
+6. **`homebrew`** renders [.github/homebrew/sc.rb](.github/homebrew/sc.rb) (version +
    the sha256 of each tarball, hashed from the release itself) and pushes it to
    `Formula/sc.rb` in the `mishaga/homebrew-tap` repository, so users install with
    `brew install mishaga/tap/sc`. Pushing to another repository needs the
    `HOMEBREW_TAP_TOKEN` secret (a fine-grained PAT, Contents read & write on the tap
    only). Change the formula in the template here, never in the tap — every release
    overwrites it. Renaming or adding a release asset means updating the template too.
-5. **`apt`** downloads the release's `.deb` files, turns them into a signed APT repository
+7. **`apt`** downloads the release's `.deb` files, turns them into a signed APT repository
    with [.github/debian/build-repo.sh](.github/debian/build-repo.sh) (`apt-ftparchive`,
    one suite `stable`, component `main`) and deploys it to GitHub Pages at
    `https://mishaga.github.io/sc`. The site is rebuilt from scratch every release and

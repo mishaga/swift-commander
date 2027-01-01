@@ -8,6 +8,9 @@ use crate::panel::Panel;
 use crate::settings::ColumnSettings;
 use crate::utils::{byte_size, date_format, style, text};
 
+/// Columns a size gets at most.
+const MAX_SIZE_WIDTH: usize = 12;
+
 /// Which optional columns a panel row shows, and whether sizes are compacted.
 /// Passed to the panel renderer so it needs nothing else from `App`.
 #[derive(Clone, Copy)]
@@ -48,13 +51,7 @@ pub(super) fn render_panel(
         file_rows,
     );
 
-    // Size column shows raw bytes, or compact human-readable values when the
-    // Ctrl+H toggle is on.
-    let size_text = |bytes: Option<u64>| match bytes {
-        None => "?".to_string(),
-        Some(bytes) if columns.human_sizes => byte_size::compact(bytes),
-        Some(bytes) => bytes.to_string(),
-    };
+    let size_text = |bytes| size_text(bytes, columns.human_sizes);
 
     // Column widths adapt to the content (capped so the name still fits); the
     // date columns are a fixed width (timestamps and their headers fit).
@@ -79,7 +76,7 @@ pub(super) fn render_panel(
             .map(|i| text::width(&size_text(i.size)))
             .max()
             .unwrap_or(4)
-            .clamp(4, 12),
+            .clamp(4, MAX_SIZE_WIDTH),
         created: "Created".len().max(date_format::WIDTH),
         modified: "Modified".len().max(date_format::WIDTH),
         inner: inner_width,
@@ -275,6 +272,20 @@ fn compose_row(
     }
     raw.push_str(name);
     text::fit(&raw, widths.inner)
+}
+
+/// The size column shows raw bytes, or compact human-readable values when the Ctrl+H
+/// toggle is on. A number too long for the column is compact in any case: cut, it
+/// would look like a smaller one.
+fn size_text(bytes: Option<u64>, human: bool) -> String {
+    let Some(bytes) = bytes else {
+        return "?".to_string();
+    };
+    let exact = bytes.to_string();
+    if human || exact.len() > MAX_SIZE_WIDTH {
+        return byte_size::compact(bytes);
+    }
+    exact
 }
 
 #[cfg(test)]

@@ -100,9 +100,15 @@ fn symlink_cycle_does_not_hang() {
 }
 
 #[test]
-fn private_prefix_is_dropped_only_when_the_short_form_exists() {
+fn private_prefix_is_dropped_only_when_the_short_form_is_the_same() {
+    // `/private` is where macOS keeps them; elsewhere these are unrelated.
+    let etc = if cfg!(target_os = "macos") {
+        "/etc"
+    } else {
+        "/private/etc"
+    };
     for (path, expected) in [
-        ("/private/etc", "/etc"),
+        ("/private/etc", etc),
         ("/private", "/private"),
         ("/privateer/etc", "/privateer/etc"),
         ("/private/sc-no-such", "/private/sc-no-such"),

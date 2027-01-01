@@ -32,7 +32,7 @@ fn archive_panel(dir: &TempDir) -> Panel {
 /// What the viewer would show of the selected entry.
 fn view(panel: &Panel) -> Result<Option<Vec<u8>>, String> {
     let source = panel.open_selected()?;
-    Ok(source.map(|mut source| source.read(100)))
+    Ok(source.map(|mut source| source.read(100).unwrap()))
 }
 
 #[test]

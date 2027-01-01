@@ -20,7 +20,7 @@ fn everything_is_deleted_in_slices() {
         j.advance();
     }
     assert_eq!(j.error, None);
-    assert!(!fs_util::exists(dir.join("tree")));
+    assert!(!fs_util::entry_exists(dir.join("tree")));
 }
 
 #[test]
@@ -31,8 +31,8 @@ fn failure_stops_the_job() {
     assert_eq!(j.progress().name, "2 items");
     j.advance();
     assert!(j.is_finished());
-    assert_eq!(j.error.as_deref(), Some("No such file or directory"));
-    assert!(fs_util::exists(dir.join("b")));
+    assert_eq!(j.error.as_deref(), Some("none: No such file or directory"));
+    assert!(fs_util::entry_exists(dir.join("b")));
 }
 
 #[test]
@@ -42,5 +42,5 @@ fn cancel_keeps_the_rest() {
     let mut j = job(&dir, &["a"]);
     j.cancel();
     assert!(j.is_finished() && j.was_cancelled);
-    assert!(fs_util::exists(dir.join("a")));
+    assert!(fs_util::entry_exists(dir.join("a")));
 }

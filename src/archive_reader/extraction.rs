@@ -42,7 +42,7 @@ impl Extraction {
             .map_err(|_| "cannot create a temporary directory")?;
         let started = Extraction::start_in(&scratch, reader, inner, is_directory);
         if started.is_none() {
-            let _ = fs_util::remove_item(&scratch);
+            fs_util::discard(&scratch);
         }
         started.ok_or_else(|| failure("extract", inner, b""))
     }
@@ -108,7 +108,7 @@ impl Extraction {
             Err(_) => None,
         };
         self.running = false;
-        // Not `fs_util::exists`: a member that is a symbolic link usually points
+        // Not `Path::exists`: a member that is a symbolic link usually points
         // at something that was not extracted alongside it, and following the
         // link here would read that as "nothing came out".
         let came_out = fs_util::entry_exists(&self.extracted);
@@ -157,7 +157,7 @@ impl Drop for Extraction {
             unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL) };
             let _ = self.child.wait();
         }
-        let _ = fs_util::remove_item(&self.scratch);
+        fs_util::discard(&self.scratch);
     }
 }
 

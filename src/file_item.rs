@@ -28,6 +28,8 @@ pub struct FileItem {
     pub link_target: Option<PathBuf>,
     /// True for a symlink whose target does not exist (a broken link).
     pub link_broken: bool,
+    /// True for a symlink to a directory, which Enter opens like one.
+    pub link_to_dir: bool,
 }
 
 impl FileItem {
@@ -45,6 +47,7 @@ impl FileItem {
             modified: None,
             link_target: None,
             link_broken: false,
+            link_to_dir: false,
         }
     }
 
@@ -63,6 +66,11 @@ impl FileItem {
             return "/";
         }
         " "
+    }
+
+    /// A directory, or a symlink to one.
+    pub fn leads_to_dir(&self) -> bool {
+        self.is_dir || self.link_to_dir
     }
 
     /// A regular file with any execute bit set (directories and symlinks
@@ -157,8 +165,10 @@ impl FileItem {
         } else {
             None
         };
-        // `exists` follows symlinks, so it is false for a broken link.
-        let link_broken = is_link && !fs_util::exists(full_path);
+        // `metadata` follows symlinks, so it fails for a broken link.
+        let target = is_link.then(|| fs::metadata(full_path).ok());
+        let link_broken = matches!(target, Some(None));
+        let link_to_dir = target.flatten().is_some_and(|m| m.is_dir());
 
         FileItem {
             name,
@@ -172,6 +182,7 @@ impl FileItem {
             modified,
             link_target,
             link_broken,
+            link_to_dir,
         }
     }
 }

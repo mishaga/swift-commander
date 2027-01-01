@@ -23,9 +23,9 @@ fn file_source_reads_in_chunks() {
     let dir = TempDir::new();
     let mut source = FileByteSource::new(dir.file("a", "hello")).unwrap();
     assert_eq!(source.size(), 5);
-    assert_eq!(source.read(3), b"hel");
-    assert_eq!(source.read(3), b"lo");
-    assert!(source.read(3).is_empty());
+    assert_eq!(source.read(3).unwrap(), b"hel");
+    assert_eq!(source.read(3).unwrap(), b"lo");
+    assert!(source.read(3).unwrap().is_empty());
 }
 
 #[test]
@@ -33,7 +33,30 @@ fn file_source_survives_unreadable_files() {
     let dir = TempDir::new();
     assert!(FileByteSource::new(dir.join("none")).is_err());
     // A directory opens, but reading it is an error.
-    assert!(FileByteSource::new(dir.path()).unwrap().read(3).is_empty());
+    assert!(FileByteSource::new(dir.path()).unwrap().read(3).is_err());
+}
+
+#[test]
+fn failed_read_is_not_taken_for_the_end() {
+    struct Failing(DataByteSource);
+    impl ByteSource for Failing {
+        fn size(&self) -> u64 {
+            100
+        }
+        fn read(&mut self, count: usize) -> io::Result<Vec<u8>> {
+            match self.0.read(count)? {
+                data if data.is_empty() => Err(io::Error::from_raw_os_error(libc::EIO)),
+                data => Ok(data),
+            }
+        }
+    }
+    let source = Failing(DataByteSource::new(b"one\ntwo".to_vec()));
+    let mut v = FileViewer::new(String::new(), Box::new(source), false);
+    assert_eq!(shown(&mut v), ["one", "two"]);
+    assert_eq!(v.problem.take().as_deref(), Some("Input/output error"));
+    assert!(!v.position(VIEWPORT, COLS).complete);
+    shown(&mut v); // it is reported once
+    assert_eq!(v.problem, None);
 }
 
 #[test]

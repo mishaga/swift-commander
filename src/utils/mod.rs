@@ -6,6 +6,7 @@ pub mod char_width;
 pub mod date_format;
 pub mod executable;
 pub mod fs_util;
+pub mod metadata;
 pub mod paths;
 pub mod removal;
 pub mod style;

@@ -1,19 +1,16 @@
-use std::os::unix::fs::PermissionsExt;
-
 use super::*;
-use crate::test_support::{TempDir, tool};
+use crate::test_support::TempDir;
 
 #[test]
-fn exists_and_is_directory_follow_symlinks() {
+fn kinds_of_entries_are_told_apart() {
     let dir = TempDir::new();
     let file = dir.file("file", "");
     dir.dir("sub");
     let to_dir = dir.symlink("sub", "to-dir");
     let broken = dir.symlink("nowhere", "broken");
 
-    assert!(exists(&file) && !is_directory(&file));
-    assert!(exists(&to_dir) && is_directory(&to_dir));
-    assert!(!exists(&broken) && !is_directory(&broken));
+    assert!(is_directory(&to_dir));
+    assert!(!is_directory(&file) && !is_directory(&broken));
     assert!(entry_exists(&broken) && !entry_exists(dir.join("none")));
     assert!(is_regular_file(&file) && !is_regular_file(&to_dir));
 }
@@ -27,7 +24,7 @@ fn remove_item_removes_files_and_trees() {
     remove_item(&file).unwrap();
     remove_item(dir.join("tree")).unwrap();
 
-    assert!(!exists(&file) && !exists(dir.join("tree")));
+    assert!(!entry_exists(&file) && !entry_exists(dir.join("tree")));
     assert!(remove_item(&file).is_err());
 }
 
@@ -40,57 +37,61 @@ fn remove_item_does_not_follow_a_symlink() {
     remove_item(&link).unwrap();
 
     assert!(fs::symlink_metadata(&link).is_err());
-    assert!(exists(&kept));
+    assert!(entry_exists(&kept));
 }
 
 #[test]
-fn move_item_renames_within_a_filesystem() {
+fn renaming_never_replaces_an_entry() {
     let dir = TempDir::new();
-    let src = dir.file("a", "text");
-    let dst = dir.join("b");
-
-    move_item(&src, &dst).unwrap();
-
-    assert!(!exists(&src));
-    assert_eq!(fs::read_to_string(&dst).unwrap(), "text");
-    assert!(move_item(&src, &dst).is_err());
-}
-
-#[test]
-fn copy_tree_keeps_structure_modes_and_links() {
-    let dir = TempDir::new();
-    dir.file("src/b", "two");
-    dir.file("src/sub/a", "one");
-    dir.symlink("sub/a", "src/link");
-    dir.chmod("src/b", 0o640);
-    dir.chmod("src/sub", 0o700);
-
-    copy_tree(dir.join("src"), dir.join("dst")).unwrap();
-
-    assert_eq!(fs::read_to_string(dir.join("dst/sub/a")).unwrap(), "one");
-    assert_eq!(
-        fs::read_link(dir.join("dst/link")).unwrap(),
-        Path::new("sub/a")
-    );
-    for (name, mode) in [("b", 0o640), ("sub", 0o700)] {
-        let original = fs::metadata(dir.join(&format!("src/{name}"))).unwrap();
-        let copy = fs::metadata(dir.join(&format!("dst/{name}"))).unwrap();
-        assert_eq!(copy.permissions().mode() & 0o777, mode);
-        assert_eq!(copy.modified().unwrap(), original.modified().unwrap());
+    let file = dir.file("file", "new");
+    dir.file("taken", "old");
+    dir.dir("empty");
+    dir.symlink("nowhere", "broken");
+    for taken in ["taken", "empty", "broken"] {
+        let error = rename_new(&file, dir.join(taken)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{taken}");
     }
+    assert_eq!(fs::read_to_string(dir.join("taken")).unwrap(), "old");
+    // A plain rename lets a directory replace an empty one.
+    dir.file("full/inner", "");
+    assert!(rename_new(dir.join("full"), dir.join("empty")).is_err());
+
+    rename_new(&file, dir.join("free")).unwrap();
+    assert_eq!(fs::read_to_string(dir.join("free")).unwrap(), "new");
+    let error = rename_new(&file, dir.join("other")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
 }
 
 #[test]
-fn copy_tree_reports_a_missing_source() {
+fn letter_case_can_be_changed_by_renaming() {
     let dir = TempDir::new();
-    assert!(copy_tree(dir.join("none"), dir.join("dst")).is_err());
+    rename_new(dir.file("readme", ""), dir.join("README")).unwrap();
+    let names: Vec<_> = children(Path::new(&dir.path())).unwrap();
+    assert_eq!(names, [PathBuf::from(dir.join("README"))]);
 }
 
 #[test]
-fn copy_tree_refuses_a_pipe() {
+fn interrupted_read_is_repeated() {
+    struct Interrupted(bool);
+    impl Read for Interrupted {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if std::mem::replace(&mut self.0, true) {
+                buffer[0] = b'x';
+                return Ok(1);
+            }
+            Err(io::ErrorKind::Interrupted.into())
+        }
+    }
+    let mut buffer = [0; 4];
+    assert_eq!(read(&mut Interrupted(false), &mut buffer).unwrap(), 1);
+    assert_eq!(buffer[0], b'x');
+}
+
+#[test]
+fn files_and_directories_are_flushed() {
     let dir = TempDir::new();
-    tool(&dir.path(), "mkfifo", &["pipe"]);
-    assert!(copy_tree(dir.join("pipe"), dir.join("dst")).is_err());
+    flush(&File::create(dir.join("a")).unwrap()).unwrap();
+    flush(&File::open(dir.path()).unwrap()).unwrap();
 }
 
 #[test]
@@ -169,4 +170,40 @@ fn to_string_converts_a_path() {
     assert_eq!(to_string("/a/b"), "/a/b");
     let broken = std::ffi::OsStr::from_bytes(b"\xef.txt");
     assert_eq!(to_string(broken), "\u{FFFD}.txt");
+}
+
+#[test]
+fn write_protected_tree_is_discarded() {
+    let dir = TempDir::new();
+    let kept = dir.file("outside/file", "");
+    dir.chmod("outside", 0o555);
+    dir.file("tree/locked/closed/file", "");
+    dir.symlink("../../outside", "tree/locked/link");
+    dir.chmod("tree/locked/closed", 0);
+    dir.chmod("tree/locked", 0o555);
+    discard(Path::new(&dir.join("tree")));
+    assert!(!entry_exists(dir.join("tree")));
+    assert!(entry_exists(&kept)); // neither removed nor unlocked
+    let mode = fs::metadata(dir.join("outside")).unwrap().mode();
+    assert_eq!(mode & 0o777, 0o555);
+    dir.chmod("outside", 0o755);
+}
+
+#[test]
+fn write_protected_directory_is_moved_with_its_mode() {
+    let dir = TempDir::new();
+    dir.file("from/locked/file", "");
+    dir.dir("to");
+    dir.chmod("from/locked", 0o555);
+    let (src, dst) = (dir.join("from/locked"), dir.join("to/locked"));
+    let (src, dst) = (Path::new(&src), Path::new(&dst));
+    let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o777;
+
+    fs::create_dir(dst).unwrap();
+    assert!(rename_new_unlocked(src, dst).is_err());
+    assert_eq!(mode(src), 0o555); // as it was after a failure, too
+    fs::remove_dir(dst).unwrap();
+    rename_new_unlocked(src, dst).unwrap();
+    assert_eq!(mode(dst), 0o555);
+    dir.chmod("to/locked", 0o755);
 }
