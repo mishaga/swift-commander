@@ -2,11 +2,14 @@
 //! rather than methods: the overlay chain in `render` needs `&mut` on one dialog
 //! while reading other parts of `App`.
 
+use std::fs::Metadata;
+
 use super::overlay::{
     box_overlay, button_row, dialog_width, error_line, progress_bar, scrolled_to,
 };
 use crate::components::owner_group_selector::OwnerGroupSelector;
 use crate::components::permissions_editor::PermissionsEditor;
+use crate::dialogs::conflict_dialog::{ConflictChoice, ConflictDialog};
 use crate::dialogs::copy_dialog::{CopyDialog, CopyFocus};
 use crate::dialogs::delete_dialog::{DeleteDialog, DeleteFocus};
 use crate::dialogs::editor_dialog::{self, EditorDialog, EditorFocus};
@@ -18,7 +21,7 @@ use crate::dialogs::list_picker::ListPicker;
 use crate::dialogs::make_file_dialog::{MakeFileDialog, MakeFileFocus};
 use crate::dialogs::mkdir_dialog::{MkdirDialog, MkdirFocus};
 use crate::dialogs::settings_dialog::{SettingsDialog, SettingsFocus};
-use crate::utils::{byte_size, date_format, fs_util, style, text, trash};
+use crate::utils::{byte_size, date_format, fs_util, paths, style, text, trash};
 
 pub(super) fn render_copy_dialog(d: &CopyDialog, rows: usize, cols: usize) -> String {
     let width = dialog_width(cols, 6, 44, 64);
@@ -65,6 +68,81 @@ pub(super) fn render_copy_dialog(d: &CopyDialog, rows: usize, cols: usize) -> St
     body.push(button_row(&["Cancel", d.verb()], focused, inner_w));
 
     box_overlay(d.verb(), &body, width, rows, cols)
+}
+
+/// What to do about a name that is taken: both entries, and a row for each choice, the
+/// focused one reversed (in the row with the name field, its caret is).
+pub(super) fn render_conflict_dialog(d: &ConflictDialog, rows: usize, cols: usize) -> String {
+    const RENAME: &str = "   Rename to ";
+    let width = dialog_width(cols, 6, 44, 64);
+    let inner_w = width - 2;
+    let Some(conflict) = d.current() else {
+        return String::new();
+    };
+
+    let dest = &conflict.request.dest;
+    let name = fs_util::to_string(paths::last_component(dest));
+    let place = fs_util::to_string(paths::deleting_last_component(dest));
+    let mut body = vec![
+        text::fit(&format!(" \"{name}\" already exists"), inner_w),
+        text::fit_tail(&format!(" in {place}"), inner_w),
+        text::spaces(inner_w),
+        text::fit(
+            &format!(" There: {}", description(&conflict.existing)),
+            inner_w,
+        ),
+    ];
+    if let Some(original) = &conflict.original {
+        let line = format!(" New:   {}", description(original));
+        body.push(text::fit(&line, inner_w));
+    }
+    if !conflict.can_replace {
+        body.push(text::fit(" It cannot replace itself.", inner_w));
+    } else if conflict.existing.is_dir() {
+        body.push(text::fit(" Replacing removes all its contents.", inner_w));
+    }
+    body.push(error_line(d.error.as_deref(), inner_w));
+
+    let count = d.pending_count();
+    for choice in d.choices() {
+        let is_focused = choice == d.focus;
+        let label = match choice {
+            ConflictChoice::Rename => {
+                let field_w = inner_w.saturating_sub(text::width(RENAME) + 1);
+                body.push(format!("{RENAME}{} ", d.field.render(field_w, is_focused)));
+                continue;
+            }
+            ConflictChoice::Skip => "Skip".to_string(),
+            ConflictChoice::Replace => "Replace".to_string(),
+            ConflictChoice::SkipAll => format!("Skip all {count}"),
+            ConflictChoice::ReplaceAll => match d.replaceable() {
+                (all, 0) => format!("Replace all {all}"),
+                (all, directories) => format!("Replace all {all} (directories: {directories})"),
+            },
+            ConflictChoice::RenameAll => format!("Rename all {count}"),
+            ConflictChoice::Cancel => "Cancel".to_string(),
+        };
+        let row = text::fit(&format!("   {label}"), inner_w);
+        body.push(if is_focused {
+            format!("{}{row}{}", style::REVERSE, style::RESET)
+        } else {
+            row
+        });
+    }
+
+    box_overlay(d.mode.verb(), &body, width, rows, cols)
+}
+
+/// An entry in a few words, to be compared with another one.
+fn description(meta: &Metadata) -> String {
+    let modified = date_format::compact(meta.modified().ok());
+    if meta.is_dir() {
+        format!("directory, {modified}")
+    } else if meta.is_symlink() {
+        format!("symlink, {modified}")
+    } else {
+        format!("{}, {modified}", byte_size::human(meta.len()))
+    }
 }
 
 /// A help modal: a `key  description` table sized to its widest row, with a

@@ -66,6 +66,7 @@ fn handlers_ignore_keys_when_their_dialog_is_closed() {
     let mut app = App::new();
     app.notice = None;
     app.handle_copy_dialog(Key::Enter);
+    app.handle_conflict_dialog(Key::Enter);
     app.handle_mkdir_dialog(Key::Enter);
     app.handle_delete_dialog(Key::Enter);
     app.handle_info_dialog(Key::Enter);

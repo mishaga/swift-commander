@@ -8,25 +8,31 @@
 //! slices.
 //!
 //! When `is_move` is set the source trees are removed once the copy completes
-//! successfully; this is how a cross-filesystem move is carried out (a
-//! same-filesystem move is an instant rename handled by `App`, never reaching
-//! this type). A cancelled or failed job leaves the sources untouched and
-//! removes only the partially-written destination — destinations already
-//! completed stay in place. Only when everything has been copied are the sources
-//! removed, once the copies are safely on the disk; a cancel then keeps what is left of them, and the copies.
+//! successfully. That is only how a move to another filesystem is carried out: a job
+//! that is `renaming_first` simply renames what stays within one. A cancelled or failed
+//! job leaves the sources untouched and removes only the partially-written destination
+//! — destinations already completed stay in place. Only when everything has been copied
+//! are the sources removed, once the copies are safely on the disk; a cancel then keeps
+//! what is left of them, and the copies.
 //!
-//! Nothing is skipped and nothing is overwritten. An entry that cannot be read
-//! or copied (a pipe, a device) fails the job before it writes anything, because
-//! a move would go on to delete it; and every destination is created exclusively,
-//! because a name that was free when the dialog checked may be taken by now.
+//! Nothing is skipped, and nothing is overwritten unless the request says so
+//! (`CopyRequest::replaces`). Even then the copy is first completed in a hidden
+//! directory beside the old entry, which stays untouched until the two are exchanged.
+//! An entry that cannot be read or copied (a pipe, a device) fails the job before it
+//! writes anything, because a move would go on to delete it; and every destination is
+//! created exclusively, because a name that was free when the dialog checked may be
+//! taken by now.
 
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::vec;
 
+use super::copy_dialog::CopyRequest;
 use super::job::{Job, Pace, Progress};
+use crate::utils::fs_util::EntryId;
 use crate::utils::removal::Removal;
 use crate::utils::{byte_size, fs_util, metadata, paths};
 
@@ -52,6 +58,12 @@ enum Op {
         dst: PathBuf,
         meta: Metadata,
     },
+    /// Put a complete copy in the place of the entry it replaces.
+    Replace {
+        staged: PathBuf,
+        dst: PathBuf,
+        victim: EntryId,
+    },
 }
 
 const CHUNK_SIZE: usize = 256 * 1024;
@@ -65,6 +77,9 @@ const OPERATION_COST: usize = 16 * 1024;
 struct Root {
     source: PathBuf,
     dest: PathBuf,
+    /// What to remove if it is left unfinished: `dest`, or the directory the copy is
+    /// prepared in when it is to replace something.
+    partial: PathBuf,
     first_op: usize,
 }
 
@@ -80,12 +95,12 @@ enum Stage {
 
 /// Progress of the walk over the source trees.
 struct Scan {
-    /// The next root to walk.
-    root: usize,
-    /// Entries of the current one still to look at, the next one last.
+    /// Entries of the current root still to look at, the next one last.
     pending: Vec<(PathBuf, PathBuf)>,
     /// Directories of the current one, parents before their children.
     stamps: Vec<Op>,
+    /// What comes last for the current one, if it replaces something.
+    replacement: Option<Op>,
 }
 
 pub struct CopyJob {
@@ -100,6 +115,16 @@ pub struct CopyJob {
     pub error: Option<String>,
 
     stage: Stage,
+    root_count: usize,
+    dest_name: OsString,
+    /// Whether to try renaming an entry before copying it.
+    renames: bool,
+    /// Whether the copies have to be on the disk before the job goes on, because
+    /// something is removed on the strength of them.
+    flushes: bool,
+    /// Roots not looked at yet.
+    waiting: vec::IntoIter<CopyRequest>,
+    /// Those to be copied; what could be renamed is not among them.
     roots: Vec<Root>,
     ops: Vec<Op>,
     op_index: usize,
@@ -111,54 +136,71 @@ pub struct CopyJob {
     /// The destination of the root being copied, once this job has created it —
     /// so what was there before, or appeared meanwhile, is never removed.
     partial: Option<PathBuf>,
+    /// A replaced entry being removed.
+    discarding: Option<Removal>,
 }
 
 impl CopyJob {
+    /// Copy or move each source to a destination that must be free.
     pub fn new(pairs: Vec<(PathBuf, PathBuf)>, is_move: bool) -> CopyJob {
+        let request = |(source, dest)| CopyRequest {
+            source,
+            dest,
+            is_dir: false, // the scan finds out
+            replaces: None,
+        };
+        CopyJob::of_requests(pairs.into_iter().map(request).collect(), is_move)
+    }
+
+    pub fn of_requests(requests: Vec<CopyRequest>, is_move: bool) -> CopyJob {
+        let dest_name = requests
+            .first()
+            .map(|request| paths::last_component(&request.dest))
+            .unwrap_or_default();
         CopyJob {
             is_move,
             total_bytes: 0,
             copied_bytes: 0,
-            current_name: pairs
-                .first()
-                .map(|(_, dest)| name_of(dest))
-                .unwrap_or_default(),
+            current_name: fs_util::to_string(&dest_name),
             is_finished: false,
             was_cancelled: false,
             error: None,
             stage: Stage::Scanning(Scan {
-                root: 0,
                 pending: Vec::new(),
                 stamps: Vec::new(),
+                replacement: None,
             }),
-            roots: pairs
-                .into_iter()
-                .map(|(source, dest)| Root {
-                    source,
-                    dest,
-                    first_op: 0,
-                })
-                .collect(),
+            root_count: requests.len(),
+            dest_name,
+            renames: false,
+            flushes: is_move || requests.iter().any(|request| request.replaces.is_some()),
+            waiting: requests.into_iter(),
+            roots: Vec::new(),
             ops: Vec::new(),
             op_index: 0,
             input: None,
             output: None,
             current_meta: None,
             partial: None,
+            discarding: None,
         }
+    }
+
+    /// Have every entry renamed if possible, and copied only if that would take it to
+    /// another filesystem. Its source is then gone even if this is not a move.
+    pub fn renaming_first(mut self) -> CopyJob {
+        self.renames = true;
+        self
     }
 
     /// Number of top-level entries in the job.
     pub fn root_count(&self) -> usize {
-        self.roots.len()
+        self.root_count
     }
 
     /// Name of the destination — meaningful only when `root_count()` is 1.
     pub fn dest_name(&self) -> OsString {
-        self.roots
-            .first()
-            .map(|root| paths::last_component(&root.dest))
-            .unwrap_or_default()
+        self.dest_name.clone()
     }
 
     /// Copy progress in `0…1`. Treated as complete when there is nothing to copy
@@ -181,15 +223,8 @@ impl CopyJob {
             // The tree is complete: its directories are stamped once everything
             // is in them, children before their parents.
             self.ops.extend(scan.stamps.drain(..).rev());
-            match self.roots.get_mut(scan.root) {
-                Some(root) => {
-                    root.first_op = self.ops.len();
-                    scan.pending.push((root.source.clone(), root.dest.clone()));
-                    scan.root += 1;
-                }
-                None => self.stage = Stage::Copying,
-            }
-            return Ok(());
+            self.ops.extend(scan.replacement.take());
+            return self.begin_root();
         };
 
         let unreadable = |e: io::Error| format!("cannot read {}", fs_util::explain(&src, &e));
@@ -219,6 +254,97 @@ impl CopyJob {
         Ok(())
     }
 
+    /// Go on to the next root: rename it, or else have it scanned.
+    fn begin_root(&mut self) -> Result<(), String> {
+        let Some(request) = self.waiting.next() else {
+            self.stage = Stage::Copying;
+            return Ok(());
+        };
+        let CopyRequest {
+            source,
+            dest,
+            replaces,
+            ..
+        } = request;
+        if self.renames {
+            let renamed = match replaces {
+                Some(victim) => fs_util::replace(&source, &dest, victim),
+                None => fs_util::rename_new_unlocked(&source, &dest).map(|()| None),
+            };
+            match renamed {
+                Ok(aside) => {
+                    self.discard(aside);
+                    return Ok(());
+                }
+                // Another filesystem, or a layered one that cannot move a directory.
+                Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
+                Err(e) => return Err(fs_util::explain(&source, &e)),
+            }
+        }
+
+        let first_op = self.ops.len();
+        let mut replacement = None;
+        let (partial, target) = match replaces {
+            None => (dest.clone(), dest.clone()),
+            Some(victim) => {
+                // Only named here, and made when it is its turn: the source may be a
+                // directory around it, and would be scanned with it.
+                let place = paths::deleting_last_component(&dest);
+                let staging = fs_util::temp_path(Path::new(&place), ".sc-copy-");
+                let staged = staging.join(paths::last_component(&dest));
+                self.ops.push(Op::MakeDir {
+                    dst: staging.clone(),
+                });
+                replacement = Some(Op::Replace {
+                    staged: staged.clone(),
+                    dst: dest.clone(),
+                    victim,
+                });
+                (staging, staged)
+            }
+        };
+        if let Stage::Scanning(scan) = &mut self.stage {
+            scan.pending.push((source.clone(), target));
+            scan.replacement = replacement;
+        }
+        self.roots.push(Root {
+            source,
+            dest,
+            partial,
+            first_op,
+        });
+        Ok(())
+    }
+
+    /// Go on to remove a replaced entry that was set aside. A cancel does not save it:
+    /// the new one is in its place.
+    fn discard(&mut self, aside: Option<PathBuf>) {
+        self.discarding = aside.clone().map(Removal::of_leftovers);
+        self.partial = aside;
+    }
+
+    /// Remove one more entry of it. What cannot be removed is reported, but stops
+    /// nothing.
+    fn discard_more(&mut self) {
+        let Some(removal) = &mut self.discarding else {
+            return;
+        };
+        match removal.step() {
+            Ok(true) => {}
+            Ok(false) => {
+                self.discarding = None;
+                self.partial = None;
+            }
+            Err(e) => {
+                let place = self.partial.as_deref().map(name_of).unwrap_or_default();
+                let reason = fs_util::explain(&removal.failed, &e);
+                self.error.get_or_insert(format!(
+                    "replaced, but the old one is still in {place}: {reason}"
+                ));
+            }
+        }
+    }
+
     // MARK: - Copying
 
     /// Perform up to roughly `max_bytes` of work, then return so the caller can
@@ -230,6 +356,11 @@ impl CopyJob {
         let mut budget = max_bytes;
 
         while budget > 0 && !self.is_finished {
+            if self.discarding.is_some() {
+                budget = budget.saturating_sub(OPERATION_COST);
+                self.discard_more();
+                continue;
+            }
             match &mut self.stage {
                 Stage::Scanning(_) => {
                     budget = budget.saturating_sub(OPERATION_COST);
@@ -272,9 +403,10 @@ impl CopyJob {
                     if let Some(meta) = self.current_meta.take() {
                         metadata::copy(input, output, &meta, self.is_move);
                     }
-                    if self.is_move {
-                        // The source is going to be deleted, so the copy has to be
-                        // on the disk by then, and not just on its way there.
+                    if self.flushes {
+                        // The source, or what the copy replaces, is going to be
+                        // deleted, so the copy has to be on the disk by then, and not
+                        // just on its way there.
                         if let Err(e) = fs_util::flush(output) {
                             let problem = format!(
                                 "cannot write {}: {}",
@@ -310,6 +442,7 @@ impl CopyJob {
                 return;
             }
             budget = budget.saturating_sub(OPERATION_COST);
+            let mut replaced = None;
             let started = match &self.ops[self.op_index] {
                 Op::MakeDir { dst } => fs_util::create_private_dir(dst)
                     .map_err(|e| format!("cannot create {}", fs_util::explain(dst, &e))),
@@ -323,6 +456,17 @@ impl CopyJob {
                 Op::StampDir { src, dst, meta } => self
                     .finish_directory(src, dst, meta)
                     .map_err(|e| format!("cannot write {}", fs_util::explain(dst, &e))),
+                Op::Replace {
+                    staged,
+                    dst,
+                    victim,
+                } => fs_util::replace(staged, dst, *victim)
+                    .map(|aside| {
+                        replaced = aside;
+                        // Empty by now.
+                        let _ = fs::remove_dir(paths::deleting_last_component(staged));
+                    })
+                    .map_err(|e| format!("cannot replace {}", fs_util::explain(dst, &e))),
                 Op::CopyFile { src, dst, meta } => {
                     self.current_name = name_of(dst);
                     match open_pair(src, dst) {
@@ -341,12 +485,15 @@ impl CopyJob {
                 return;
             }
             if let Ok(i) = self.root_at(self.op_index) {
-                self.partial = Some(self.roots[i].dest.clone());
+                self.partial = Some(self.roots[i].partial.clone());
             }
             // A file is done only when its bytes are: the next iterations stream
             // them.
             if self.input.is_none() {
                 self.advance();
+            }
+            if replaced.is_some() {
+                self.discard(replaced);
             }
         }
     }
@@ -358,7 +505,7 @@ impl CopyJob {
             return Ok(());
         };
         metadata::copy(&original, &copy, meta, self.is_move);
-        if self.is_move {
+        if self.flushes {
             fs_util::flush(&copy)?;
         }
         Ok(())
@@ -446,6 +593,7 @@ impl CopyJob {
     /// written, if the job got as far as creating it.
     fn stop(&mut self) {
         self.close_streams();
+        self.discarding = None;
         match self.partial.take() {
             Some(dest) => self.stage = Stage::Cleaning(Removal::of_leftovers(dest)),
             None => self.is_finished = true,
@@ -476,6 +624,15 @@ impl Job for CopyJob {
 
     fn progress(&self) -> Progress {
         let title = if self.is_move { "Moving" } else { "Copying" };
+        if let Some(removal) = &self.discarding {
+            return Progress {
+                title,
+                name: self.current_name.clone(),
+                fraction: None,
+                detail: format!("Removing the replaced: {}", removal.removed),
+                can_cancel: true,
+            };
+        }
         let (fraction, detail) = match &self.stage {
             Stage::Scanning(_) => (None, format!("Scanning: {} found", self.ops.len())),
             Stage::Copying => (

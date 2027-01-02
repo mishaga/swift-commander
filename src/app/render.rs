@@ -34,6 +34,8 @@ impl App {
         // Modal overlays draw on top of the panels.
         if let Some(dialog) = self.copy_dialog.as_ref() {
             frame += &render_copy_dialog(dialog, rows, cols);
+        } else if let Some(dialog) = self.conflict_dialog.as_ref() {
+            frame += &render_conflict_dialog(dialog, rows, cols);
         } else if let Some(dialog) = self.mkdir_dialog.as_ref() {
             frame += &render_mkdir_dialog(dialog, rows, cols);
         } else if let Some(dialog) = self.delete_dialog.as_ref() {

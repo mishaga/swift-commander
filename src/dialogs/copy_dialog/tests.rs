@@ -29,14 +29,13 @@ fn single_entry_can_be_renamed_on_the_way() {
 
 #[test]
 fn bad_single_name_returns_to_the_field() {
-    let dir = TempDir::new();
-    dir.file("a", "");
-    let mut d = dialog(&["a"], &dir.path());
+    let mut d = dialog(&["a"], "/");
+    d.handle(Key::Char('/'));
     d.focus = CopyFocus::Copy;
     assert!(matches!(d.handle(Key::Enter), CopyOutcome::Stay));
-    assert_eq!(d.error.as_deref(), Some("Target already exists"));
+    assert_eq!(d.error.as_deref(), Some("Name cannot contain '/'"));
     assert!(d.focus == CopyFocus::Field);
-    d.handle(Key::Char('2'));
+    d.handle(Key::Backspace);
     assert!(d.error.is_none());
 }
 
@@ -49,15 +48,6 @@ fn marked_set_keeps_its_names() {
     };
     let dests: Vec<_> = requests.into_iter().map(|r| r.dest).collect();
     assert_eq!(dests, [dir.join("a"), dir.join("b")].map(PathBuf::from));
-}
-
-#[test]
-fn marked_set_never_overwrites() {
-    let dir = TempDir::new();
-    dir.symlink("nowhere", "b"); // broken, but there
-    let mut d = dialog(&["a", "b"], &dir.path());
-    assert!(matches!(d.handle(Key::Enter), CopyOutcome::Stay));
-    assert_eq!(d.error.as_deref(), Some("\"b\" already exists"));
 }
 
 #[test]

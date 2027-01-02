@@ -1,5 +1,5 @@
 use super::*;
-use crate::dialogs::copy_dialog::{CopyItem, CopyMode};
+use crate::dialogs::copy_dialog::{CopyItem, CopyMode, CopyRequest};
 use crate::dialogs::copy_job::CopyJob;
 use crate::dialogs::info_dialog::InfoKind;
 use crate::dialogs::job::Job;
@@ -51,6 +51,24 @@ fn dialogs_are_rectangular_at_any_size() {
             let mut d = CopyDialog::new(items, dir.path(), CopyMode::Move);
             d.error = Some("a problem".to_string());
             assert_fits(&render_copy_dialog(&d, rows, cols), rows, cols);
+        }
+        for names in [vec![name], vec![name, "b"]] {
+            let request = |name: &&str| CopyRequest {
+                source: dir.file(&format!("from/{name}"), "").into(),
+                dest: dir.dir(&format!("to/{name}")).into(),
+                is_dir: false,
+                replaces: None,
+            };
+            let requests = names.iter().map(request).collect();
+            let mut d = ConflictDialog::new(requests, CopyMode::Move, None);
+            d.proceed();
+            d.error = Some("a problem".to_string());
+            for _ in d.choices() {
+                let overlay = render_conflict_dialog(&d, rows, cols);
+                assert_fits(&overlay, rows, cols);
+                assert!(overlay.contains(style::REVERSE), "the focus is out of view");
+                d.handle(Key::Down);
+            }
         }
         for (count, is_dir) in [(1, true), (1, false), (2, true), (2, false)] {
             let targets = vec![(name.into(), name.into()); count];

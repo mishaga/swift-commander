@@ -40,8 +40,9 @@ pub struct ExtractJob {
     /// them are moved out of it.
     extraction: Option<Extraction>,
     /// Unpacked entries, and where they go.
-    unpacked: VecDeque<(PathBuf, PathBuf)>,
-    /// `Some` while one is being copied there because it cannot be moved.
+    unpacked: VecDeque<CopyRequest>,
+    /// `Some` while one is being copied there because it cannot be moved, or replaces
+    /// another.
     carrying: Option<CopyJob>,
     /// Temporary directory being removed, with whatever is still in it.
     leftovers: Option<Removal>,
@@ -102,8 +103,8 @@ impl ExtractJob {
             self.is_finished = true;
             return Ok(Pace::Busy);
         }
-        if let Some((file, dest)) = self.unpacked.pop_front() {
-            self.deliver(file, dest)?;
+        if let Some(request) = self.unpacked.pop_front() {
+            self.deliver(request)?;
             return Ok(Pace::Busy);
         }
         if let Some(extraction) = &mut self.extraction {
@@ -136,31 +137,38 @@ impl ExtractJob {
 
     /// Pair the unpacked `files` with their destinations. A hard link whose bytes
     /// belong to another entry goes first, while that one is still there.
-    fn deliveries(&mut self, files: Vec<PathBuf>) -> VecDeque<(PathBuf, PathBuf)> {
+    fn deliveries(&mut self, files: Vec<PathBuf>) -> VecDeque<CopyRequest> {
         let reader = &self.reader;
         let (links, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.batch)
             .into_iter()
             .zip(files)
             .partition(|(request, _)| reader.is_hard_link(&request.source));
         let all = links.into_iter().chain(others);
-        all.map(|(request, file)| (file, request.dest)).collect()
+        all.map(|(request, file)| CopyRequest {
+            source: file,
+            ..request
+        })
+        .collect()
     }
 
-    /// Put an unpacked entry where it belongs.
-    fn deliver(&mut self, file: PathBuf, dest: PathBuf) -> Result<(), String> {
+    /// Put an unpacked entry where it belongs: move it, unless another one still needs it.
+    fn deliver(&mut self, request: CopyRequest) -> Result<(), String> {
+        let CopyRequest { source, dest, .. } = &request;
         let is_shared = self
             .unpacked
             .iter()
-            .any(|(other, _)| file.starts_with(other));
-        if !is_shared {
-            match fs_util::rename_new_unlocked(&file, &dest) {
+            .any(|other| source.starts_with(&other.source));
+        if !is_shared && request.replaces.is_none() {
+            match fs_util::rename_new_unlocked(source, dest) {
                 Ok(()) => return Ok(()),
                 // A layered filesystem may be unable to move a directory.
                 Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
-                Err(e) => return Err(format!("cannot write {}", fs_util::explain(&dest, &e))),
+                Err(e) => return Err(format!("cannot write {}", fs_util::explain(dest, &e))),
             }
         }
-        self.carrying = Some(CopyJob::new(vec![(file, dest)], false));
+        // What is replaced may take long to remove.
+        let job = CopyJob::of_requests(vec![request], false);
+        self.carrying = Some(if is_shared { job } else { job.renaming_first() });
         Ok(())
     }
 

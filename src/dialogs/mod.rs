@@ -3,6 +3,7 @@
 //! the outcome.
 
 pub mod command_dialog;
+pub mod conflict_dialog;
 pub mod copy_dialog;
 pub mod copy_job;
 pub mod delete_dialog;

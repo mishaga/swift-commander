@@ -32,6 +32,7 @@ fn extract(
         source: inner.into(),
         dest: dest.into(),
         is_dir,
+        replaces: None,
     };
     let mut job = ExtractJob::new(Rc::clone(reader), vec![request]);
     finish(&mut job);
@@ -45,6 +46,7 @@ fn extract_together(reader: &Rc<ArchiveReader>, inner: &[&str], dest: &str) -> O
         source: inner.into(),
         dest: Path::new(dest).join(paths::last_component(inner)),
         is_dir: top.iter().any(|item| item.name == *inner && item.is_dir),
+        replaces: None,
     };
     let mut job = ExtractJob::new(Rc::clone(reader), inner.iter().map(request).collect());
     finish(&mut job);

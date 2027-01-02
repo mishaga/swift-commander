@@ -354,3 +354,153 @@ fn partial_tree_is_removed_in_steps() {
     assert!(!fs_util::entry_exists(dir.join("dst")));
     assert!(fs_util::entry_exists(dir.join("src/a/499")));
 }
+
+/// A job that puts `source` in the place of what is at `dest`.
+fn replacing(dir: &TempDir, source: &str, dest: &str, is_move: bool) -> CopyJob {
+    let dest = PathBuf::from(dir.join(dest));
+    let request = CopyRequest {
+        source: dir.join(source).into(),
+        replaces: Some(EntryId::of(&fs::symlink_metadata(&dest).unwrap())),
+        dest,
+        is_dir: false,
+    };
+    CopyJob::of_requests(vec![request], is_move)
+}
+
+/// Names in the directory `to`, hidden ones too.
+fn names(dir: &TempDir) -> Vec<String> {
+    let children = fs_util::children(Path::new(&dir.join("to"))).unwrap();
+    children.iter().map(|path| name_of(path)).collect()
+}
+
+#[test]
+fn entry_of_any_kind_is_replaced() {
+    for renames in [false, true] {
+        for source in ["file", "tree", "link"] {
+            for victim in ["file", "tree", "link"] {
+                let dir = TempDir::new();
+                dir.file("file", "new");
+                dir.file("tree/new", "new");
+                dir.symlink("new", "link");
+                dir.file("outside", "kept");
+                match victim {
+                    "file" => dir.file("to/x", "old"),
+                    "tree" => dir.file("to/x/old/deep", "old"),
+                    _ => {
+                        dir.dir("to");
+                        dir.symlink("../outside", "to/x")
+                    }
+                };
+                if victim == "tree" {
+                    dir.chmod("to/x/old", 0o500);
+                }
+                let mut j = replacing(&dir, source, "to/x", renames);
+                j.renames = renames;
+                run(&mut j);
+                assert_eq!(j.error, None, "{source} over {victim}");
+                assert_eq!(names(&dir), ["x"], "{source} over {victim}");
+                let meta = fs::symlink_metadata(dir.join("to/x")).unwrap();
+                match source {
+                    "file" => assert_eq!(fs::read(dir.join("to/x")).unwrap(), b"new"),
+                    "tree" => assert_eq!(FileItem::list(dir.join("to/x")).len(), 1 + 1),
+                    _ => assert!(meta.is_symlink()),
+                }
+                assert_eq!(fs::read(dir.join("outside")).unwrap(), b"kept");
+                assert_eq!(fs_util::entry_exists(dir.join(source)), !renames);
+            }
+        }
+    }
+}
+
+#[test]
+fn replaced_entry_survives_a_cancel_and_a_failure() {
+    let dir = TempDir::new();
+    dir.file("big", vec![0u8; 1000]);
+    dir.file("to/x/old", "old");
+    let mut j = replacing(&dir, "big", "to/x", false);
+    while j.copied_bytes == 0 {
+        j.pump(100);
+    }
+    assert_eq!(names(&dir).len(), 2);
+    j.cancel();
+    run(&mut j);
+    assert_eq!(names(&dir), ["x"]);
+    assert!(fs_util::entry_exists(dir.join("to/x/old")));
+
+    let mut j = replacing(&dir, "big", "to/x", false);
+    scan(&mut j);
+    fs::remove_file(dir.join("big")).unwrap();
+    run(&mut j);
+    assert!(j.error.is_some());
+    assert_eq!(names(&dir), ["x"]);
+    assert!(fs_util::entry_exists(dir.join("to/x/old")));
+}
+
+#[test]
+fn only_the_entry_that_was_asked_about_is_replaced() {
+    for renames in [false, true] {
+        let dir = TempDir::new();
+        dir.file("new", "new");
+        dir.file("to/x", "old");
+        dir.file("to/y", "newer");
+        let mut j = replacing(&dir, "new", "to/x", renames);
+        j.renames = renames;
+        fs::rename(dir.join("to/y"), dir.join("to/x")).unwrap();
+        run(&mut j);
+        let problem = j.error.unwrap();
+        assert!(problem.ends_with("the existing one has changed meanwhile"));
+        assert_eq!(names(&dir), ["x"]);
+        assert_eq!(fs::read(dir.join("to/x")).unwrap(), b"newer");
+        assert!(fs_util::entry_exists(dir.join("new")));
+    }
+}
+
+#[test]
+fn cancel_while_removing_the_replaced_leaves_no_trace_of_it() {
+    let dir = TempDir::new();
+    for i in 0..200 {
+        dir.file(&format!("to/x/{i}"), "");
+    }
+    dir.file("new", "new");
+    let mut j = replacing(&dir, "new", "to/x", true).renaming_first();
+    j.pump(OPERATION_COST * 3);
+    assert!(j.discarding.is_some());
+    assert!(j.progress().detail.starts_with("Removing the replaced: "));
+    j.cancel();
+    run(&mut j);
+    assert_eq!(names(&dir), ["x"]);
+    assert_eq!(fs::read(dir.join("to/x")).unwrap(), b"new");
+}
+
+#[test]
+fn cancel_does_not_undo_what_was_renamed() {
+    let dir = TempDir::new();
+    for name in ["a", "b", "c"] {
+        dir.file(name, name);
+    }
+    let pairs = [("a", "to-a"), ("b", "to-b"), ("c", "to-c")];
+    let mut j = job(&dir, &pairs, true).renaming_first();
+    j.pump(1);
+    j.pump(1);
+    j.cancel();
+    run(&mut j);
+    assert!(fs_util::entry_exists(dir.join("to-a")) && fs_util::entry_exists(dir.join("to-b")));
+    assert!(fs_util::entry_exists(dir.join("c")) && !fs_util::entry_exists(dir.join("to-c")));
+}
+
+#[test]
+fn directory_can_replace_one_inside_itself() {
+    let dir = TempDir::new();
+    dir.file("x/to/x/old", "old");
+    let mut j = replacing(&dir, "x", "x/to/x", false);
+    run(&mut j);
+    assert_eq!(j.error, None);
+    assert!(fs_util::entry_exists(dir.join("x/to/x/to/x/old")));
+    assert_eq!(FileItem::list(dir.join("x/to")).len(), 1 + 1);
+    // A move of that kind is impossible, and then nothing changes.
+    let mut j = replacing(&dir, "x", "x/to/x", true).renaming_first();
+    run(&mut j);
+    assert!(j.error.is_some());
+    assert!(fs_util::entry_exists(dir.join("x/to/x/to/x/old")));
+    assert_eq!(FileItem::list(dir.join("x/to")).len(), 1 + 1);
+}

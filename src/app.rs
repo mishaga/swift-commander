@@ -26,6 +26,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::dialogs::command_dialog::{CommandDialog, CommandOutcome};
+use crate::dialogs::conflict_dialog::{ConflictChoice, ConflictDialog, ConflictOutcome};
 use crate::dialogs::copy_dialog::{
     CopyDialog, CopyFocus, CopyItem, CopyMode, CopyOutcome, CopyRequest,
 };
@@ -180,6 +181,8 @@ pub struct App {
     sort_picker: Option<ListPicker>,
     /// `Some` while the F5 copy / F6 move dialog is asking for a target name.
     copy_dialog: Option<CopyDialog>,
+    /// `Some` while it is asked what to do about names that are taken there.
+    conflict_dialog: Option<ConflictDialog>,
     /// `Some` while a long operation is in progress, driven cooperatively by the
     /// run loop.
     task: Option<Task>,
@@ -243,6 +246,7 @@ impl App {
             settings_dialog: None,
             sort_picker: None,
             copy_dialog: None,
+            conflict_dialog: None,
             task: None,
             next_key: None,
             command_dialog: None,
@@ -610,61 +614,47 @@ impl App {
             CopyOutcome::Cancel => self.copy_dialog = None,
             CopyOutcome::Confirm(requests) => {
                 self.copy_dialog = None;
-                match mode {
-                    CopyMode::Extract => self.perform_extract(requests),
-                    CopyMode::Copy => {
-                        let pairs = requests.into_iter().map(|r| (r.source, r.dest)).collect();
-                        self.start(Task::Copy(Box::new(CopyJob::new(pairs, false))));
-                    }
-                    CopyMode::Move => self.perform_move(&requests),
-                }
+                let archive = self.active().archive.as_ref().map(|a| a.path.as_path());
+                let mut dialog = ConflictDialog::new(requests, mode, archive);
+                let outcome = dialog.proceed();
+                self.conflict_dialog = Some(dialog);
+                self.apply_conflict_outcome(outcome, mode);
             }
         }
     }
 
-    /// Move each request's source to its dest. A same-filesystem move is an
-    /// instant rename; a cross-filesystem one falls back to F5's copy job (with
-    /// the sources removed on success) so it stays cancellable and shows
-    /// progress. All sources live in one directory and all dests in another, so
-    /// in practice the whole set goes one way or the other.
-    fn perform_move(&mut self, requests: &[CopyRequest]) {
-        let mut pending: Vec<(PathBuf, PathBuf)> = Vec::new(); // needs the copy job
-        let mut last_name = OsString::new();
-        for request in requests {
-            match fs_util::rename_new(&request.source, &request.dest) {
-                Ok(()) => last_name = paths::last_component(&request.dest),
-                Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-                    // Different filesystems: rename can't cross them, so copy
-                    // across and delete the source once the copy finishes.
-                    pending.push((request.source.clone(), request.dest.clone()));
-                }
-                Err(e) => {
-                    self.notice = Some((
-                        format!("Move failed: {}", fs_util::explain(&request.source, &e)),
-                        NoticeKind::Error,
-                    ));
-                    self.active_mut().reload();
-                    self.other_mut().reload();
-                    return;
-                }
-            }
+    fn handle_conflict_dialog(&mut self, key: Key) {
+        if let Some(dialog) = self.conflict_dialog.as_mut() {
+            let (outcome, mode) = (dialog.handle(key), dialog.mode);
+            self.apply_conflict_outcome(outcome, mode);
         }
-        if !pending.is_empty() {
-            self.start(Task::Copy(Box::new(CopyJob::new(pending, true))));
+    }
+
+    /// Begin the operation once it is settled what to do about the names that are taken.
+    fn apply_conflict_outcome(&mut self, outcome: ConflictOutcome, mode: CopyMode) {
+        let requests = match outcome {
+            ConflictOutcome::Stay => return,
+            ConflictOutcome::Cancel => {
+                self.conflict_dialog = None;
+                return;
+            }
+            ConflictOutcome::Confirm(requests) => requests,
+        };
+        self.conflict_dialog = None;
+        if requests.is_empty() {
+            let notice = format!("{}: everything was skipped", mode.verb());
+            self.notice = Some((notice, NoticeKind::Warning));
             return;
         }
-        if requests.len() == 1 {
-            let name = fs_util::to_string(&last_name);
-            self.notice = Some((format!("Moved to {name}"), NoticeKind::Success));
-            self.active_mut().reload();
-            self.other_mut().reload_selecting(&last_name);
-        } else {
-            self.notice = Some((
-                format!("Moved {} items", requests.len()),
-                NoticeKind::Success,
-            ));
-            self.active_mut().reload();
-            self.other_mut().reload();
+        match mode {
+            CopyMode::Extract => self.perform_extract(requests),
+            CopyMode::Copy => {
+                self.start(Task::Copy(Box::new(CopyJob::of_requests(requests, false))));
+            }
+            CopyMode::Move => {
+                let job = CopyJob::of_requests(requests, true).renaming_first();
+                self.start(Task::Copy(Box::new(job)));
+            }
         }
     }
 
@@ -1411,6 +1401,8 @@ impl App {
             self.paste(&text);
         } else if self.copy_dialog.is_some() {
             self.handle_copy_dialog(key);
+        } else if self.conflict_dialog.is_some() {
+            self.handle_conflict_dialog(key);
         } else if self.mkdir_dialog.is_some() {
             self.handle_mkdir_dialog(key);
         } else if self.delete_dialog.is_some() {
@@ -1479,6 +1471,8 @@ impl App {
     fn paste_target(&self) -> PasteTarget {
         let in_field = if let Some(d) = &self.copy_dialog {
             d.focus == CopyFocus::Field
+        } else if let Some(d) = &self.conflict_dialog {
+            d.focus == ConflictChoice::Rename
         } else if let Some(d) = &self.mkdir_dialog {
             d.focus == MkdirFocus::Field
         } else if self.delete_dialog.is_some() {

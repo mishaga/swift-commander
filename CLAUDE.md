@@ -242,12 +242,21 @@ of them (or `text::printable`).
 - `CopyJob` ([src/dialogs/copy_job.rs](src/dialogs/copy_job.rs)) first scans the source
   tree into a flat op list (so total bytes are known), then copies, then, for a move, removes
   the sources — all in bounded slices, in which every op costs something, so that a
-  million empty files do not count as no work. It never skips
-  and never overwrites: an entry that cannot be read (or is a pipe or a device) fails the
+  million empty files do not count as no work. It never skips,
+  and overwrites only what a request names in `replaces`: an entry that cannot be read (or is a pipe or a device) fails the
   job before anything is written, since a move would then delete it, and destinations are
   created exclusively. Paths inside it are `PathBuf`s, as names need not be UTF-8.
   Directory modes and timestamps are applied last (`Op::StampDir`). A move flushes every
-  copy, and fails if that does, before the first source is removed.
+  copy, and fails if that does, before the first source is removed. A move is always this job
+  too: with `renaming_first` it renames what stays within the filesystem, one root per step,
+  and such a root is not in `roots`, so that a cancel does not remove it.
+- `ConflictDialog` ([src/dialogs/conflict_dialog.rs](src/dialogs/conflict_dialog.rs)) opens after
+  the copy dialog if destinations are taken, and turns the answers into `CopyRequest`s before
+  anything is touched. `replaces` holds the identity (`EntryId`) of the entry the user was asked
+  about: `fs_util::replace` refuses any other. The copy is staged in `.sc-copy-*` beside it
+  and flushed; a replaced directory is set aside as `.sc-old-*` and then removed bit by bit.
+  Replacing is not offered where it would destroy the source (`fs_util::is_or_holds`), such as
+  a directory that holds it or the archive being read.
 - `TrashJob` ([src/dialogs/trash_job.rs](src/dialogs/trash_job.rs)) is F8 with the setting
   `use_trash`, on macOS only (`trash::IS_AVAILABLE`); Shift+F8 always deletes. It runs
   `/usr/bin/trash` by its full path, as `-s` tells another program of that name to empty the

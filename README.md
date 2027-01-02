@@ -109,11 +109,16 @@ The binaries are ad-hoc signed, not notarized with an Apple Developer ID.
   copy, `F6` move and `F8` delete act on the whole marked set (each entry keeps
   its own name); with nothing marked they act on the cursor entry as usual.
   Marks are cleared by navigating away.
-- Copying keeps permissions, timestamps, extended attributes (Finder tags among
-  them) and access control lists, as far as the target disk supports them, and never
-  overwrites anything. Moving to another disk also keeps the owner, where that is
-  permitted, and deletes the original only once the copy is safely stored. If
-  some entry cannot be read, or is a pipe, socket or device, nothing is copied.
+- Copying keeps permissions, timestamps, extended attributes (Finder tags among them)
+  and access control lists, as far as the target disk supports them. Moving to another
+  disk also keeps the owner, where that is permitted, and deletes the original only
+  once the copy is safely stored. If some entry cannot be read, or is a pipe, socket
+  or device, nothing is copied.
+- Nothing is overwritten without asking. If a name is taken where an entry is copied,
+  moved or extracted to, you choose whether to skip the entry, to replace the existing
+  one or to give the new one another name — for each, or for all at once. A directory is
+  replaced as a whole, not merged. The existing entry stays until its replacement is
+  complete, so a cancelled or failed copy does not cost you the old one.
 - A status bar at the bottom.
 - Mostly relies on the terminal's own colour scheme — layout uses only
   reverse/bold/underline attributes, so it inherits your background and text
