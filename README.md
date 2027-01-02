@@ -71,7 +71,8 @@ The binaries are ad-hoc signed, not notarized with an Apple Developer ID.
   - **permissions** — Unix style, e.g. `drwxr-xr-x`
   - **owner** / **group** — the file owner's and group's account names
   - **size** — in bytes (or human-readable)
-  - **created** / **modified** — timestamps (hidden by default)
+  - **created** / **modified** — timestamps (hidden by default); where Linux does not
+    know when a file was created, the time of its last change is shown
   - **filename**
 - A `..` entry for stepping up one directory (the current `.` is hidden).
 - Archives browse like directories: press `Enter` on a `.zip` (or `.jar`, `.war`,
@@ -81,7 +82,9 @@ The binaries are ad-hoc signed, not notarized with an Apple Developer ID.
   (`.gz`, `.bz2`, `.xz`, `.zst`, `.lz4`, `.lz`, `.lzma`, `.Z`) opens as an archive
   with one file in it, whose size is not known until it is unpacked. `F3`
   views a file within, `F5` extracts an entry to the other panel, and `..` at the
-  archive root steps back out. Archives are read-only.
+  archive root steps back out. Archives are read-only. Permissions and modification
+  dates are those the archive has; of files older than half a year `bsdtar` (the `tar`
+  of macOS) tells only the day.
   Reading is delegated to system tools rather than to a bundled decompressor:
   `unzip` for ZIP, `tar` for most others, and `gzip`, `xz` and so on for a single
   compressed file. `.rar`, `.7z` and the rest outside the tar family need a
@@ -93,8 +96,9 @@ The binaries are ad-hoc signed, not notarized with an Apple Developer ID.
   name, or, after `Ctrl+O`, by extension, size or date, in either direction; each
   panel has its own order. Numbers in names go by their value: `file2` comes before
   `file10`.
-- Copying, moving to another disk, deleting and extracting show their progress when
-  they take long, and `Esc` cancels them.
+- Copying, moving to another disk, deleting, extracting and unpacking a file to view
+  it show their progress when they take long, and `Esc` cancels them. So does closing
+  the window: nothing half-done is left behind.
 - A panel whose directory is deleted moves to the nearest one above it.
 - File names may be in any script, and need not even be valid UTF-8.
 - Multi-selection: `Space` (or `Insert`, or `Shift+↓`) marks the entry under
@@ -141,7 +145,7 @@ sc --version
 | `Space` / `Insert`  | Select / deselect the entry (shown yellow)    |
 | `Shift+↑` / `Shift+↓` | Select / deselect and move up / down        |
 | `*`                 | Invert the selection (select all when none)   |
-| `Ctrl+S`            | Search: type to jump to an entry              |
+| `Ctrl+S`            | Search by name; `↑` / `↓`: previous / next match |
 | `Ctrl+R`            | Refresh / reload both panels                  |
 | `Ctrl+C`            | Open an empty command prompt (see below)      |
 | `Ctrl+H`            | Toggle human-readable file sizes              |

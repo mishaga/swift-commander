@@ -157,11 +157,11 @@ impl App {
             format!(" {notice}")
         } else {
             match self.active().selected_item() {
-                Some(item) if item.is_symlink => {
-                    let target = item.link_target.as_deref().unwrap_or(item.name.as_ref());
+                // A ZIP does not tell where its links lead.
+                Some(item) => item.link_target.as_deref().map_or(String::new(), |target| {
                     format!(" → {}", fs_util::to_string(target))
-                }
-                _ => String::new(),
+                }),
+                None => String::new(),
             }
         };
         let avail = width.saturating_sub(text::width(HINT));

@@ -61,9 +61,15 @@ fn broken_utf8_is_unknown() {
 fn escape_sequences() {
     for (bytes, key) in [
         ("\x1b", Key::Escape),
-        ("\x1bx", Key::Escape),
+        ("\x1b\x1b", Key::Escape),
+        // Alt
+        ("\x1bx", Key::Unknown),
+        ("\x1bя", Key::Unknown),
+        ("\x1b\r", Key::Unknown),
+        ("\x1b\x7f", Key::Unknown),
+        ("\x1b\x1b[A", Key::Up),
         // SS3
-        ("\x1bO", Key::Escape),
+        ("\x1bO", Key::Unknown), // Alt+Shift+O
         ("\x1bOA", Key::Up),
         ("\x1bOB", Key::Down),
         ("\x1bOC", Key::Right),
@@ -182,6 +188,10 @@ fn pending_input_is_polled_without_blocking() {
     assert_eq!(term.read_key(), Key::Escape);
     writer.write_all(b"\xD0").unwrap();
     assert_eq!(term.read_key(), Key::Unknown);
+    writer.write_all(b"\x1bO").unwrap();
+    assert_eq!(term.read_key(), Key::Unknown);
+    writer.write_all(b"P").unwrap();
+    assert_eq!(term.read_key(), Key::Char('P')); // not F1
 }
 
 #[test]

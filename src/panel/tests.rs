@@ -1,4 +1,5 @@
 use super::*;
+use crate::file_viewer::ByteSource;
 use crate::test_support::{TempDir, is_root, tool};
 
 fn open(dir: &TempDir, show_hidden: bool) -> Panel {
@@ -29,10 +30,13 @@ fn archive_panel(dir: &TempDir) -> Panel {
     panel
 }
 
-/// What the viewer would show of the selected entry.
+/// What the viewer would show of the selected entry, or where in the archive that is.
 fn view(panel: &Panel) -> Result<Option<Vec<u8>>, String> {
-    let source = panel.open_selected()?;
-    Ok(source.map(|mut source| source.read(100).unwrap()))
+    Ok(match panel.open_selected()? {
+        Viewable::File(mut source) => Some(source.read(100).unwrap()),
+        Viewable::Member(inner) => Some(inner.into_os_string().into_encoded_bytes()),
+        Viewable::Nothing => None,
+    })
 }
 
 #[test]
@@ -126,6 +130,46 @@ fn jump_finds_a_prefix_ignoring_case() {
 }
 
 #[test]
+fn jump_prefers_a_prefix_to_the_middle_of_a_name() {
+    let dir = TempDir::new();
+    for name in ["a-Report", "b-report", "c", "report"] {
+        dir.file(name, "");
+    }
+    let mut p = open(&dir, true);
+    assert!(p.jump_to_match("rep"));
+    assert_eq!(selected(&p), "report");
+    assert!(p.jump_to_match("-rep"));
+    assert_eq!(selected(&p), "a-Report");
+}
+
+#[test]
+fn other_matches_go_around_the_list() {
+    let dir = TempDir::new();
+    for name in ["a-Report", "b-report", "c", "report"] {
+        dir.file(name, "");
+    }
+    let mut p = open(&dir, true);
+    for (forward, expected) in [
+        (true, "a-Report"),
+        (true, "b-report"),
+        (true, "report"),
+        (true, "a-Report"),
+        (false, "report"),
+        (false, "b-report"),
+        (false, "a-Report"),
+    ] {
+        assert!(p.jump_to_another_match("rep", forward));
+        assert_eq!(selected(&p), expected);
+    }
+    for forward in [true, false] {
+        assert!(p.jump_to_another_match("a-r", forward)); // the only one
+        assert!(!p.jump_to_another_match("x", forward));
+        assert!(!p.jump_to_another_match("", forward));
+        assert_eq!(selected(&p), "a-Report");
+    }
+}
+
+#[test]
 fn entering_and_leaving_directories() {
     let dir = TempDir::new();
     dir.dir("other");
@@ -165,7 +209,7 @@ fn archive_is_browsed_like_a_directory() {
     select(&mut p, "a.txt");
     assert_eq!(p.enter(), None); // files are for F3
     assert!(p.selected_display_path().ends_with("/x.tar/a.txt"));
-    assert_eq!(view(&p), Ok(Some(b"A".to_vec())));
+    assert_eq!(view(&p), Ok(Some(b"a.txt".to_vec())));
 
     select(&mut p, "sub");
     assert_eq!(view(&p), Ok(None));

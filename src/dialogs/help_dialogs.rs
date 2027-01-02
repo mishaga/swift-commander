@@ -21,7 +21,7 @@ pub const MAIN_ENTRIES: &[(&str, &str)] = &[
     ("Shift+↑ / Shift+↓", "Select and move up / down"),
     ("*", "Invert selection (select all when none)"),
     ("a … z, any text", "Start typing a shell command to run"),
-    ("Ctrl+S", "Search (jump to entry by name)"),
+    ("Ctrl+S", "Search by name (↑ / ↓: previous / next match)"),
     ("Ctrl+R", "Refresh / reload both panels"),
     ("Ctrl+C", "Open an empty command prompt"),
     ("Ctrl+H", "Toggle human-readable file sizes"),

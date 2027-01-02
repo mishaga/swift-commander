@@ -1,7 +1,11 @@
 //! One entry shown in a panel: a file, directory or symbolic link.
 
+#[cfg(not(target_os = "macos"))]
+use std::ffi::CString;
 use std::ffi::OsString;
 use std::fs;
+#[cfg(not(target_os = "macos"))]
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -20,10 +24,13 @@ pub struct FileItem {
     pub size: Option<u64>,
     pub owner: String,
     pub group: String,
-    /// Creation and last-modification timestamps, `None` when unavailable (e.g.
-    /// an entry inside an archive, which carries no per-file date here).
+    /// Creation and last-modification timestamps, `None` when unavailable: an archive
+    /// does not tell the former, and not always the latter.
     pub created: Option<SystemTime>,
     pub modified: Option<SystemTime>,
+    /// True if `modified` is right only to the day, which is all libarchive prints
+    /// for an old file.
+    pub modified_day_only: bool,
     /// For a symlink, the path it points to (as stored in the link); else `None`.
     pub link_target: Option<PathBuf>,
     /// True for a symlink whose target does not exist (a broken link).
@@ -33,7 +40,7 @@ pub struct FileItem {
 }
 
 impl FileItem {
-    /// An entry of an archive: a readable file with nothing else known about it.
+    /// An entry of an archive: a readable file, until more is known about it.
     pub fn in_archive(name: impl Into<OsString>) -> FileItem {
         FileItem {
             name: name.into(),
@@ -45,6 +52,7 @@ impl FileItem {
             group: String::new(),
             created: None,
             modified: None,
+            modified_day_only: false,
             link_target: None,
             link_broken: false,
             link_to_dir: false,
@@ -158,7 +166,7 @@ impl FileItem {
                 system_accounts::group_for_gid(gid).unwrap_or_else(|| gid.to_string())
             })
             .unwrap_or_else(|| "?".to_string());
-        let created = meta.as_ref().and_then(created_time);
+        let created = meta.as_ref().and_then(|m| created_time(full_path, m));
         let modified = meta.as_ref().and_then(|m| m.modified().ok());
         let link_target = if is_link {
             fs::read_link(full_path).ok()
@@ -180,6 +188,7 @@ impl FileItem {
             group,
             created,
             modified,
+            modified_day_only: false,
             link_target,
             link_broken,
             link_to_dir,
@@ -189,19 +198,46 @@ impl FileItem {
 
 /// Timestamp for the Created column.
 ///
-/// macOS records a real birth time, so that is what the column shows there.
-/// Linux has no portable birth time, so the column shows the inode *change*
-/// time (ctime) instead. That is a deliberate stand-in, not a bug: ctime also
-/// moves on metadata changes such as `chmod`, so the Linux "Created" value can
-/// be later than the file's real creation.
+/// Both systems record a real birth time, but on Linux an old kernel or some
+/// filesystems do not tell it. The column then shows the inode *change* time
+/// (ctime) instead, which is a deliberate stand-in: it also moves on changes such
+/// as `chmod`, so it can be later than the file's real creation.
 #[cfg(target_os = "macos")]
-fn created_time(meta: &fs::Metadata) -> Option<SystemTime> {
+fn created_time(_path: &Path, meta: &fs::Metadata) -> Option<SystemTime> {
     meta.created().ok()
 }
 
 #[cfg(not(target_os = "macos"))]
-fn created_time(meta: &fs::Metadata) -> Option<SystemTime> {
-    system_time(meta.ctime(), meta.ctime_nsec())
+fn created_time(path: &Path, meta: &fs::Metadata) -> Option<SystemTime> {
+    birth_time(path).or_else(|| system_time(meta.ctime(), meta.ctime_nsec()))
+}
+
+/// When the entry itself (not what a link leads to) was created, if that is known.
+///
+/// Not `Metadata::created`: the standard library calls `statx` only with glibc, so
+/// in our releases, which are built with musl, it always fails.
+#[cfg(not(target_os = "macos"))]
+fn birth_time(path: &Path) -> Option<SystemTime> {
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `path` is a valid C string and `meta` is ours to fill.
+    let meta = unsafe {
+        let mut meta: libc::statx = std::mem::zeroed();
+        let result = libc::statx(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT,
+            libc::STATX_BTIME,
+            &mut meta,
+        );
+        if result != 0 {
+            return None;
+        }
+        meta
+    };
+    if meta.stx_mask & libc::STATX_BTIME == 0 {
+        return None;
+    }
+    system_time(meta.stx_btime.tv_sec, meta.stx_btime.tv_nsec.into())
 }
 
 /// Build a `SystemTime` from a raw `(seconds, nanoseconds)` pair, handling

@@ -51,8 +51,18 @@ fn failed_extraction_is_reported() {
     sc.select("a.txt");
     std::fs::remove_dir(world.dir.join("tmp")).unwrap();
     world.dir.file("tmp", ""); // no temporary directory can be made in a file
+    sc.press(F3);
+    sc.expect_status("cannot create a temporary directory", RED);
+    // Extraction does not need that one.
     sc.press_all(&[F5, ENTER]);
-    sc.expect_status("Extract failed: cannot create a temporary directory", RED);
+    sc.expect_status("Extracted to a.txt", GREEN);
+
+    std::fs::remove_dir_all(world.dir.join("right")).unwrap();
+    sc.press_all(&[F5, "2", ENTER]);
+    sc.expect_status(
+        "Extract failed: cannot write into right: No such file or directory",
+        RED,
+    );
 }
 
 #[test]
@@ -209,6 +219,56 @@ fn extraction_shows_progress_and_can_be_cancelled() {
     sc.press(ESC);
     sc.expect_status("Extract cancelled", YELLOW);
     assert!(!world.exists("right/x"));
-    let left = std::fs::read_dir(world.dir.join("tmp")).unwrap().count();
-    assert_eq!(left, 0);
+    assert!(world.is_empty("right") && world.is_empty("tmp"));
+}
+
+#[test]
+fn unpacking_for_the_viewer_can_be_cancelled() {
+    let world = World::new(&["x.gz"]);
+    world.program("gzip", "echo data; sleep 1000");
+    let mut sc = world.start();
+    sc.select("x.gz");
+    sc.press_all(&[ENTER, DOWN, F3]);
+    sc.expect("Unpacking");
+    sc.expect("5 B");
+    assert!(!world.is_empty("tmp"));
+    sc.press(ESC);
+    sc.expect_status("View cancelled", YELLOW);
+    assert!(world.is_empty("tmp"));
+}
+
+#[test]
+fn viewed_member_leaves_no_temporary_file() {
+    let world = world_with_archive();
+    let mut sc = enter_archive(&world);
+    sc.select("a.txt");
+    sc.press(F3);
+    sc.expect("1  A");
+    sc.expect("x.tgz/a.txt");
+    assert!(world.is_empty("tmp"));
+}
+
+#[test]
+fn permissions_and_dates_of_members_are_shown() {
+    let world = World::new(&["old", "program"]);
+    world.dir.chmod("left/program", 0o755);
+    world.tool("touch", &["-t", "201908121631", "old"]);
+    world.tool("ln", &["-s", "old", "soft"]);
+    world.tool("zip", &["-qy", "x.zip", "old", "program", "soft"]);
+    world.tool("tar", &["-cf", "x.tar", "old", "program", "soft"]);
+    let mut sc = world.start();
+    sc.press(&ctrl('6'));
+    for archive in ["x.zip", "x.tar"] {
+        sc.select(archive);
+        sc.press(ENTER);
+        sc.expect_left(&format!("/{archive} "));
+        sc.expect_left("-rwxr-xr-x");
+        sc.expect_left("2019-08-12 ");
+        sc.expect_left("@ lrwx");
+        sc.press(BACKSPACE);
+    }
+    sc.select("x.tar");
+    sc.press(ENTER);
+    sc.select("soft");
+    sc.expect(" → old");
 }

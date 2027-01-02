@@ -145,7 +145,7 @@ fn message_drops_the_error_number() {
 
 #[test]
 fn temp_dirs_are_private_and_never_shared() {
-    let create = || create_temp_dir("sc-x-").unwrap();
+    let create = || create_temp_dir(&std::env::temp_dir(), "sc-x-").unwrap();
     let first = create();
     // Whoever made a directory under one of the next names, it is passed over.
     let (stem, id) = first.to_str().unwrap().rsplit_once('-').unwrap();

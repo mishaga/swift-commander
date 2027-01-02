@@ -319,3 +319,16 @@ fn pasted_text_is_not_taken_for_keys() {
     sc.expect_selected("new");
     assert!(world.exists("left/new dir"));
 }
+
+#[test]
+fn alt_with_a_letter_keeps_what_is_typed() {
+    let world = World::new(&[]);
+    let mut sc = world.start();
+    sc.type_text("echo");
+    for key in ["\x1bx", "\x1bя", "\x1b\r"] {
+        sc.press(key);
+        sc.expect_left("Command: echo");
+    }
+    sc.press(ESC);
+    sc.expect_gone("Command:");
+}

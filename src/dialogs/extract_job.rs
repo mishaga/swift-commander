@@ -1,9 +1,10 @@
 //! A cancellable extraction of one or more entries of an archive onto the real
-//! filesystem, one after another. It stops at the first failure; entries
-//! extracted before that, or before a cancel, stay in place.
+//! filesystem. They are unpacked together next to where they go, and then moved there
+//! one by one, so a failure or a cancel usually leaves none of them.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::vec;
 
@@ -11,7 +12,13 @@ use super::copy_dialog::CopyRequest;
 use super::copy_job::CopyJob;
 use super::job::{Job, Pace, Progress};
 use crate::archive_reader::{ArchiveReader, Extraction};
-use crate::utils::{byte_size, fs_util, paths};
+use crate::utils::{fs_util, paths};
+
+/// Most bytes of names given to one run of the tool: the system limits how long its
+/// arguments may be (to 1 MB on macOS, with the environment).
+const MAX_NAMES: usize = 128 * 1024;
+/// What a name takes besides its own bytes: a pointer, the prefix and the like.
+const NAME_OVERHEAD: usize = 16;
 
 pub struct ExtractJob {
     /// Number of entries to extract.
@@ -23,17 +30,23 @@ pub struct ExtractJob {
     is_finished: bool,
 
     reader: Rc<ArchiveReader>,
-    requests: vec::IntoIter<CopyRequest>,
-    /// The tool unpacking an entry into a temporary directory, and where the
-    /// entry goes from there.
-    extraction: Option<(Extraction, PathBuf)>,
-    /// `Some` while an unpacked entry is being carried to another filesystem.
+    /// Entries still to be unpacked, those of each run of the tool together. Nearly
+    /// always there is just one.
+    batches: vec::IntoIter<Vec<CopyRequest>>,
+    /// The entries being unpacked. Empty once that is done.
+    batch: Vec<CopyRequest>,
+    /// The tool unpacking them into a temporary directory, which stays until all of
+    /// them are moved out of it.
+    extraction: Option<Extraction>,
+    /// Unpacked entries, and where they go.
+    unpacked: VecDeque<(PathBuf, PathBuf)>,
+    /// `Some` while one is being copied there because it cannot be moved.
     carrying: Option<CopyJob>,
 
     total_bytes: Option<u64>,
-    /// Bytes of the entries already extracted.
+    /// Bytes of the batches already extracted.
     done_bytes: u64,
-    /// The same, with those of the entry in progress.
+    /// The same, with those of the batch in progress.
     written_bytes: u64,
 }
 
@@ -50,8 +63,10 @@ impl ExtractJob {
             is_finished: false,
             total_bytes: reader.size_of(requests.iter().map(|r| r.source.as_path())),
             reader,
-            requests: requests.into_iter(),
+            batches: batches(requests, MAX_NAMES).into_iter(),
+            batch: Vec::new(),
             extraction: None,
+            unpacked: VecDeque::new(),
             carrying: None,
             done_bytes: 0,
             written_bytes: 0,
@@ -65,41 +80,70 @@ impl ExtractJob {
                 if let Some(problem) = job.error.take() {
                     return Err(problem);
                 }
-                self.entry_done();
+                self.carrying = None;
             }
             return Ok(pace);
         }
-        if let Some((extraction, dest)) = &mut self.extraction {
+        if let Some((file, dest)) = self.unpacked.pop_front() {
+            self.deliver(file, dest)?;
+            return Ok(Pace::Busy);
+        }
+        if let Some(extraction) = &mut self.extraction {
+            if self.batch.is_empty() {
+                self.done_bytes = self.written_bytes;
+                self.extraction = None; // removes the temporary directory
+                return Ok(Pace::Busy);
+            }
             self.written_bytes = self.done_bytes + extraction.written();
             let Some(result) = extraction.poll() else {
                 return Ok(Pace::Waiting);
             };
-            let extracted = result?;
+            let files = result?;
             self.written_bytes = self.done_bytes + extraction.written();
-            match fs_util::rename_new_unlocked(&extracted, dest) {
-                Ok(()) => self.entry_done(),
-                Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-                    // Not a move: the original goes with its directory.
-                    self.carrying = Some(CopyJob::new(vec![(extracted, dest.clone())], false));
-                }
-                Err(e) => return Err(format!("cannot write {}", fs_util::explain(dest, &e))),
-            }
+            self.unpacked = self.deliveries(files);
             return Ok(Pace::Busy);
         }
-        match self.requests.next() {
-            Some(r) => {
-                let extraction = Extraction::start(&self.reader, &r.source, r.is_dir)?;
-                self.extraction = Some((extraction, r.dest));
-            }
-            None => self.is_finished = true,
-        }
+        let Some(batch) = self.batches.next() else {
+            self.is_finished = true;
+            return Ok(Pace::Busy);
+        };
+        let entries: Vec<_> = batch.iter().map(|r| (r.source.clone(), r.is_dir)).collect();
+        // All of them go to the same directory.
+        let place = batch.first().and_then(|r| r.dest.parent());
+        let place = place.unwrap_or(Path::new("/"));
+        self.extraction = Some(Extraction::start(&self.reader, &entries, place)?);
+        self.batch = batch;
         Ok(Pace::Busy)
     }
 
-    fn entry_done(&mut self) {
-        self.done_bytes = self.written_bytes;
-        self.carrying = None;
-        self.extraction = None; // removes the temporary directory
+    /// Pair the unpacked `files` with their destinations. A hard link whose bytes
+    /// belong to another entry goes first, while that one is still there.
+    fn deliveries(&mut self, files: Vec<PathBuf>) -> VecDeque<(PathBuf, PathBuf)> {
+        let reader = &self.reader;
+        let (links, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.batch)
+            .into_iter()
+            .zip(files)
+            .partition(|(request, _)| reader.is_hard_link(&request.source));
+        let all = links.into_iter().chain(others);
+        all.map(|(request, file)| (file, request.dest)).collect()
+    }
+
+    /// Put an unpacked entry where it belongs.
+    fn deliver(&mut self, file: PathBuf, dest: PathBuf) -> Result<(), String> {
+        let is_shared = self
+            .unpacked
+            .iter()
+            .any(|(other, _)| file.starts_with(other));
+        if !is_shared {
+            match fs_util::rename_new_unlocked(&file, &dest) {
+                Ok(()) => return Ok(()),
+                // A layered filesystem may be unable to move a directory.
+                Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
+                Err(e) => return Err(format!("cannot write {}", fs_util::explain(&dest, &e))),
+            }
+        }
+        self.carrying = Some(CopyJob::new(vec![(file, dest)], false));
+        Ok(())
     }
 
     fn stop(&mut self) {
@@ -110,6 +154,25 @@ impl ExtractJob {
         self.extraction = None;
         self.is_finished = true;
     }
+}
+
+/// Divide `requests` so that the names in each part take at most `limit` bytes, unless
+/// it is a single one.
+fn batches(requests: Vec<CopyRequest>, limit: usize) -> Vec<Vec<CopyRequest>> {
+    let mut batches: Vec<Vec<CopyRequest>> = Vec::new();
+    let mut used = 0;
+    for request in requests {
+        let length = request.source.as_os_str().len() + NAME_OVERHEAD;
+        used += length;
+        match batches.last_mut() {
+            Some(batch) if used <= limit => batch.push(request),
+            _ => {
+                used = length;
+                batches.push(vec![request]);
+            }
+        }
+    }
+    batches
 }
 
 impl Job for ExtractJob {
@@ -138,24 +201,11 @@ impl Job for ExtractJob {
                 ..job.progress()
             };
         }
-        let written = byte_size::human(self.written_bytes);
-        Progress {
-            title: TITLE,
-            name: match &self.extraction {
-                Some((extraction, _)) => {
-                    fs_util::to_string(paths::last_component(extraction.current()))
-                }
-                None => fs_util::to_string(&self.dest_name),
-            },
-            fraction: self.total_bytes.map(|total| match total {
-                0 => 0.0,
-                total => (self.written_bytes as f64 / total as f64).min(1.0),
-            }),
-            detail: match self.total_bytes {
-                Some(total) => format!("{written} of {}", byte_size::human(total)),
-                None => written,
-            },
-        }
+        let name = match &self.extraction {
+            Some(extraction) => extraction.current(),
+            None => fs_util::to_string(&self.dest_name),
+        };
+        Progress::of_bytes(TITLE, name, self.written_bytes, self.total_bytes)
     }
 }
 

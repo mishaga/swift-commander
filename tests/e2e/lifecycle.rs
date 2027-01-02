@@ -77,14 +77,100 @@ fn cooked_mode_is_restored_on_exit() {
     assert_eq!(flags(), before);
 }
 
+/// Signals that end the app.
+const STOP_SIGNALS: [libc::c_int; 4] = [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM];
+
 #[test]
-fn sigterm_restores_the_screen() {
+fn stop_signals_restore_the_screen() {
+    let world = World::new(&[]);
+    for signal in STOP_SIGNALS {
+        let mut sc = world.start();
+        sc.signal(signal);
+        assert_eq!(sc.wait_for_exit().code(), Some(128 + signal));
+        let raw = String::from_utf8_lossy(&sc.screen.raw).into_owned();
+        assert!(raw.ends_with("\x1b[?2004l\x1b[<u\x1b[>4;0m\x1b[?25h\x1b[?1049l"));
+    }
+}
+
+/// Whether the process a test program has written the number of into `pid` is gone.
+fn is_gone(world: &World, pid: &str) -> bool {
+    let pid: libc::pid_t = world.read(pid).trim().parse().unwrap();
+    unsafe { libc::kill(pid, 0) != 0 }
+}
+
+#[test]
+fn stop_signals_clean_up_after_a_task() {
+    for signal in STOP_SIGNALS {
+        for (keys, title) in [(&[F5, ENTER][..], "Extracting"), (&[F3], "Unpacking")] {
+            let world = World::new(&["x.gz"]);
+            let pid = world.dir.join("pid");
+            world.program("gzip", &format!("echo $$ > '{pid}'; echo data; sleep 1000"));
+            let mut sc = world.start_two_panels();
+            sc.select("x.gz");
+            sc.press_all(&[ENTER, DOWN]);
+            sc.press_all(keys);
+            sc.expect(title);
+            sc.expect("5 B");
+            sc.signal(signal);
+            assert_eq!(sc.wait_for_exit().code(), Some(128 + signal));
+            assert!(world.is_empty("right") && world.is_empty("tmp"));
+            assert!(is_gone(&world, "pid"));
+        }
+    }
+}
+
+#[test]
+fn closed_window_ends_a_task() {
+    let world = World::new(&["x.gz"]);
+    world.program("gzip", "echo data; sleep 1000");
+    let mut sc = world.start_two_panels();
+    sc.select("x.gz");
+    sc.press_all(&[ENTER, DOWN, F5, ENTER]);
+    sc.expect("5 B");
+    sc.hang_up();
+    assert_eq!(sc.wait_for_exit().code(), Some(128 + libc::SIGHUP));
+    assert!(world.is_empty("right"));
+}
+
+/// The app waits for the program then and could not get to it.
+#[test]
+fn stop_signal_is_obeyed_while_a_command_runs() {
     let world = World::new(&[]);
     let mut sc = world.start();
+    let from = sc.screen.raw.len();
+    sc.type_text("echo started; sleep 2");
+    sc.send(ENTER);
+    sc.wait_for_output(from, "started\r\n");
     sc.signal(libc::SIGTERM);
-    assert!(sc.wait_for_exit().success());
-    let raw = String::from_utf8_lossy(&sc.screen.raw).into_owned();
-    assert!(raw.ends_with("\x1b[?2004l\x1b[<u\x1b[>4;0m\x1b[?25h\x1b[?1049l"));
+    assert_eq!(sc.wait_for_exit().code(), Some(128 + libc::SIGTERM));
+}
+
+#[test]
+fn stop_signal_is_obeyed_after_a_command() {
+    let world = World::new(&[]);
+    let mut sc = world.start();
+    let from = sc.screen.raw.len();
+    sc.type_text("true");
+    sc.send(ENTER);
+    sc.wait_for_output(from, "Press Enter");
+    sc.press(ENTER);
+    sc.signal(libc::SIGINT);
+    assert_eq!(sc.wait_for_exit().code(), Some(128 + libc::SIGINT));
+}
+
+/// Listing an archive is not something the app can interrupt.
+#[test]
+fn stop_signal_is_obeyed_while_the_app_is_stuck() {
+    let world = World::new(&["x.tar"]);
+    world.program("tar", "sleep 10");
+    let mut sc = world.start();
+    sc.select("x.tar");
+    sc.send(ENTER);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    sc.signal(libc::SIGTERM);
+    let started = std::time::Instant::now();
+    assert_eq!(sc.wait_for_exit().code(), Some(128 + libc::SIGTERM));
+    assert!(started.elapsed().as_secs() < 8);
 }
 
 #[test]
@@ -103,7 +189,7 @@ fn sigterm_restores_cooked_mode() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-    assert!(child.wait().unwrap().success());
+    assert_eq!(child.wait().unwrap().code(), Some(128 + libc::SIGTERM));
     // The kernel sets PENDIN by itself on the way back to cooked mode.
     assert_eq!(local_flags(&slave) & !libc::PENDIN, before);
     drop(master);

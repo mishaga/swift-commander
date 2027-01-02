@@ -18,4 +18,5 @@ pub mod make_file_dialog;
 pub mod mkdir_dialog;
 pub mod settings_dialog;
 pub mod text_field;
+pub mod view_job;
 pub mod viewer_search_dialog;

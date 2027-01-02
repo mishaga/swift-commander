@@ -96,6 +96,24 @@ fn only_regular_files_are_executables_or_archives() {
     assert!(!i.is_executable() && !i.is_archive());
 }
 
+#[test]
+fn later_changes_do_not_move_the_creation_time() {
+    let dir = TempDir::new();
+    dir.file("file", "");
+    dir.symlink("file", "link");
+    #[cfg(not(target_os = "macos"))]
+    if birth_time(Path::new(&dir.join("file"))).is_none() {
+        return; // not recorded here
+    }
+    let created = |name: &str| FileItem::make(name.into(), Path::new(&dir.join(name))).created;
+    let before = created("file");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    dir.chmod("file", 0o700);
+    dir.symlink("file", "later-link");
+    assert_eq!(created("file"), before);
+    assert!(created("later-link") > before); // its own time, not the file's
+}
+
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn raw_timestamps_before_1970_are_supported() {

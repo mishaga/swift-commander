@@ -6,8 +6,8 @@ use std::path::Path;
 
 use crate::utils::{fs_util, text};
 
-/// Sequential byte source for the viewer: a file on disk (read in chunks, never
-/// fully loaded) or an in-memory blob (e.g. a file extracted from an archive).
+/// Sequential byte source for the viewer: a file on disk, or a stand-in for one in the
+/// tests.
 pub trait ByteSource {
     /// Total size in bytes, for the position percentage.
     fn size(&self) -> u64;
@@ -40,34 +40,6 @@ impl ByteSource for FileByteSource {
         let n = fs_util::read(&mut self.handle, &mut buf)?;
         buf.truncate(n);
         Ok(buf)
-    }
-}
-
-/// Serves bytes from an already in-memory blob.
-pub struct DataByteSource {
-    data: Vec<u8>,
-    cursor: usize,
-}
-
-impl DataByteSource {
-    pub fn new(data: Vec<u8>) -> DataByteSource {
-        DataByteSource { data, cursor: 0 }
-    }
-}
-
-impl ByteSource for DataByteSource {
-    fn size(&self) -> u64 {
-        self.data.len() as u64
-    }
-
-    fn read(&mut self, count: usize) -> io::Result<Vec<u8>> {
-        if self.cursor >= self.data.len() {
-            return Ok(Vec::new());
-        }
-        let end = (self.cursor + count).min(self.data.len());
-        let slice = self.data[self.cursor..end].to_vec();
-        self.cursor = end;
-        Ok(slice)
     }
 }
 

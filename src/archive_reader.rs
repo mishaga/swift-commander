@@ -13,6 +13,8 @@
 //! afterwards; only reading a file's bytes goes back to the tool.
 
 mod extraction;
+mod tar_dates;
+mod zip_directory;
 mod zip_names;
 
 pub use extraction::Extraction;
@@ -24,9 +26,11 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
 
 use crate::file_item::FileItem;
 use crate::utils::{executable, fs_util, paths};
+use zip_directory::ZipDirectory;
 
 /// Suffixes browsed through `unzip`. The Java ones are ZIP files too.
 const ZIP_SUFFIXES: &[&str] = &[".zip", ".jar", ".war", ".ear"];
@@ -274,6 +278,31 @@ struct Entry {
     is_dir: bool,
     /// For a hard link, the member holding the bytes (already normalised).
     link_to: Option<PathBuf>,
+    details: Details,
+}
+
+/// What an archive may tell about a member besides its name and size.
+#[derive(Clone, Default)]
+struct Details {
+    perm: Option<u32>,
+    modified: Option<SystemTime>,
+    /// Whether `modified` is only known to the day.
+    day_only: bool,
+    is_symlink: bool,
+    link_target: Option<PathBuf>,
+}
+
+impl Details {
+    fn apply(&self, item: FileItem) -> FileItem {
+        FileItem {
+            perm: self.perm.unwrap_or(item.perm),
+            modified: self.modified,
+            modified_day_only: self.day_only,
+            is_symlink: self.is_symlink,
+            link_target: self.link_target.clone(),
+            ..item
+        }
+    }
 }
 
 struct Child {
@@ -295,6 +324,8 @@ pub struct ArchiveReader {
     children: HashMap<PathBuf, Vec<Child>>,
     /// Uncompressed size of each file entry, keyed by its full inner path.
     sizes: HashMap<PathBuf, u64>,
+    /// Permissions, dates and the like of each entry the archive lists.
+    details: HashMap<PathBuf, Details>,
     /// Full inner paths of the files, in the order the archive has them.
     files: Vec<PathBuf>,
     /// Inner path → the member name as the archive stores it. GNU tar matches
@@ -330,10 +361,20 @@ impl ArchiveReader {
             return Err(OpenFailure::Unreadable);
         }
 
-        if matches!(kind, Kind::Zip) && zip_names::are_cp866(path) {
+        let zip_directory = matches!(kind, Kind::Zip)
+            .then(|| ZipDirectory::read(path))
+            .flatten();
+        let reader = |backend: Backend, mut entries: Vec<Entry>| {
+            if let Some(directory) = &zip_directory {
+                directory.describe(&mut entries);
+            }
+            ArchiveReader::new(path, backend, &entries)
+        };
+
+        if zip_directory.as_ref().is_some_and(zip_names::are_cp866) {
             let listing = |backend: Backend| {
                 let entries = backend.available().then(|| backend.listing(path))??;
-                (!entries.is_empty()).then(|| ArchiveReader::new(path, backend, &entries))
+                (!entries.is_empty()).then(|| reader(backend, entries))
             };
             if let Some(reader) = CP866_BACKENDS.into_iter().find_map(listing) {
                 return Ok(reader);
@@ -362,11 +403,11 @@ impl ArchiveReader {
                 garbled = Some((*backend, entries));
                 continue;
             }
-            return Ok(ArchiveReader::new(path, *backend, &entries));
+            return Ok(reader(*backend, entries));
         }
 
         if let Some((backend, entries)) = garbled {
-            return Ok(ArchiveReader::new(path, backend, &entries));
+            return Ok(reader(backend, entries));
         }
         if required_missing {
             Err(OpenFailure::NoTool(kind.required()))
@@ -383,6 +424,7 @@ impl ArchiveReader {
             libarchive: matches!(backend, Backend::Tar(program, _) if is_libarchive(program)),
             children: HashMap::new(),
             sizes: HashMap::new(),
+            details: HashMap::new(),
             files: Vec::new(),
             stored: HashMap::new(),
             links: HashMap::new(),
@@ -407,12 +449,18 @@ impl ArchiveReader {
         };
         let kids = self.children.get(inner).into_iter().flatten();
         let items = kids.map(|kid| {
-            if kid.is_dir {
-                return directory(kid.name.clone());
-            }
-            FileItem {
-                size: self.sizes.get(&inner.join(&kid.name)).copied(),
-                ..FileItem::in_archive(&kid.name)
+            let path = inner.join(&kid.name);
+            let item = if kid.is_dir {
+                directory(kid.name.clone())
+            } else {
+                FileItem {
+                    size: self.sizes.get(&path).copied(),
+                    ..FileItem::in_archive(&kid.name)
+                }
+            };
+            match self.details.get(&path) {
+                Some(details) => details.apply(item),
+                None => item,
             }
         });
         std::iter::once(directory("..".into()))
@@ -420,24 +468,15 @@ impl ArchiveReader {
             .collect()
     }
 
-    /// Raw bytes of the file at `inner`, or why they cannot be had.
-    pub fn read(&self, inner: impl AsRef<Path>) -> Result<Vec<u8>, String> {
-        let inner = inner.as_ref();
-        let pattern = self.pattern(&self.resolve(inner));
-        let command = self.backend.read(&self.path, &pattern);
-        match command.and_then(|mut command| command.output().ok()) {
-            Some(output) if self.backend.succeeded(output.status.code()) => Ok(output.stdout),
-            output => {
-                let complaint = output.map(|o| o.stderr).unwrap_or_default();
-                Err(failure("read", inner, &complaint))
-            }
-        }
-    }
-
     /// The member that actually holds the bytes browsed as `inner`: itself,
     /// unless it is a hard link to another member.
     fn resolve(&self, inner: &Path) -> PathBuf {
         self.links.get(inner).map_or(inner, PathBuf::as_path).into()
+    }
+
+    /// Whether `inner` is a hard link whose bytes another member holds.
+    pub fn is_hard_link(&self, inner: &Path) -> bool {
+        self.links.contains_key(inner)
     }
 
     /// What to hand a tool so that it picks exactly the entry browsed as
@@ -461,37 +500,66 @@ impl ArchiveReader {
         OsString::from_vec(pattern)
     }
 
-    /// Every pattern needed to extract `inner` whole. A hard link can only be
-    /// made next to the member holding its bytes, so those of a directory bring
-    /// along the targets that lie outside it.
-    fn patterns(&self, inner: &Path, is_directory: bool) -> Vec<OsString> {
-        let mut patterns = vec![self.pattern(inner)];
-        if !is_directory {
-            return patterns;
-        }
-        // Naming a directory makes tar extract everything under it; unzip has to
-        // be asked for that.
-        if matches!(self.backend, Backend::Unzip(_)) {
-            patterns[0].push("/*");
-        }
-        let targets: BTreeSet<&PathBuf> = self
+    /// Every pattern needed to extract `entries` (inner path, whether it is a
+    /// directory) whole. A hard link can only be made next to the member holding its
+    /// bytes, so those of a directory bring along the targets that lie outside it.
+    ///
+    /// No member is matched by two of them: GNU tar credits it to the first one and
+    /// fails because of the other.
+    fn patterns(&self, entries: &[(PathBuf, bool)]) -> Vec<OsString> {
+        let directories: HashSet<&Path> = entries
+            .iter()
+            .filter(|(_, is_directory)| *is_directory)
+            .map(|(inner, _)| inner.as_path())
+            .collect();
+        let comes_along = |path: &Path| {
+            let mut above = path.ancestors().skip(1);
+            above.any(|directory| directories.contains(directory))
+        };
+        let asked_for = entries.iter().map(|(inner, _)| self.resolve(inner));
+        let targets = self
             .links
             .iter()
-            .filter(|(link, target)| link.starts_with(inner) && !target.starts_with(inner))
-            .map(|(_, target)| target)
+            .filter(|(link, _)| comes_along(link))
+            .map(|(_, target)| target.clone());
+        let paths: BTreeSet<PathBuf> = asked_for
+            .chain(targets)
+            .filter(|path| !comes_along(path))
             .collect();
-        patterns.extend(targets.into_iter().map(|target| self.pattern(target)));
-        patterns
+        let is_unzip = matches!(self.backend, Backend::Unzip(_));
+        let pattern = |path: &PathBuf| {
+            let mut pattern = self.pattern(path);
+            // Naming a directory makes tar extract everything under it; unzip has to
+            // be asked for that.
+            if is_unzip && directories.contains(path.as_path()) {
+                pattern.push(if self.is_empty(path) { "/" } else { "/*" });
+            }
+            pattern
+        };
+        paths.iter().map(pattern).collect()
     }
 
-    /// The files extracting `inner` brings, in the order they will appear, with
-    /// their sizes as far as they are known.
-    fn files_under(&self, inner: &Path) -> Vec<(PathBuf, Option<u64>)> {
+    /// Whether there is nothing in the directory `inner`.
+    fn is_empty(&self, inner: &Path) -> bool {
+        self.children.get(inner).is_none_or(Vec::is_empty)
+    }
+
+    /// The files that are, or are in, one of `entries`, in the order of the archive,
+    /// with their sizes as far as they are known.
+    fn files_of<'a>(&self, entries: impl Iterator<Item = &'a Path>) -> Vec<(&Path, Option<u64>)> {
+        let roots: HashSet<PathBuf> = entries.map(|inner| self.resolve(inner)).collect();
         self.files
             .iter()
-            .filter(|file| file.starts_with(inner))
-            .map(|file| (file.clone(), self.sizes.get(file).copied()))
+            .filter(|file| file.ancestors().any(|path| roots.contains(path)))
+            .map(|file| (file.as_path(), self.sizes.get(file).copied()))
             .collect()
+    }
+
+    /// Bytes extracting all of `entries` will write, or `None` if the archive does
+    /// not tell.
+    pub fn size_of<'a>(&self, entries: impl Iterator<Item = &'a Path>) -> Option<u64> {
+        let files = self.files_of(entries);
+        files.into_iter().map(|(_, size)| size).sum()
     }
 
     // MARK: - Building the tree
@@ -523,6 +591,7 @@ impl ArchiveReader {
                     self.sizes.insert(full.clone(), size);
                 }
             }
+            self.details.insert(full.clone(), entry.details.clone());
             self.stored.insert(full, entry.stored.clone());
         }
 
@@ -616,13 +685,9 @@ impl Backend {
             if line.trim_ascii_start().starts_with(b"---") {
                 break;
             }
-            let Some((head, name)) = line.split_at_checked(name_start) else {
+            let Some((head, name)) = split_zip_line(line, name_start) else {
                 continue;
             };
-            let name = name.trim_ascii();
-            if name.is_empty() {
-                continue;
-            }
             let stored = OsString::from_vec(name.to_vec());
             entries.push(Entry {
                 inner: normalise(&stored),
@@ -630,6 +695,7 @@ impl Backend {
                 stored,
                 size: Some(fields(head).next().and_then(number).unwrap_or(0)),
                 link_to: None,
+                details: Details::default(), // see `ZipDirectory::describe`
             });
         }
         Some(entries)
@@ -637,12 +703,15 @@ impl Backend {
 
     /// Parse `tar -tvf` output into entries.
     fn tar_listing(&self, archive: &Path) -> Option<Vec<Entry>> {
-        let output = self.command().arg("-tvf").arg(archive).output().ok()?;
+        let mut command = self.command();
+        speak_english(&mut command);
+        let output = command.arg("-tvf").arg(archive).output().ok()?;
         if !self.succeeded(output.status.code()) {
             return None;
         }
         let lines = output.stdout.split(|&b| b == b'\n');
-        Some(lines.filter_map(parse_tar_line).collect())
+        let now = SystemTime::now();
+        Some(lines.filter_map(|line| parse_tar_line(line, now)).collect())
     }
 
     /// The one member of a compressed file, called like it without the suffix.
@@ -676,11 +745,38 @@ impl Backend {
             size: None,
             is_dir: false,
             link_to: None,
+            details: Details::default(),
         }])
     }
 }
 
+/// What `unzip -l` prints before the name of a member, and the name, which may itself
+/// start or end with spaces. There are three after the time; `name_start`, where the
+/// header has its column, is not always the place, as a size of ten digits pushes the
+/// rest of its line along.
+fn split_zip_line(line: &[u8], name_start: usize) -> Option<(&[u8], &[u8])> {
+    let is_clock = |field: &&[u8]| field.len() == 5 && field[2] == b':';
+    let after_clock = fields(line)
+        .nth(2)
+        .filter(is_clock)
+        .and_then(|_| fields_from(line, 3)?.strip_prefix(b"  "));
+    let at = after_clock.map_or(name_start, |name| line.len() - name.len());
+    let (head, name) = line.split_at_checked(at)?;
+    (!name.is_empty()).then_some((head, name))
+}
+
 // MARK: - tar
+
+/// Make tar print months and remarks in English, without touching the encoding of the
+/// names.
+fn speak_english(command: &mut Command) {
+    // It outranks the rest, so it has to go.
+    if let Some(locale) = std::env::var_os("LC_ALL").filter(|locale| !locale.is_empty()) {
+        command.env("LC_CTYPE", locale);
+    }
+    command.env_remove("LC_ALL");
+    command.env("LC_TIME", "C").env("LC_MESSAGES", "C");
+}
 
 /// Whether `program` is the libarchive tar rather than the GNU one.
 fn is_libarchive(program: &str) -> bool {
@@ -700,7 +796,8 @@ fn is_libarchive(program: &str) -> bool {
 /// size sits (field 4 against 2). GNU tar joins owner and group with a `/` where
 /// libarchive prints a link count, which is what tells the two apart. The name is
 /// taken as the rest of the line rather than as a field, so spaces in it survive.
-fn parse_tar_line(line: &[u8]) -> Option<Entry> {
+/// `now` is when the line was printed.
+fn parse_tar_line(line: &[u8], now: SystemTime) -> Option<Entry> {
     let fields: Vec<&[u8]> = fields(line).collect();
     if fields.len() < 6 {
         return None;
@@ -719,15 +816,29 @@ fn parse_tar_line(line: &[u8]) -> Option<Entry> {
     }
     let size = number(fields[size_field]).unwrap_or(0);
     let stored = fields_from(line, name_field)?;
+    let modified = if gnu {
+        let date = tar_dates::gnu(fields[name_field - 2], fields[name_field - 1]);
+        date.map(|time| (time, false))
+    } else {
+        tar_dates::libarchive(&fields[name_field - 3..name_field], now)
+    };
 
     // Only a link line carries a target suffix, so a file whose own name
     // contains " -> " is not mistaken for one.
     let (stored, target) = match type_char {
-        b'l' => (split_once(stored, b" -> ").0, None),
+        b'l' => split_once(stored, b" -> "),
         b'h' => split_once(stored, b" link to "),
         _ => (stored, None),
     };
-    let link_to = target.map(|t| {
+    let is_symlink = type_char == b'l';
+    let details = Details {
+        perm: parse_mode(fields[0]),
+        modified: modified.map(|(time, _)| time),
+        day_only: modified.is_some_and(|(_, day_only)| day_only),
+        is_symlink,
+        link_target: target.filter(|_| is_symlink).map(|t| unescape(t).into()),
+    };
+    let link_to = target.filter(|_| !is_symlink).map(|t| {
         let quoted = t.strip_prefix(b"'").and_then(|t| t.strip_suffix(b"'"));
         normalise(&unescape(quoted.unwrap_or(t)))
     });
@@ -741,7 +852,25 @@ fn parse_tar_line(line: &[u8]) -> Option<Entry> {
         stored,
         size: Some(size),
         link_to,
+        details,
     })
+}
+
+/// The permission bits in a mode like `-rwsr-xr-t`.
+fn parse_mode(mode: &[u8]) -> Option<u32> {
+    let letters = mode.get(1..10)?;
+    let mut perm = 0;
+    for (i, letter) in letters.iter().enumerate() {
+        // An execute bit shares its place with set-uid, set-gid or sticky; a capital
+        // letter is one of those alone.
+        if !matches!(letter, b'-' | b'S' | b'T') {
+            perm |= 0o400 >> i;
+        }
+        if matches!(letter, b's' | b'S' | b't' | b'T') {
+            perm |= 0o4000 >> (i / 3);
+        }
+    }
+    Some(perm)
 }
 
 /// What is before the first `separator`, and what is after it if there is one.
@@ -802,15 +931,15 @@ fn number(field: &[u8]) -> Option<u64> {
     std::str::from_utf8(field).ok()?.parse().ok()
 }
 
-/// The rest of `line` from its `index`-th field onwards, with the whitespace in
-/// front of that field removed but its own text untouched.
-fn fields_from(line: &[u8], index: usize) -> Option<&[u8]> {
-    let mut rest = line.trim_ascii_start();
-    for _ in 0..index {
-        let end = rest.iter().position(u8::is_ascii_whitespace)?;
-        rest = rest[end..].trim_ascii_start();
+/// The rest of `line` after its first `count` fields and the one space that ends them:
+/// any more belong to what follows.
+fn fields_from(line: &[u8], count: usize) -> Option<&[u8]> {
+    let mut rest = line;
+    for _ in 0..count {
+        rest = rest.trim_ascii_start();
+        rest = &rest[rest.iter().position(u8::is_ascii_whitespace)?..];
     }
-    (!rest.is_empty()).then_some(rest)
+    rest.get(1..).filter(|rest| !rest.is_empty())
 }
 
 // MARK: - Running the tools
@@ -838,9 +967,9 @@ fn command(args: &[&str]) -> Command {
     command
 }
 
-/// Why `inner` could not be processed, as far as the tool's `complaint` tells.
-fn failure(verb: &str, inner: &Path, complaint: &[u8]) -> String {
-    let name = fs_util::to_string(paths::last_component(inner));
+/// Why what is called `name` could not be processed, as far as the tool's `complaint`
+/// tells.
+fn failure(verb: &str, name: &str, complaint: &[u8]) -> String {
     let complaint = String::from_utf8_lossy(complaint).to_lowercase();
     if complaint.contains("password") || complaint.contains("passphrase") {
         format!("{name} is password-protected")

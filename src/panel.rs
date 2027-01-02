@@ -12,9 +12,18 @@ use std::rc::Rc;
 
 use crate::archive_reader::{ArchiveReader, OpenFailure};
 use crate::file_item::FileItem;
-use crate::file_viewer::{ByteSource, DataByteSource, FileByteSource};
+use crate::file_viewer::FileByteSource;
 use crate::sorting::Sorting;
 use crate::utils::{fs_util, paths};
+
+/// What F3 finds under the cursor.
+pub enum Viewable {
+    File(FileByteSource),
+    /// A file at this inner path of the archive, which has to be unpacked first.
+    Member(PathBuf),
+    /// A directory, a symlink to one, or "..".
+    Nothing,
+}
 
 pub struct Panel {
     pub path: PathBuf,
@@ -249,25 +258,46 @@ impl Panel {
             .collect();
     }
 
-    /// Move the cursor to the first entry whose name starts with `query`
-    /// (case-insensitive), used by the incremental search bar. Returns true if a
-    /// match was found; on no match the cursor is left where it was.
+    /// Move the cursor to the first entry whose name starts with `query`, or else
+    /// to the first one that has it anywhere (case-insensitive), used by the
+    /// incremental search bar. Returns true if a match was found; on no match the
+    /// cursor is left where it was.
     pub fn jump_to_match(&mut self, query: &str) -> bool {
         if query.is_empty() {
             return false;
         }
         let q = query.to_lowercase();
-        match self
-            .items
-            .iter()
-            .position(|item| item.display_name().to_lowercase().starts_with(&q))
-        {
-            Some(index) => {
-                self.selected_index = index;
-                true
+        let mut inside = None;
+        for (index, item) in self.items.iter().enumerate() {
+            match item.display_name().to_lowercase().find(&q) {
+                Some(0) => {
+                    self.selected_index = index;
+                    return true;
+                }
+                Some(_) => inside = inside.or(Some(index)),
+                None => {}
             }
-            None => false,
         }
+        self.selected_index = inside.unwrap_or(self.selected_index);
+        inside.is_some()
+    }
+
+    /// Move the cursor to the nearest entry below it (above it unless `forward`)
+    /// that has `query` anywhere in its name, going on from the other end of the
+    /// list. Returns false if there is none at all.
+    pub fn jump_to_another_match(&mut self, query: &str, forward: bool) -> bool {
+        if query.is_empty() {
+            return false;
+        }
+        let q = query.to_lowercase();
+        let count = self.items.len();
+        // The current entry comes last: it may be the only match.
+        let found = (1..=count)
+            .map(|step| if forward { step } else { count - step })
+            .map(|offset| (self.selected_index + offset) % count)
+            .find(|&index| self.items[index].display_name().to_lowercase().contains(&q));
+        self.selected_index = found.unwrap_or(self.selected_index);
+        found.is_some()
     }
 
     /// Enter the selected entry. On the real filesystem this steps into a
@@ -418,20 +448,17 @@ impl Panel {
 
     // MARK: - Viewing
 
-    /// Open the selected entry for the viewer: a real file to be read lazily, or
-    /// the bytes extracted from the archive. `Ok(None)` for what there is nothing
-    /// to view in — directories, symlinks to them, ".." — and a message for the
-    /// status bar for a file that cannot be read.
-    pub fn open_selected(&self) -> Result<Option<Box<dyn ByteSource>>, String> {
+    /// Open the selected entry for the viewer. Fails with a message for the status
+    /// bar if it is a file that cannot be read.
+    pub fn open_selected(&self) -> Result<Viewable, String> {
         let Some(item) = self.selected_item() else {
-            return Ok(None);
+            return Ok(Viewable::Nothing);
         };
         if item.name == ".." || item.is_dir {
-            return Ok(None);
+            return Ok(Viewable::Nothing);
         }
-        if let Some(archive) = &self.archive {
-            let data = archive.read(self.child_inner(&item.name))?;
-            return Ok(Some(Box::new(DataByteSource::new(data))));
+        if self.archive.is_some() {
+            return Ok(Viewable::Member(self.child_inner(&item.name)));
         }
 
         let path = self.path.join(&item.name);
@@ -439,14 +466,14 @@ impl Panel {
         let problem = |e: &io::Error| format!("Cannot view {name}: {}", fs_util::message(e));
         let meta = fs::metadata(&path).map_err(|e| problem(&e))?;
         if meta.is_dir() {
-            return Ok(None);
+            return Ok(Viewable::Nothing);
         }
         if !meta.is_file() {
             // Merely opening a pipe blocks until somebody writes to it.
             return Err(format!("Cannot view {name}: not a regular file"));
         }
         let source = FileByteSource::new(&path).map_err(|e| problem(&e))?;
-        Ok(Some(Box::new(source)))
+        Ok(Viewable::File(source))
     }
 
     /// Path shown in the viewer header for the selected entry.

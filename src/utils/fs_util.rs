@@ -266,15 +266,14 @@ pub fn explain(path: impl AsRef<Path>, error: &io::Error) -> String {
     format!("{name}: {}", message(error))
 }
 
-/// Create a scratch directory of our own, for archive extraction to unpack into.
+/// Create a scratch directory of our own in `base`, for an archive to be unpacked
+/// into.
 ///
 /// `/tmp` is shared on Linux, hence two precautions: nobody else may look inside,
 /// and a directory that is already there is never used, whoever made it — the
 /// next name is tried instead.
-pub fn create_temp_dir(prefix: &str) -> io::Result<PathBuf> {
+pub fn create_temp_dir(base: &Path, prefix: &str) -> io::Result<PathBuf> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let base = std::env::temp_dir();
-    fs::create_dir_all(&base)?;
     loop {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = base.join(format!("{prefix}{}-{id}", std::process::id()));

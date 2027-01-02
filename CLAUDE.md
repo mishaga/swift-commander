@@ -60,11 +60,17 @@ threads. Each iteration: consume any pending resize → if a `Task` is in flight
 it for up to 50 ms (keeps the UI responsive and the task cancellable) → otherwise block on
 `term.read_key()` → `handle(key)` → `render()`.
 
-A `Task` is a copy, a deletion or an extraction; each implements `Job`
+A `Task` is a copy, a deletion, an extraction or the unpacking of a file to view; each implements `Job`
 ([src/dialogs/job.rs](src/dialogs/job.rs)). `App::start` gives a new one its first slice at
 once, so that a short operation never flashes a progress box, and `App::work` looks for a
 cancel key after every `advance()` — hence a step must stay small. Nothing that may take
 long (removing a tree, walking one, waiting for a tool) belongs outside a job.
+
+SIGHUP, SIGINT, SIGQUIT and SIGTERM ([src/stop_signals.rs](src/stop_signals.rs)) only set a
+flag; the loop then cancels the task, which removes what it left unfinished, and exits with
+128+N. While the terminal is lent to a program there is nothing to clean up, so the handler
+exits at once; it also does when the loop has not responded for two seconds (`alarm`), as
+while an archive is being listed.
 
 Rendering is **full-frame every iteration**: `render_browser` rewrites every cell
 (both panels' rows, status bar), then modal overlays are drawn on top with
@@ -139,13 +145,24 @@ A single compressed file (`Kind::Filter`: `.gz`, `.xz`, …) is an archive with 
 unknown size (`FileItem::size` is `None`), read by its own tool from standard input.
 `bsdcat` stands in only when that tool is missing: it passes garbage through as it is.
 
-ZIP names in CP866 (old Russian Windows) are recognised by `zip_names`, which reads the
-central directory itself, because the tools have to be told the character set. They then get
+ZIP names in CP866 (old Russian Windows) are recognised by `zip_names` from the raw
+names in the central directory, because the tools have to be told the character set. They then get
 `--options hdrcharset=CP866` (or `unzip -O`, where supported) and a UTF-8 `LC_ALL`, without
 which bsdtar on Linux fails.
 
+Permissions, dates and link targets (`Details`) come from the verbose listing of tar, whose
+dates `tar_dates` reads (hence `speak_english`: month names follow the locale), and for a ZIP
+from its central directory (`zip_directory`), as `unzip -l` prints no permissions. libarchive
+leaves out the time of day of old files: `FileItem::modified_day_only`.
+
 `Extraction` runs the tool alongside the app, into a directory of its own, and guesses the
-progress from the files that have appeared. Dropping it kills the whole process group (GNU
+progress from the files that have appeared. For F5 it is a hidden one (`.sc-extract-*`) in the
+destination, so that the result only has to be renamed, and all marked entries are unpacked in
+one run, as tar reads the archive from the start every time. `ArchiveReader::patterns` must not
+let two patterns match one member: GNU tar fails then. Hard links to one file share its
+unpacked copy, so all but the last taker copy it. F3 unpacks into `$TMPDIR` (`ViewJob`), always
+from the tool's standard output, so that a symlink in an archive shows no file outside it; the
+file is removed as soon as it is open. Dropping it kills the whole process group (GNU
 tar has a decompressor working for it) and removes the directory.
 
 Archives are untrusted input, and four rules keep the tools in check:
@@ -203,8 +220,7 @@ of them (or `text::printable`).
 ### Lazy file handling
 
 - `FileViewer` ([src/file_viewer.rs](src/file_viewer.rs)) reads through a `ByteSource`
-  (`FileByteSource` = lazy file handle, never fully loaded; `DataByteSource` = in-memory
-  bytes extracted from an archive) and scans lines on demand, only as far as the current
+  (`FileByteSource` = lazy file handle, never fully loaded; the tests have others) and scans lines on demand, only as far as the current
   viewport needs. A line over `MAX_LINE` bytes is cut into several cached `Line`s, so that a
   file without line breaks is not read whole: an index into the cache is not a line number
   (`Line::number` is). Bytes that are not UTF-8 are shown as Latin-1 one by one.
@@ -239,6 +255,9 @@ SIGWINCH is installed **without `SA_RESTART`** on purpose so a resize interrupts
 blocking `read()` (`read_key()` then returns `Key::Resize` and the frame repaints)
 instead of being deferred to the next keypress.
 
+ESC followed by anything but a sequence is Alt with a key and decodes to `Key::Unknown`, never
+to `Key::Escape`, which would close a dialog with what is typed in it.
+
 **Bracketed paste** is on: the terminal wraps pasted text in `CSI 200 ~` … `CSI 201 ~`,
 which `read_key()` returns as one `Key::Paste` (the text itself comes from `take_paste`, as
 `Key` is `Copy`). `App::paste` types it into the focused field, or into a command prompt
@@ -248,8 +267,8 @@ it opens, and never lets it act as keys: otherwise each line break would run a c
 process group — the terminal's foreground group — so a full-screen editor can drive
 the terminal directly. (Do not add `process_group()`: the child would be stopped by
 SIGTTIN/SIGTTOU the instant it touched the terminal, and we would hang in the wait.)
-Sharing the group means Ctrl+C in the child signals us too, so `Terminal::suspend` installs
-an empty SIGINT/SIGQUIT handler — not `SIG_IGN`, which the child would inherit.
+Sharing the group means Ctrl+C in the child signals us too, so until `resume`
+`Terminal::suspend` installs an empty SIGINT/SIGQUIT handler — not `SIG_IGN`, which the child would inherit.
 
 ### Settings
 

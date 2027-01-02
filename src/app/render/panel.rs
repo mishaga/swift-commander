@@ -110,6 +110,11 @@ pub(super) fn render_panel(
         let index = panel.scroll_offset + row;
         match panel.items.get(index) {
             Some(item) => {
+                let modified = if item.modified_day_only {
+                    date_format::day(item.modified)
+                } else {
+                    date_format::compact(item.modified)
+                };
                 let content = compose_row(
                     item.indicator(),
                     &item.permissions(),
@@ -117,7 +122,7 @@ pub(super) fn render_panel(
                     &item.group,
                     &size_text(item.size),
                     &date_format::compact(item.created),
-                    &date_format::compact(item.modified),
+                    &modified,
                     &item.display_name(),
                     &widths,
                     columns,

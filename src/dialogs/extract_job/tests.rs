@@ -49,3 +49,34 @@ fn cancel_leaves_nothing_of_the_unfinished_entry() {
     assert!(j.is_finished() && j.was_cancelled && j.extraction.is_none());
     assert!(!fs_util::entry_exists(dir.join("out-a")));
 }
+
+#[test]
+fn many_names_are_divided_between_runs() {
+    let request = |name: &str| CopyRequest {
+        source: name.into(),
+        dest: name.into(),
+        is_dir: false,
+    };
+    let sizes = |names: &[&str]| {
+        let limit = 2 * (NAME_OVERHEAD + 1);
+        let batches = batches(names.iter().map(|name| request(name)).collect(), limit);
+        batches.iter().map(Vec::len).collect::<Vec<_>>()
+    };
+    assert_eq!(sizes(&["a", "b", "c", "d", "e"]), [2, 2, 1]);
+    assert_eq!(sizes(&["a", &"long".repeat(100), "b", "c"]), [1, 1, 2]);
+    assert!(sizes(&[]).is_empty());
+}
+
+#[test]
+fn every_batch_is_extracted() {
+    let dir = sample();
+    let mut j = job(&dir, &["a", "b"]);
+    let requests: Vec<_> = j.batches.by_ref().flatten().collect();
+    j.batches = batches(requests, 1).into_iter();
+    assert_eq!(j.batches.len(), 2);
+    while !j.is_finished() {
+        j.advance();
+    }
+    assert_eq!((j.error.clone(), j.done_bytes), (None, 2000));
+    assert!(fs_util::entry_exists(dir.join("out-a")) && fs_util::entry_exists(dir.join("out-b")));
+}

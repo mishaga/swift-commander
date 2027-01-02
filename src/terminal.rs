@@ -9,6 +9,8 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::stop_signals;
+
 /// A key event read from the terminal in raw mode.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Key {
@@ -64,6 +66,11 @@ static ORIGINAL: OnceLock<libc::termios> = OnceLock::new();
 
 /// Whether the terminal is ours now — not given back, nor lent to a program.
 static TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// Safe to call from a signal handler.
+pub fn is_taken() -> bool {
+    TAKEN.load(Ordering::SeqCst)
+}
 
 const DISABLE_ENHANCED_KEYS: &str = "\x1b[<u\x1b[>4;0m";
 const DISABLE_BRACKETED_PASTE: &str = "\x1b[?2004l";
@@ -309,11 +316,7 @@ impl Terminal {
     }
 
     fn stop_ignoring_interrupts(&self) {
-        unsafe {
-            for signal in [libc::SIGINT, libc::SIGQUIT] {
-                libc::signal(signal, libc::SIG_DFL);
-            }
-        }
+        stop_signals::observe();
     }
 
     pub fn update_size(&mut self) {
@@ -469,7 +472,7 @@ impl Terminal {
             }
             match std::io::Error::last_os_error().raw_os_error() {
                 // A resize; its flag stays set for the run loop.
-                Some(libc::EINTR) if n < 0 => {}
+                Some(libc::EINTR) if n < 0 && !stop_signals::is_pending() => {}
                 Some(libc::EAGAIN) if n < 0 => {
                     self.input_ready(-1);
                 }
@@ -488,19 +491,28 @@ impl Terminal {
     }
 
     fn read_escape_sequence(&self) -> Key {
-        // A lone ESC with nothing following.
-        if !self.input_ready(30) {
-            return Key::Escape;
-        }
-        let Some(b1) = self.read_byte() else {
-            return Key::Escape;
+        // Some terminals put an ESC of its own in front of a sequence for Alt, which
+        // is ignored with these keys; a repeated Esc looks the same.
+        let b1 = loop {
+            // A lone ESC with nothing following.
+            if !self.input_ready(30) {
+                return Key::Escape;
+            }
+            match self.read_byte() {
+                None => return Key::Escape,
+                Some(0x1B) => {}
+                Some(byte) => break byte,
+            }
         };
 
         if b1 == 0x4F {
             // SS3: many terminals (incl. macOS Terminal, iTerm2, xterm) send
             // F1-F4 as ESC O P/Q/R/S rather than CSI.
-            let Some(b2) = self.read_byte() else {
-                return Key::Escape;
+            // With nothing after it this is Alt+Shift+O. Waiting for more would eat
+            // the next key, and hold up a task that only looks for a cancel key.
+            let next = self.input_ready(30).then(|| self.read_byte()).flatten();
+            let Some(b2) = next else {
+                return Key::Unknown;
             };
             return match b2 {
                 0x41 => Key::Up,
@@ -514,7 +526,11 @@ impl Terminal {
             };
         }
         if b1 != 0x5B {
-            return Key::Escape; // not CSI: treat as a lone ESC
+            // Not CSI but Alt with a key, which means nothing to us. Taking it for
+            // Esc would close a dialog with all that is typed in it. The character
+            // may have more bytes.
+            self.decode_text(b1);
+            return Key::Unknown;
         }
 
         // CSI: parameter bytes (digits, ';', ':', …) followed by one final byte.

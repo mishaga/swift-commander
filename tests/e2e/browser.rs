@@ -132,15 +132,39 @@ fn incremental_search_jumps_to_a_prefix() {
     sc.press(ESC);
     sc.expect_gone("Search:");
 
-    // Moving through the list ends the search and acts at once.
+    // Moving through the list ends the search and acts at once. The arrows do so
+    // only while there is nothing to look for.
     sc.press(&ctrl('s'));
-    sc.press_all(&["a", DOWN]);
+    sc.press_all(&["a", PAGE_DOWN]);
+    sc.expect_gone("Search:");
+    sc.expect_selected("bravo");
+    sc.press(&ctrl('s'));
+    sc.press(UP);
     sc.expect_gone("Search:");
     sc.expect_selected("beta");
 
     sc.press(TAB);
     sc.press(&ctrl('s'));
     sc.expect_right("Search:");
+}
+
+#[test]
+fn arrows_go_to_the_other_matches() {
+    let world = World::new(&["alpha", "my-note", "note", "other-note"]);
+    let mut sc = world.start();
+    sc.press(&ctrl('s'));
+    sc.type_text("note");
+    sc.expect_selected("note");
+    for (key, expected) in [
+        (DOWN, "other-note"),
+        (DOWN, "my-note"),
+        (UP, "other-note"),
+        (UP, "note"),
+    ] {
+        sc.press(key);
+        sc.expect_selected(expected);
+    }
+    sc.expect_left("Search:");
 }
 
 #[test]

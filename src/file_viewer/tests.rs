@@ -1,6 +1,34 @@
 use super::*;
 use crate::test_support::TempDir;
 
+/// Serves bytes from memory.
+struct DataByteSource {
+    data: Vec<u8>,
+    cursor: usize,
+}
+
+impl DataByteSource {
+    fn new(data: Vec<u8>) -> DataByteSource {
+        DataByteSource { data, cursor: 0 }
+    }
+}
+
+impl ByteSource for DataByteSource {
+    fn size(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    fn read(&mut self, count: usize) -> io::Result<Vec<u8>> {
+        if self.cursor >= self.data.len() {
+            return Ok(Vec::new());
+        }
+        let end = (self.cursor + count).min(self.data.len());
+        let slice = self.data[self.cursor..end].to_vec();
+        self.cursor = end;
+        Ok(slice)
+    }
+}
+
 /// Wide enough for the one-digit gutter, its separator and ten columns of text.
 const COLS: usize = 13;
 const VIEWPORT: usize = 3;

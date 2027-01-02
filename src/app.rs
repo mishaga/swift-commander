@@ -43,15 +43,17 @@ use crate::dialogs::make_file_dialog::{MakeFileDialog, MakeFileFocus, MakeFileOu
 use crate::dialogs::mkdir_dialog::{MkdirDialog, MkdirFocus, MkdirOutcome};
 use crate::dialogs::settings_dialog::{SettingsDialog, SettingsOutcome};
 use crate::dialogs::text_field::TextField;
+use crate::dialogs::view_job::ViewJob;
 use crate::dialogs::viewer_search_dialog::{
     Direction, SearchFocus, SearchOutcome, ViewerSearchDialog,
 };
 use crate::file_item::FileItem;
-use crate::file_viewer::FileViewer;
-use crate::panel::Panel;
+use crate::file_viewer::{FileByteSource, FileViewer};
+use crate::panel::{Panel, Viewable};
 use crate::settings::{ColumnSettings, Settings};
 use crate::sorting::Sorting;
-use crate::terminal::{Key, Terminal};
+use crate::stop_signals;
+use crate::terminal::{self, Key, Terminal};
 use crate::utils::executable::{self, Output};
 use crate::utils::{fs_util, paths, system_accounts, text};
 
@@ -70,13 +72,15 @@ const TASK_SLICE: Duration = Duration::from_millis(50);
 /// unless a key is pressed.
 const TASK_WAIT_MS: i32 = 10;
 
-/// An operation in progress. It takes entries of the active panel and, except for
-/// a deletion, puts them into the other one; neither can change meanwhile, as all
-/// keys go to the task.
+/// An operation in progress. It takes entries of the active panel and, except for a
+/// deletion and a view, puts them into the other one; neither can change meanwhile, as
+/// all keys go to the task.
 enum Task {
     Copy(Box<CopyJob>),
     Delete(DeleteJob),
     Extract(Box<ExtractJob>),
+    /// Unpacks a file for the viewer.
+    View(Box<ViewJob>),
 }
 
 impl Task {
@@ -85,6 +89,7 @@ impl Task {
             Task::Copy(job) => job.as_ref(),
             Task::Delete(job) => job,
             Task::Extract(job) => job.as_ref(),
+            Task::View(job) => job.as_ref(),
         }
     }
 
@@ -93,6 +98,7 @@ impl Task {
             Task::Copy(job) => job.as_mut(),
             Task::Delete(job) => job,
             Task::Extract(job) => job.as_mut(),
+            Task::View(job) => job.as_mut(),
         }
     }
 }
@@ -272,7 +278,8 @@ impl App {
 
     // MARK: - Run loop
 
-    pub fn run(&mut self) {
+    /// Returns the signal that ended the app, if it was not the user.
+    pub fn run(&mut self) -> Option<libc::c_int> {
         self.term.enable_raw_mode();
         self.term.enter_alt_screen();
         self.term.hide_cursor();
@@ -281,7 +288,18 @@ impl App {
         self.term.observe_resize();
 
         self.render();
-        while self.running {
+        loop {
+            // Before the rest: losing the terminal also ends the input.
+            if let Some(signal) = stop_signals::take() {
+                if let Some(mut task) = self.task.take() {
+                    task.job_mut().cancel();
+                }
+                terminal::emergency_restore();
+                return Some(signal);
+            }
+            if !self.running {
+                break;
+            }
             // A resize that landed between reads: just redraw at the new size.
             if self.term.consume_resize() {
                 self.render();
@@ -306,6 +324,7 @@ impl App {
         self.term.show_cursor();
         self.term.leave_alt_screen();
         self.term.disable_raw_mode();
+        None
     }
 
     // MARK: - Long operations
@@ -348,34 +367,37 @@ impl App {
     /// Report how the task ended, and show what it did in both panels: one that
     /// stopped halfway has done something too.
     fn finish_task(&mut self) {
-        let Some(task) = self.task.take() else {
-            return;
+        let task = match self.task.take() {
+            Some(Task::View(job)) => return self.finish_unpacking(*job),
+            Some(task) => task,
+            None => return,
         };
-        let (verb, done) = match &task {
-            Task::Copy(job) if job.is_move => ("Move", "Moved"),
-            Task::Copy(_) => ("Copy", "Copied"),
-            Task::Delete(_) => ("Delete", "Deleted"),
-            Task::Extract(_) => ("Extract", "Extracted"),
-        };
-        let (error, was_cancelled, count, name) = match &task {
+        let (verb, done, error, was_cancelled, count, name) = match &task {
             Task::Copy(job) => (
+                if job.is_move { "Move" } else { "Copy" },
+                if job.is_move { "Moved" } else { "Copied" },
                 &job.error,
                 job.was_cancelled,
                 job.root_count(),
                 job.dest_name(),
             ),
             Task::Delete(job) => (
+                "Delete",
+                "Deleted",
                 &job.error,
                 job.was_cancelled,
                 job.root_count,
                 job.name.clone(),
             ),
             Task::Extract(job) => (
+                "Extract",
+                "Extracted",
                 &job.error,
                 job.was_cancelled,
                 job.root_count,
                 job.dest_name.clone(),
             ),
+            Task::View(_) => return, // dealt with above
         };
         self.notice = Some(if let Some(error) = error {
             (format!("{verb} failed: {error}"), NoticeKind::Error)
@@ -1527,30 +1549,46 @@ impl App {
     }
 
     /// Open the selected entry in the text viewer, but only if it is a file.
-    /// Real files are read lazily from disk; files inside an archive are served
-    /// from the bytes extracted from it. Directories and symlinks pointing to
+    /// Real files are read lazily from disk; files inside an archive are unpacked
+    /// into a temporary one first. Directories and symlinks pointing to
     /// directories are refused with a notice; a file that cannot be read is
     /// reported.
     fn open_viewer(&mut self) {
-        let source = match self.active().open_selected() {
-            Ok(Some(source)) => source,
-            Ok(None) => {
+        match self.active().open_selected() {
+            Ok(Viewable::File(source)) => self.show_in_viewer(source),
+            Ok(Viewable::Member(inner)) => {
+                if let Some(reader) = &self.active().archive {
+                    let job = ViewJob::new(reader, &inner);
+                    self.start(Task::View(Box::new(job)));
+                }
+            }
+            Ok(Viewable::Nothing) => {
                 self.notice = self.active().selected_item().map(|item| {
                     let name = item.display_name();
                     let problem = format!("Cannot view {name}: it is a directory");
                     (problem, NoticeKind::Warning)
                 });
-                return;
             }
-            Err(problem) => {
-                self.notice = Some((problem, NoticeKind::Error));
-                return;
-            }
-        };
-        let path = self.active().selected_display_path();
+            Err(problem) => self.notice = Some((problem, NoticeKind::Error)),
+        }
+    }
+
+    /// View what `open_viewer` had to unpack.
+    fn finish_unpacking(&mut self, job: ViewJob) {
+        if job.was_cancelled {
+            self.notice = Some(("View cancelled".to_string(), NoticeKind::Warning));
+        } else if let Some(problem) = job.error {
+            self.notice = Some((problem, NoticeKind::Error));
+        } else if let Some(source) = job.source {
+            self.show_in_viewer(source);
+        }
+    }
+
+    /// Open the viewer on the content of the selected entry.
+    fn show_in_viewer(&mut self, source: FileByteSource) {
         self.viewer = Some(FileViewer::new(
-            path,
-            source,
+            self.active().selected_display_path(),
+            Box::new(source),
             self.settings.viewer.wrap_lines,
         ));
     }
@@ -1565,21 +1603,29 @@ impl App {
     // MARK: - Incremental search
 
     /// Open the little "Search:" bar on the active panel. Typing jumps the
-    /// cursor to the first entry whose name starts with the query; Esc closes
-    /// the bar. Works on both real-filesystem and archive panels.
+    /// cursor to the first entry whose name starts with the query, or at least has
+    /// it; ↑ / ↓ go to the other ones, Esc closes the bar. Works on both
+    /// real-filesystem and archive panels.
     fn start_search(&mut self) {
         self.search_field = Some(TextField::new(""));
         self.search_matched = true;
     }
 
-    /// Drive the search bar: Esc / Enter close it, list-navigation keys close it
-    /// and act on the panel, and any editing key updates the query and re-jumps.
+    /// Drive the search bar: ↑ / ↓ go to another match, Esc / Enter close it, other
+    /// list-navigation keys close it and act on the panel, and any editing key
+    /// updates the query and re-jumps.
     fn handle_search(&mut self, key: Key) {
         if self.search_field.is_none() {
             return;
         }
         match key {
             Key::Escape => self.search_field = None,
+            // With nothing to look for yet they just move through the list, below.
+            Key::Up | Key::Down if self.search_field.as_ref().is_some_and(|f| !f.is_empty()) => {
+                let query = self.search_field.as_ref().unwrap().text();
+                let forward = key == Key::Down;
+                self.search_matched = self.active_mut().jump_to_another_match(&query, forward);
+            }
             // Moving through the list (or switching panels) ends the search.
             Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Tab | Key::Enter => {
                 self.search_field = None;
