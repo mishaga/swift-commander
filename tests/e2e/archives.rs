@@ -64,6 +64,81 @@ fn failed_extraction_is_reported() {
 }
 
 #[test]
+fn reason_of_a_failed_extraction_is_told() {
+    let world = world_with_archive();
+    // More than a pipe holds, which must not hold up the tool.
+    world.program(
+        "tar",
+        r#"case "$1" in
+            -xf) head -c 200000 /dev/zero >&2
+                echo "tar: a.txt: Cannot write: No space left on device" >&2; exit 2;;
+        esac
+        PATH=/usr/bin:/bin exec tar "$@""#,
+    );
+    let mut sc = enter_archive(&world);
+    sc.select("a.txt");
+    sc.press_all(&[F5, ENTER]);
+    sc.expect_status(
+        "Extract failed: could not extract a.txt: No space left on device",
+        RED,
+    );
+    assert!(world.is_empty("right"));
+}
+
+#[test]
+fn archive_inside_an_archive_is_not_entered_silently() {
+    let world = world_with_archive();
+    world.tool("tar", &["-cf", "outer.tar", "x.tgz"]);
+    let mut sc = world.start_two_panels();
+    sc.enter_archive("outer.tar");
+    sc.select("x.tgz");
+    sc.press(ENTER);
+    sc.expect_status(
+        "Cannot open x.tgz inside an archive, extract it first",
+        YELLOW,
+    );
+}
+
+#[test]
+fn changed_archive_is_read_again() {
+    let world = world_with_archive();
+    let mut sc = world.start_two_panels();
+    // The same archive in both panels.
+    sc.press(TAB);
+    sc.command("cd ../left");
+    sc.select("x.tgz");
+    sc.press(ENTER);
+    sc.expect_right("/x.tgz ");
+    sc.press(TAB);
+    sc.enter_archive("x.tgz");
+    sc.select("sub");
+    sc.press(ENTER);
+    sc.expect_left("/x.tgz/sub ");
+
+    world.dir.file("left/in/sub/new.txt", "N");
+    world.dir.file("left/in/top.txt", "T");
+    let pack = |names: &[&str]| {
+        world.tool("tar", &[&["-czf", "x.tgz", "-C", "in"], names].concat());
+    };
+    pack(&["a.txt", "sub", "top.txt"]);
+    sc.press(&ctrl('r'));
+    sc.expect_left("new.txt");
+    sc.expect_right("top.txt");
+
+    pack(&["a.txt"]); // the directory shown is gone
+    sc.press(&ctrl('r'));
+    sc.expect_left("/x.tgz ");
+    sc.expect_left("a.txt");
+
+    world.dir.file("left/x.tgz", "garbage");
+    sc.press(&ctrl('r'));
+    sc.expect_status("Cannot read x.tgz", YELLOW);
+    sc.expect_left("/left ");
+    sc.expect_right("/left ");
+    sc.expect_selected("x.tgz");
+}
+
+#[test]
 fn nothing_is_changed_inside_an_archive() {
     let world = world_with_archive();
     let mut sc = enter_archive(&world);
@@ -287,4 +362,71 @@ fn opening_shows_progress_and_can_be_cancelled() {
     sc.expect_selected("x.tar");
     let pid: libc::pid_t = world.read("pid").trim().parse().unwrap();
     assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+}
+
+#[test]
+fn enter_cancels_after_a_pause() {
+    let world = World::new(&["x.gz"]);
+    world.program("gzip", "echo data; sleep 1000");
+    let mut sc = world.start_two_panels();
+    sc.enter_archive("x.gz");
+    sc.press_all(&[DOWN, F5]);
+    sc.press(&ENTER.repeat(3));
+    sc.expect("Extracting");
+    sc.press(ENTER);
+    sc.expect("[ Cancel ]");
+    let pressed = std::time::Instant::now();
+    sc.wait_until("pause", |_| pressed.elapsed().as_millis() > 600);
+    sc.press(ENTER);
+    sc.expect_status("Extract cancelled", YELLOW);
+}
+
+/// An archive with files whose names differ only in case, whatever disk the tests run on.
+fn world_with_twins() -> World {
+    let world = World::new(&["one/d/", "two/d/"]);
+    for (name, content) in [
+        ("one/README", "big"),
+        ("two/readme", "small"),
+        ("one/d/A", "big"),
+        ("two/d/a", "small"),
+    ] {
+        world.dir.file(&format!("left/{name}"), content);
+    }
+    let args = ["-cf", "x.tar", "-C", "one", "README", "d", "-C", "../two"];
+    world.tool("tar", &[&args[..], &["readme", "d"]].concat());
+    world
+}
+
+#[test]
+fn names_that_differ_in_case_are_not_lost_silently() {
+    let world = world_with_twins();
+    world.dir.file("tmp/case", "");
+    let ignores_case = world.exists("tmp/CASE");
+    let mut sc = world.start_two_panels();
+    sc.enter_archive("x.tar");
+    sc.press_all(&["*", F5, ENTER]);
+    if !ignores_case {
+        sc.expect_status("Extracted 3 items", GREEN);
+        assert_eq!(world.read("right/README"), "big");
+        assert_eq!(world.read("right/readme"), "small");
+        return;
+    }
+    sc.expect_status(
+        "README and readme differ only in case, extract them one by one",
+        RED,
+    );
+    assert!(world.is_empty("right"));
+
+    sc.press("*"); // unmark
+    sc.select("d");
+    sc.press_all(&[F5, ENTER]);
+    sc.expect_status(
+        "Extracted to d, but A was lost to a, the disk ignores case",
+        YELLOW,
+    );
+
+    // One by one it works, under another name.
+    sc.press_all(&[END, F5, "2", ENTER]);
+    sc.expect_status("Extracted to readme2", GREEN);
+    assert_eq!(world.read("right/readme2"), "small");
 }

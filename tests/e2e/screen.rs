@@ -1,12 +1,16 @@
 //! A terminal emulator with just enough in it for what the app emits.
 //!
-//! It also enforces the rule the app's rendering relies on: nothing ever clears
-//! the screen, so every frame has to repaint every cell and stay inside it.
+//! It also enforces the rules the app's rendering relies on. Nothing ever clears the screen, so
+//! a whole frame has to repaint every cell and stay inside it, and one with changes only has
+//! to repaint the rows it touches. And a whole frame that is drawn because of a SIGWINCH must
+//! not change anything: if it does, the frames before it have left something out.
 
-use crate::grid::{Grid, Style};
+use crate::grid::{Cell, Grid, Style};
 
-/// How every frame starts (`Terminal::present`, then the first row).
-const FRAME_START: &[u8] = b"\x1b[0m\x1b[1;1H";
+/// How a frame that repaints everything starts, and one with changes only
+/// (`Terminal::present`).
+const WHOLE_FRAME: &[u8] = b"\x1b[0m\x1b[?25l";
+const PARTIAL_FRAME: &[u8] = b"\x1b[0m\x1b[1;1H";
 
 pub struct Screen {
     /// The screen as it was when the last finished frame was complete.
@@ -18,6 +22,10 @@ pub struct Screen {
     grid: Grid,
     /// Frames up to this one may have been laid out for another size.
     resized_at: usize,
+    /// Whether the frame being received is a whole one.
+    is_whole: bool,
+    /// Whole frames up to this one may bring changes.
+    pub changing_until: usize,
     row: usize,
     col: usize,
     style: Style,
@@ -35,6 +43,8 @@ impl Screen {
             raw: Vec::new(),
             grid: Grid::new(rows, cols),
             resized_at: 0,
+            is_whole: false,
+            changing_until: 1,
             row: 0,
             col: 0,
             style: Style::default(),
@@ -55,8 +65,10 @@ impl Screen {
         let mut at = 0;
         while let Some(length) = token(&pending[at..]) {
             let rest = &pending[at..];
-            if rest.starts_with(FRAME_START) {
-                self.start_frame();
+            if rest.starts_with(WHOLE_FRAME) {
+                self.start_frame(true);
+            } else if rest.starts_with(PARTIAL_FRAME) {
+                self.start_frame(false);
             }
             self.apply(&rest[..length]);
             at += length;
@@ -64,12 +76,40 @@ impl Screen {
         self.pending = pending[at..].to_vec();
     }
 
-    fn start_frame(&mut self) {
+    /// Write `text` over the screen, as another program may.
+    pub fn scribble(&mut self, text: &str) {
+        for grid in [&mut self.grid, &mut self.shown] {
+            for (cell, ch) in grid.cells[3].iter_mut().zip(text.chars()) {
+                cell.ch = ch;
+            }
+        }
+    }
+
+    fn start_frame(&mut self, is_whole: bool) {
         if self.frames > self.resized_at {
             self.check_repainted();
+            if self.is_whole && self.frames > self.changing_until.max(self.resized_at + 1) {
+                self.check_unchanged();
+            }
         }
         self.shown = self.grid.clone();
         self.frames += 1;
+        self.is_whole = is_whole;
+    }
+
+    /// The frame just received has repainted what `shown` has from those before it.
+    fn check_unchanged(&self) {
+        for (r, (old, new)) in self.shown.cells.iter().zip(&self.grid.cells).enumerate() {
+            let differs = |(a, b): (&Cell, &Cell)| (a.ch, a.style) != (b.ch, b.style);
+            if let Some(c) = old.iter().zip(new).position(differs) {
+                panic!(
+                    "cell {r}:{c} was out of date before frame {}:\n{}\n\nnow:\n{}",
+                    self.frames,
+                    self.shown.text(),
+                    self.grid.text()
+                );
+            }
+        }
     }
 
     fn check_repainted(&self) {
@@ -77,6 +117,10 @@ impl Screen {
             return;
         }
         for (r, row) in self.grid.cells.iter().enumerate() {
+            let is_touched = row.iter().any(|cell| cell.frame == self.frames);
+            if !self.is_whole && !is_touched {
+                continue;
+            }
             if let Some(c) = row.iter().position(|cell| cell.frame != self.frames) {
                 panic!(
                     "frame {} left cell {r}:{c} unpainted:\n{}",
@@ -103,6 +147,7 @@ impl Screen {
         if params.starts_with(['?', '>', '<']) {
             if params == "?1049" {
                 self.alternate = last == b'h';
+                self.changing_until = self.changing_until.max(self.frames + 1);
             }
             return; // other modes change nothing visible
         }
@@ -179,7 +224,8 @@ fn char_width(ch: char) -> usize {
 /// character), or `None` if more bytes are needed to tell. A reset is held back
 /// until what follows it shows whether it starts a frame.
 fn token(bytes: &[u8]) -> Option<usize> {
-    if bytes.len() < FRAME_START.len() && FRAME_START.starts_with(bytes) {
+    let may_start = |start: &[u8]| bytes.len() < start.len() && start.starts_with(bytes);
+    if may_start(WHOLE_FRAME) || may_start(PARTIAL_FRAME) {
         return None;
     }
     let length = match bytes[0] {

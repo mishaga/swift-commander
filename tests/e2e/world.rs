@@ -14,6 +14,11 @@ pub struct World {
     pub dir: TempDir,
 }
 
+/// True when the tests run as root, for whom permission bits deny nothing.
+pub fn is_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
 impl World {
     /// `files` are created, empty, in the left panel's directory; a name ending
     /// in `/` makes a directory.

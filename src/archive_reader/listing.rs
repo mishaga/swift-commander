@@ -1,13 +1,12 @@
 //! A tool listing the content of an archive, running alongside the app.
 
 use std::ffi::OsString;
-use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 use std::process::{ChildStdout, Stdio};
 use std::time::SystemTime;
 
-use super::tool::Tool;
+use super::tool::{Tool, is_ready};
 use super::{Backend, Details, Entry, fields, normalise, number, parse_tar_line, split_zip_line};
 use crate::utils::{fs_util, paths};
 
@@ -88,7 +87,7 @@ impl Listing {
         let Some(output) = &mut self.output else {
             return self.verdict();
         };
-        if !is_ready(output) {
+        if !is_ready(output, WAIT_MS) {
             return Progress::Entries(Vec::new());
         }
         let mut buffer = vec![0; CHUNK_SIZE];
@@ -141,8 +140,12 @@ impl ZipPart {
     fn parse(&mut self, line: &[u8]) -> Option<Entry> {
         match *self {
             ZipPart::Header => {
-                let header = std::str::from_utf8(line).ok()?;
-                let name_start = header.contains("Length").then(|| header.find("Name"))??;
+                // The path of the archive comes first, and may have these words too.
+                const TITLES: [&[u8]; 4] = [b"Length", b"Date", b"Time", b"Name"];
+                if !fields(line).eq(TITLES) {
+                    return None;
+                }
+                let name_start = std::str::from_utf8(line).ok()?.find("Name")?;
                 *self = ZipPart::Separator(name_start);
                 None
             }
@@ -182,15 +185,4 @@ fn only_member(stored: OsString) -> Entry {
         link_to: None,
         details: Details::default(),
     }
-}
-
-/// Whether reading from `output` would not block, be it because that is at its end.
-fn is_ready(output: &ChildStdout) -> bool {
-    let mut poll = libc::pollfd {
-        fd: output.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: `poll` is one valid entry, and the descriptor is open.
-    unsafe { libc::poll(&mut poll, 1, WAIT_MS) > 0 }
 }

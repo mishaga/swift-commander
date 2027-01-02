@@ -1,16 +1,17 @@
 //! Modal that asks for the target name before a copy or a move — or, when
 //! several entries are marked, confirms the whole set at once. A single entry
 //! gets an editable name; a marked set has no name field, every entry keeps
-//! its own name. Rendering lives in `app`; this type owns the state and the
+//! its own name. Whether a name is taken is for `ConflictDialog` to deal with.
+//! Rendering lives in `app`; this type owns the state and the
 //! keyboard behaviour.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use super::text_field::TextField;
 use crate::components::file_name;
 use crate::terminal::Key;
-use crate::utils::fs_util;
+use crate::utils::fs_util::EntryId;
 
 /// What the dialog is confirming. Only the wording (title / confirm button)
 /// differs between the three; `App` decides the actual work from the mode.
@@ -48,6 +49,8 @@ pub struct CopyRequest {
     pub source: PathBuf,
     pub dest: PathBuf,
     pub is_dir: bool,
+    /// The entry at `dest` that the user wants replaced. Otherwise nothing may be there.
+    pub replaces: Option<EntryId>,
 }
 
 /// Which control currently has focus.
@@ -82,6 +85,7 @@ pub enum CopyOutcome {
     Stay,
     /// Close, copy nothing.
     Cancel,
+    /// Go on with these, whose destinations may be taken.
     Confirm(Vec<CopyRequest>),
 }
 
@@ -178,44 +182,29 @@ impl CopyDialog {
 
     fn confirm(&mut self) -> CopyOutcome {
         if self.is_multi() {
-            // Entries keep their own names; refuse if any would land on
-            // something that already exists (nothing is ever overwritten).
-            for item in &self.items {
-                if fs_util::entry_exists(self.dest_dir.join(&item.name)) {
-                    self.error = Some(format!(
-                        "\"{}\" already exists",
-                        fs_util::to_string(&item.name)
-                    ));
-                    return CopyOutcome::Stay;
-                }
-            }
             let requests = self
                 .items
                 .iter()
-                .map(|item| CopyRequest {
-                    source: item.source.clone(),
-                    dest: self.dest_dir.join(&item.name),
-                    is_dir: item.is_dir,
-                })
+                .map(|item| self.request(item, &item.name))
                 .collect();
             return CopyOutcome::Confirm(requests);
         }
         let name = self.field.name();
-        let item = &self.items[0];
-        let problem = match self.mode {
-            CopyMode::Move => file_name::rename_error(&item.source, &name, &self.dest_dir),
-            _ => file_name::validation_error(&name, &self.dest_dir),
-        };
-        if let Some(problem) = problem {
+        if let Some(problem) = file_name::syntax_error(&name) {
             self.error = Some(problem);
             self.focus = CopyFocus::Field;
             return CopyOutcome::Stay;
         }
-        CopyOutcome::Confirm(vec![CopyRequest {
+        CopyOutcome::Confirm(vec![self.request(&self.items[0], &name)])
+    }
+
+    fn request(&self, item: &CopyItem, name: &OsStr) -> CopyRequest {
+        CopyRequest {
             source: item.source.clone(),
-            dest: self.dest_dir.join(&name),
+            dest: self.dest_dir.join(name),
             is_dir: item.is_dir,
-        }])
+            replaces: None,
+        }
     }
 }
 

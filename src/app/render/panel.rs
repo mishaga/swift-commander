@@ -10,13 +10,62 @@ use crate::utils::{byte_size, date_format, style, text};
 
 /// Columns a size gets at most.
 const MAX_SIZE_WIDTH: usize = 12;
+/// What `FileItem::permissions` and `FileItem::indicator` take.
+const PERMISSIONS_WIDTH: usize = 10;
+const INDICATOR_WIDTH: usize = 1;
+
+/// Columns a name should get at least, if it is that long. Others give way to it.
+const MIN_NAME_WIDTH: usize = 20;
 
 /// Which optional columns a panel row shows, and whether sizes are compacted.
 /// Passed to the panel renderer so it needs nothing else from `App`.
 #[derive(Clone, Copy)]
-pub(super) struct Columns {
+pub(in crate::app) struct Columns {
     pub shown: ColumnSettings,
     pub human_sizes: bool,
+}
+
+impl Columns {
+    /// Without the columns a panel `width` columns wide has no room for, the least important
+    /// ones first.
+    pub(in crate::app) fn fitting(self, panel: &Panel, width: usize) -> Columns {
+        let widths = RowWidths::of(panel, width.saturating_sub(2).max(1), self);
+        self.fitted(panel, &widths)
+    }
+
+    fn fitted(mut self, panel: &Panel, widths: &RowWidths) -> Columns {
+        if widths.name(self) >= MIN_NAME_WIDTH {
+            return self;
+        }
+        let names = panel.items.iter().map(|item| item.name.to_string_lossy());
+        let longest = names.map(|name| text::width(&name)).max().unwrap_or(0);
+        let needed = longest.clamp("Name".len(), MIN_NAME_WIDTH);
+        let droppable: [fn(&mut ColumnSettings) -> &mut bool; 6] = [
+            |shown| &mut shown.group,
+            |shown| &mut shown.owner,
+            |shown| &mut shown.created,
+            |shown| &mut shown.permissions,
+            |shown| &mut shown.modified,
+            |shown| &mut shown.size,
+        ];
+        for column in droppable {
+            if widths.name(self) >= needed {
+                break;
+            }
+            *column(&mut self.shown) = false;
+        }
+        self
+    }
+}
+
+/// A panel ready to be put on the screen.
+pub(super) struct RenderedPanel {
+    /// Each exactly as wide as the panel.
+    pub lines: Vec<String>,
+    /// Number of file rows, which the caller uses to keep Page Up / Page Down in sync.
+    pub file_rows: usize,
+    /// Whether the name under the cursor is shown only in part.
+    pub is_name_cut: bool,
 }
 
 /// Widths of the variable columns, measured once per panel per frame.
@@ -29,16 +78,50 @@ struct RowWidths {
     inner: usize,
 }
 
-/// Render one panel into `height` lines, each exactly `width` columns wide.
-/// Returns the lines and the number of file rows shown (which the caller uses to
-/// keep Page Up / Page Down in sync).
+impl RowWidths {
+    /// Column widths adapt to the content (capped so the name still fits); the
+    /// date columns are a fixed width (timestamps and their headers fit).
+    fn of(panel: &Panel, inner: usize, columns: Columns) -> RowWidths {
+        let widest = |text: &dyn Fn(&FileItem) -> usize, min: usize, max: usize| {
+            let widths = panel.items.iter().map(text);
+            widths.max().unwrap_or(min).clamp(min, max)
+        };
+        let size = |item: &FileItem| text::width(&size_text(item, columns.human_sizes));
+        RowWidths {
+            owner: widest(&|item| text::width(&item.owner), 5, 10),
+            group: widest(&|item| text::width(&item.group), 5, 10),
+            size: widest(&size, 4, MAX_SIZE_WIDTH),
+            created: "Created".len().max(date_format::WIDTH),
+            modified: "Modified".len().max(date_format::WIDTH),
+            inner,
+        }
+    }
+
+    /// Columns left for the name next to `columns`. Each has a space after it.
+    fn name(&self, columns: Columns) -> usize {
+        let shown = columns.shown;
+        let others = [
+            (shown.permissions, PERMISSIONS_WIDTH),
+            (shown.owner, self.owner),
+            (shown.group, self.group),
+            (shown.size, self.size),
+            (shown.created, self.created),
+            (shown.modified, self.modified),
+        ];
+        let used = others.iter().filter(|(is_shown, _)| *is_shown);
+        let used: usize = used.map(|(_, width)| width + 1).sum();
+        self.inner.saturating_sub(INDICATOR_WIDTH + 1 + used)
+    }
+}
+
+/// Render one panel, `width` columns wide and `height` lines high.
 pub(super) fn render_panel(
     panel: &mut Panel,
     width: usize,
     height: usize,
     active: bool,
     columns: Columns,
-) -> (Vec<String>, usize) {
+) -> RenderedPanel {
     let inner_width = width.saturating_sub(2).max(1);
     let inner_height = height.saturating_sub(2).max(1);
     let file_rows = inner_height.saturating_sub(1).max(1); // one row is the column header
@@ -51,36 +134,11 @@ pub(super) fn render_panel(
         file_rows,
     );
 
-    let size_text = |bytes| size_text(bytes, columns.human_sizes);
-
-    // Column widths adapt to the content (capped so the name still fits); the
-    // date columns are a fixed width (timestamps and their headers fit).
-    let widths = RowWidths {
-        owner: panel
-            .items
-            .iter()
-            .map(|i| text::width(&i.owner))
-            .max()
-            .unwrap_or(5)
-            .clamp(5, 10),
-        group: panel
-            .items
-            .iter()
-            .map(|i| text::width(&i.group))
-            .max()
-            .unwrap_or(5)
-            .clamp(5, 10),
-        size: panel
-            .items
-            .iter()
-            .map(|i| text::width(&size_text(i.size)))
-            .max()
-            .unwrap_or(4)
-            .clamp(4, MAX_SIZE_WIDTH),
-        created: "Created".len().max(date_format::WIDTH),
-        modified: "Modified".len().max(date_format::WIDTH),
-        inner: inner_width,
-    };
+    let widths = RowWidths::of(panel, inner_width, columns);
+    let columns = columns.fitted(panel, &widths);
+    let name_width = widths.name(columns);
+    let selected = panel.selected_item();
+    let is_name_cut = selected.is_some_and(|item| text::width(&item.display_name()) > name_width);
 
     let mut lines: Vec<String> = Vec::with_capacity(height);
 
@@ -120,7 +178,7 @@ pub(super) fn render_panel(
                     &item.permissions(),
                     &item.owner,
                     &item.group,
-                    &size_text(item.size),
+                    &size_text(item, columns.human_sizes),
                     &date_format::compact(item.created),
                     &modified,
                     &item.display_name(),
@@ -158,10 +216,70 @@ pub(super) fn render_panel(
 
     // Bottom border.
     lines.push(style_border(
-        &format!("└{}┘", "─".repeat(inner_width)),
+        &border_bottom(&marked_labels(panel), panel.free_space, inner_width),
         active,
     ));
-    (lines, file_rows)
+    RenderedPanel {
+        lines,
+        file_rows,
+        is_name_cut,
+    }
+}
+
+/// What is marked and how much that is, in words, the longest form first. None if nothing is.
+fn marked_labels(panel: &Panel) -> Vec<String> {
+    if panel.marked.is_empty() {
+        return Vec::new();
+    }
+    let marked = panel.items.iter();
+    let marked = marked.filter(|item| panel.marked.contains(&item.name));
+    let (mut size, mut known, mut unknown) = (0, 0, 0);
+    for item in marked {
+        match item.size {
+            // Its length is not that of a file, and F3 does not count it either.
+            _ if item.is_symlink => known += 1,
+            Some(bytes) => {
+                size += bytes;
+                known += 1;
+            }
+            None => unknown += 1,
+        }
+    }
+    let count = format!("{} selected", panel.marked.len());
+    let size = byte_size::human(size);
+    match (known, unknown) {
+        (_, 0) => vec![format!("{count}: {size}"), count],
+        (0, _) => vec![count],
+        // Only directories F3 has not counted: the one file of unknown size is alone in
+        // its archive.
+        (_, 1) => vec![format!("{count}: {size} + 1 dir"), count],
+        (_, _) => vec![format!("{count}: {size} + {unknown} dirs"), count],
+    }
+}
+
+/// The bottom border with the first of `labels` that fits, and the free space if there is
+/// room left for it. Neither is ever cut: a number would look like a smaller one.
+fn border_bottom(labels: &[String], free_space: Option<u64>, inner_width: usize) -> String {
+    let mut room = inner_width;
+    let mut fitted = |text: &str| {
+        let label = format!("─ {text} ");
+        let width = text::width(&label);
+        // At least one cell of the line stays behind it.
+        (width < room).then(|| {
+            room -= width;
+            label
+        })
+    };
+    let left = labels.iter().find_map(|label| fitted(label));
+    let right = free_space.and_then(|bytes| fitted(&format!("{} free", byte_size::human(bytes))));
+    let (left, right) = (left.unwrap_or_default(), right.unwrap_or_default());
+    // The line after the free space is a single cell, the rest goes before it.
+    let end = usize::from(!right.is_empty());
+    format!(
+        "└{left}{}{right}{}┘",
+        "─".repeat(room - end),
+        "─".repeat(end)
+    )
 }
 
 fn border_top(path: &str, inner_width: usize) -> String {
@@ -284,10 +402,10 @@ fn compose_row(
 
 /// The size column shows raw bytes, or compact human-readable values when the Ctrl+H
 /// toggle is on. A number too long for the column is compact in any case: cut, it
-/// would look like a smaller one.
-fn size_text(bytes: Option<u64>, human: bool) -> String {
-    let Some(bytes) = bytes else {
-        return "?".to_string();
+/// would look like a smaller one. A directory has no size until F3 counts it.
+fn size_text(item: &FileItem, human: bool) -> String {
+    let Some(bytes) = item.size else {
+        return if item.is_dir { "-" } else { "?" }.to_string();
     };
     let exact = bytes.to_string();
     if human || exact.len() > MAX_SIZE_WIDTH {

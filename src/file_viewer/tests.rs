@@ -444,3 +444,31 @@ fn hit_behind_wide_characters_is_scrolled_into_view() {
     let hit: String = row.text.chars().skip(start).take(length).collect();
     assert_eq!(hit, "hit");
 }
+
+#[test]
+fn letters_made_of_two_characters_are_found() {
+    let found = |v: &FileViewer| v.match_hit.map(|hit| (hit.line, hit.start, hit.length));
+    let mut v = viewer("и\nчаи\u{306}ник\nчайник", false);
+    v.start_search();
+    assert!(v.find("Ай", VIEWPORT, COLS));
+    assert_eq!(found(&v), Some((1, 1, 3))); // the mark is highlighted too
+    assert!(v.find_another("аи\u{306}", true, VIEWPORT, COLS));
+    assert_eq!(found(&v), Some((2, 1, 2)));
+
+    // The letter is not one that starts with the other, whatever it is typed with.
+    v.scroll_to_top();
+    v.start_search();
+    assert!(v.find("и", VIEWPORT, COLS));
+    assert_eq!(found(&v), Some((0, 0, 1)));
+    assert!(v.find("и\u{306}", VIEWPORT, COLS));
+    assert_eq!(found(&v), Some((1, 2, 2)));
+
+    // The mark is on the other side of a cut.
+    let filler = "x".repeat(MAX_LINE - 2);
+    let mut v = viewer(&format!("{filler}и\u{306}и"), false);
+    v.start_search();
+    assert!(v.find("й", VIEWPORT, COLS));
+    assert_eq!(found(&v), Some((0, MAX_LINE - 2, 2)));
+    assert!(v.find_another("и", true, VIEWPORT, COLS));
+    assert_eq!(found(&v), Some((1, 1, 1)));
+}

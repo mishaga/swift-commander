@@ -96,6 +96,11 @@ fn escape_sequences() {
         ("\x1b[1;3D", Key::Left),
         ("\x1b[Z", Key::ShiftTab),
         ("\x1b[3~", Key::Delete),
+        // the Linux console
+        ("\x1b[[A", Key::Function(1)),
+        ("\x1b[[E", Key::Function(5)),
+        ("\x1b[[F", Key::Unknown),
+        ("\x1b[[", Key::Unknown),
         // kitty / CSI-u
         ("\x1b[27u", Key::Escape),
         ("\x1b[115;5u", Key::Ctrl('s')),
@@ -120,7 +125,17 @@ fn escape_sequences() {
         ("\x1b[127;4u", Key::Unknown),    // Shift+Alt
         ("\x1b[97;2u", Key::Unknown),     // the letter without its Shift
         ("\x1b[u", Key::Unknown),
-        ("\x1b[57414u", Key::Enter),   // on the keypad
+        ("\x1b[57414u", Key::Enter), // on the keypad
+        ("\x1b[57417u", Key::Left),
+        ("\x1b[57418;5u", Key::CtrlRight),
+        ("\x1b[57419;2u", Key::ShiftUp),
+        ("\x1b[57420;65u", Key::Down), // Caps Lock
+        ("\x1b[57421u", Key::PageUp),
+        ("\x1b[57422u", Key::PageDown),
+        ("\x1b[57423u", Key::Home),
+        ("\x1b[57424u", Key::End),
+        ("\x1b[57425u", Key::Insert),
+        ("\x1b[57426u", Key::Delete),
         ("\x1b[57430u", Key::Unknown), // a media key
         // … with Caps Lock (64) and Num Lock (128) on
         ("\x1b[27;129u", Key::Escape),
@@ -159,6 +174,8 @@ fn tilde_sequences() {
         (4, Key::End),
         (5, Key::PageUp),
         (6, Key::PageDown),
+        (7, Key::Home),
+        (8, Key::End),
         (11, Key::Function(1)),
         (12, Key::Function(2)),
         (13, Key::Function(3)),
@@ -175,6 +192,22 @@ fn tilde_sequences() {
     ] {
         assert_eq!(map_csi_tilde(&number.to_string()), key, "{number}");
     }
+}
+
+#[test]
+fn shift_matters_with_f8_only() {
+    for (params, key) in [
+        ("19;2", Key::ShiftF8),
+        ("19;66", Key::ShiftF8), // with Caps Lock
+        ("19;1", Key::Function(8)),
+        ("19;65", Key::Function(8)),
+        ("19;5", Key::Function(8)), // Ctrl
+        ("18;2", Key::Function(7)),
+    ] {
+        assert_eq!(map_csi_tilde(params), key, "{params}");
+    }
+    let from_terminal_app = map_csi_tilde("29");
+    assert_eq!(from_terminal_app == Key::ShiftF8, cfg!(target_os = "macos"));
 }
 
 #[test]
@@ -305,4 +338,19 @@ fn paste_arriving_in_pieces_is_waited_for() {
     assert_eq!(term.read_key(), Key::Paste);
     assert_eq!(term.take_paste(), "ab");
     drop(pasting.join().unwrap());
+}
+
+#[test]
+fn frame_is_taken_apart_by_rows() {
+    let frame = format!(
+        "{}\x1b[7mone\x1b[0m{}two{}над{}",
+        move_cursor(1, 1),
+        move_cursor(12, 1),
+        move_cursor(1, 2),
+        move_cursor(3, 1),
+    );
+    let rows = rows_of(&frame);
+    assert_eq!(rows[&1], "\x1b[1;1H\x1b[7mone\x1b[0m\x1b[1;2Hнад");
+    assert_eq!(rows[&12], "\x1b[12;1Htwo");
+    assert_eq!(rows.keys().copied().collect::<Vec<_>>(), [1, 3, 12]);
 }

@@ -45,6 +45,7 @@ fn checkboxes_flip_and_save_hands_them_over() {
         SettingsFocus::ShowHidden,
         SettingsFocus::HumanSizes,
         SettingsFocus::WrapLines,
+        SettingsFocus::UseTrash,
         SettingsFocus::Column(0),
         SettingsFocus::Column(5),
     ] {
@@ -58,6 +59,7 @@ fn checkboxes_flip_and_save_hands_them_over() {
     let columns = saved.panels.columns;
     assert!(!columns.permissions && columns.owner && columns.modified);
     assert!(!saved.panels.show_hidden && !saved.panels.human_sizes && saved.viewer.wrap_lines);
+    assert!(saved.deletion.use_trash);
 }
 
 #[test]
@@ -77,14 +79,20 @@ fn focus_moves_by_rows_and_between_the_buttons() {
         (Key::Down, Column(4)),
         (Key::Down, Column(5)),
         (Key::Down, WrapLines),
+        #[cfg(target_os = "macos")]
+        (Key::Down, UseTrash),
         (Key::Down, Save),
         (Key::Down, Save),
         (Key::Left, Cancel),
         (Key::Down, Cancel),
         (Key::Right, Save),
+        #[cfg(target_os = "macos")]
+        (Key::Up, UseTrash),
         (Key::Up, WrapLines),
         (Key::Up, Column(5)),
         (Key::Down, WrapLines),
+        #[cfg(target_os = "macos")]
+        (Key::Tab, UseTrash),
         (Key::Tab, Cancel),
         (Key::Tab, Save),
         (Key::Tab, SortBy),
@@ -116,6 +124,8 @@ fn shift_tab_cycles_backwards() {
     for expected in [
         SettingsFocus::Save,
         SettingsFocus::Cancel,
+        #[cfg(target_os = "macos")]
+        SettingsFocus::UseTrash,
         SettingsFocus::WrapLines,
     ] {
         assert!(matches!(d.handle(Key::ShiftTab), SettingsOutcome::Stay));

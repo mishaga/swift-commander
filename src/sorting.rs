@@ -66,13 +66,19 @@ impl Sorting {
     }
 
     /// Order `items`: ".." first, then directories, then files. Entries the key
-    /// does not tell apart go by name. A link to a directory counts as one.
+    /// does not tell apart go by name. A link to a directory counts as one. By size,
+    /// those of unknown size come last in either direction.
     pub fn sort(self, items: &mut [FileItem]) {
+        // That of a link to a directory says nothing about what is in it.
+        let size = |item: &FileItem| item.size.filter(|_| !item.link_to_dir);
         items.sort_by_cached_key(|item| Place {
             sorting: self,
-            group: (item.name != "..", !item.leads_to_dir()),
-            // The size of a directory says nothing about what is in it.
-            size: item.size.filter(|_| !item.leads_to_dir()),
+            group: (
+                item.name != "..",
+                !item.leads_to_dir(),
+                self.key == SortKey::Size && size(item).is_none(),
+            ),
+            size: size(item),
             time: match self.key {
                 SortKey::Created => item.created,
                 _ => item.modified,
@@ -128,7 +134,7 @@ fn leading_digits(text: &str) -> &str {
 #[derive(PartialEq, Eq)]
 struct Place {
     sorting: Sorting,
-    group: (bool, bool),
+    group: (bool, bool, bool),
     size: Option<u64>,
     time: Option<std::time::SystemTime>,
     extension: String,

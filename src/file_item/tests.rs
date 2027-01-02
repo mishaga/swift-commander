@@ -124,3 +124,27 @@ fn raw_timestamps_before_1970_are_supported() {
         Some(UNIX_EPOCH - Duration::from_millis(1500))
     );
 }
+
+#[test]
+fn special_bits_and_files_are_shown() {
+    for (perm, shown) in [
+        (0o1777, "-rwxrwxrwt"),
+        (0o4755, "-rwsr-xr-x"),
+        (0o2755, "-rwxr-sr-x"),
+        (0o7644, "-rwSr-Sr-T"),
+    ] {
+        assert_eq!(item("x", perm).permissions(), shown);
+    }
+    let dir = TempDir::new();
+    let path = std::ffi::CString::new(dir.join("x.tar")).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o700) }, 0);
+    let _socket = std::os::unix::net::UnixListener::bind(dir.join("s")).unwrap();
+    let items = FileItem::list(dir.path());
+    let get = |name: &str| items.iter().find(|i| i.name == name).unwrap();
+    let pipe = get("x.tar");
+    assert_eq!((pipe.indicator(), &pipe.permissions()[..1]), ("|", "p"));
+    assert!(!pipe.is_archive() && !pipe.is_executable());
+    assert_eq!(get("s").indicator(), "=");
+    let null = FileItem::make("null".into(), Path::new("/dev/null"));
+    assert_eq!((null.indicator(), &null.permissions()[..1]), ("-", "c"));
+}

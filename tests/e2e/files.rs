@@ -4,11 +4,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use crate::grid::{GREEN, RED};
 use crate::keys::*;
-use crate::world::World;
-
-fn is_root() -> bool {
-    unsafe { libc::geteuid() == 0 }
-}
+use crate::world::{World, is_root};
 
 fn mode(world: &World, name: &str) -> u32 {
     let meta = std::fs::metadata(world.dir.join(name)).unwrap();
@@ -139,7 +135,7 @@ fn links_are_created_in_the_other_panel() {
     assert!(target.is_absolute() && target.ends_with("left/a"));
 
     sc.press_all(&[&link, "2", TAB, RIGHT]);
-    assert!(sc.screen.shown.style_of("(•) Hard link").reverse);
+    assert!(sc.screen.shown.style_of("[x] Hard link").reverse);
     sc.press_all(&[TAB, RIGHT, ENTER]);
     sc.expect_status("Linked a2", GREEN);
     let inode = |name: &str| std::fs::metadata(world.dir.join(name)).unwrap().ino();

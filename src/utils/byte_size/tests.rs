@@ -27,3 +27,13 @@ fn compact_drops_the_decimal_from_ten_up() {
     assert_eq!(compact(10 << 20), "10M");
     assert_eq!(compact(u64::MAX), "16384P");
 }
+
+#[test]
+fn unit_is_chosen_after_rounding() {
+    assert_eq!(compact((1 << 20) - 1), "1.0M");
+    assert_eq!(compact(1023 * 1024), "1023K");
+    assert_eq!(compact(10 * 1024 - 1), "10K");
+    assert_eq!(compact(99 * 1024 / 10), "9.9K");
+    assert_eq!(human((1 << 20) - 1), "1.0 MB");
+    assert_eq!(human(1023 * 1024), "1023.0 KB");
+}

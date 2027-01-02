@@ -26,7 +26,7 @@ fn saved_settings_apply_now_and_next_time() {
     sc.expect("Default editor: nano");
     sc.press_all(&[DOWN, " ", DOWN, " ", DOWN, " "]); // the last is a column
     sc.press_all(&[DOWN; 6]);
-    sc.press_all(&[" ", DOWN, ENTER]);
+    sc.press_all(&[" ", DOWN, DOWN, ENTER]); // the Trash is between them on macOS
     sc.expect_status("Settings saved", GREEN);
     sc.expect_gone(".hidden");
     sc.expect("4096");
@@ -52,7 +52,7 @@ fn cancel_discards_the_edits() {
     let world = World::new(&[".hidden"]);
     let mut sc = world.start();
     sc.press_all(&[F9, DOWN, DOWN, " ", UP, UP]);
-    sc.press_all(&[TAB; 11]);
+    sc.press_all(&[SHIFT_TAB, SHIFT_TAB]);
     sc.press(ENTER); // [ Cancel ]
     sc.expect_gone("Default editor");
     sc.expect(".hidden");
@@ -65,7 +65,7 @@ fn failed_save_keeps_the_dialog_open() {
     let mut sc = world.start();
     world.dir.dir(FILE); // a directory where the file should go
     sc.press(F9);
-    sc.press_all(&[DOWN; 11]);
+    sc.press(SHIFT_TAB);
     sc.press(ENTER);
     sc.expect("! Save failed: Is a directory");
     sc.press(ESC);
@@ -74,7 +74,7 @@ fn failed_save_keeps_the_dialog_open() {
     let mut sc = world.start();
     world.dir.file("config/swift-commander", ""); // a file where the directory should go
     sc.press(F9);
-    sc.press_all(&[DOWN; 11]);
+    sc.press(SHIFT_TAB);
     sc.press(ENTER);
     sc.expect("! Save failed: ");
 }

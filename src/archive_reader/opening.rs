@@ -8,9 +8,10 @@ use super::listing::{Listing, Progress};
 use super::zip_directory::ZipDirectory;
 use super::{
     ArchiveReader, Backend, CP866_BACKENDS, Child, Entry, Kind, is_libarchive, is_metadata,
-    zip_names,
+    stamp_of, zip_names,
 };
 use crate::dialogs::job::Pace;
+use crate::utils::removal::Stamp;
 use crate::utils::{fs_util, paths};
 
 /// Why an archive could not be opened.
@@ -33,6 +34,8 @@ pub enum Opened {
 pub struct Opening {
     path: PathBuf,
     kind: Kind,
+    /// Taken before anything is read, so that a change meanwhile is noticed later.
+    stamp: Option<Stamp>,
     zip_directory: Option<ZipDirectory>,
     /// The tools still to be tried, best first. `None` until the first step.
     candidates: Option<VecDeque<Backend>>,
@@ -57,6 +60,7 @@ impl Opening {
         Some(Opening {
             path: path.to_path_buf(),
             kind: Kind::of(&paths::last_component(path))?,
+            stamp: stamp_of(path),
             zip_directory: None,
             candidates: None,
             attempt: None,
@@ -150,7 +154,8 @@ impl Opening {
             self.reject();
             return Opened::NotYet(Pace::Busy);
         }
-        let reader = attempt.builder.finish();
+        let mut reader = attempt.builder.finish();
+        reader.stamp = self.stamp;
         if attempt.is_garbled {
             // bsdtar reads the names right; without it a garbled listing is still
             // better than none.
@@ -195,6 +200,7 @@ impl Builder {
         Builder {
             reader: ArchiveReader {
                 path: path.to_path_buf(),
+                stamp: None,
                 backend,
                 libarchive: false,
                 children: HashMap::new(),

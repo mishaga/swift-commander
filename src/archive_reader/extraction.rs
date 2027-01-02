@@ -29,6 +29,9 @@ pub struct Extraction {
     expected: Vec<(PathBuf, Option<u64>)>,
     complete: usize,
     complete_bytes: u64,
+
+    /// Files written over by others because the disk ignores case, in words.
+    pub loss: Option<String>,
 }
 
 impl Extraction {
@@ -60,6 +63,9 @@ impl Extraction {
         let mut extraction = Extraction::new(reader, scratch, "extract", places, expected);
         let started = extraction.extract(reader, entries, &root);
         started.ok_or_else(|| extraction.failure(b""))?;
+        if fs_util::is_found_in_capitals(&root) {
+            extraction.loss = reader.clashes(entries).map(loss);
+        }
         Ok(extraction)
     }
 
@@ -97,6 +103,7 @@ impl Extraction {
             expected,
             complete: 0,
             complete_bytes: 0,
+            loss: None,
         }
     }
 
@@ -137,9 +144,7 @@ impl Extraction {
     }
 
     fn spawn(&mut self, mut command: Command) -> Option<()> {
-        // Into a file: nobody reads a pipe while the tool is running, and it
-        // would wait forever once that is full.
-        command.stderr(File::create(self.complaint_file()).ok()?);
+        command.stderr(Stdio::piped()); // `Tool` reads it
         self.tool = Some(Tool::start(&mut command)?);
         Some(())
     }
@@ -155,12 +160,11 @@ impl Extraction {
             Some(Err(_)) => false,
             None => true, // there was nothing to do for a tool
         };
-        self.tool = None;
+        let tool = self.tool.take();
         Some(if succeeded && self.missing().is_none() {
             Ok(self.entries.iter().map(|(_, file)| file.clone()).collect())
         } else {
-            let complaint = fs::read(self.complaint_file()).unwrap_or_default();
-            Err(self.failure(&complaint))
+            Err(self.failure(tool.as_ref().map_or(b"", Tool::complaint)))
         })
     }
 
@@ -214,10 +218,17 @@ impl Extraction {
             file.map_or_else(Default::default, |(file, _)| paths::last_component(file)),
         )
     }
+}
 
-    fn complaint_file(&self) -> PathBuf {
-        self.scratch.join("complaint")
-    }
+/// What `ArchiveReader::clashes` means for the user.
+fn loss((one, other, count): (&Path, &Path, usize)) -> String {
+    let name = |path| fs_util::to_string(paths::last_component(path));
+    let (one, other) = (name(one), name(other));
+    let others = match count {
+        1 => String::new(),
+        _ => format!(" (and {} more)", count - 1),
+    };
+    format!("{one} was lost to {other}, the disk ignores case{others}")
 }
 
 impl Drop for Extraction {

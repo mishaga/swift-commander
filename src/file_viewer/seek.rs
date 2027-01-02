@@ -3,7 +3,7 @@
 
 use super::FileViewer;
 use crate::dialogs::job::{Job, Pace, Progress};
-use crate::utils::{fs_util, paths};
+use crate::utils::{fs_util, paths, search_text};
 
 /// Characters looked through in one step.
 const STEP_COST: usize = 64 * 1024;
@@ -48,11 +48,12 @@ impl FileViewer {
         });
     }
 
-    /// Begin to scroll to the first occurrence of `query` (case-insensitive) from where
+    /// Begin to scroll to the first occurrence of `query` (see `search_text`) from where
     /// the search began to the end of the file. Meant to be called as the query is typed:
     /// a longer one is looked for from the hit of the shorter one. The position stays
     /// unchanged when there is none; an empty query always "matches".
     pub fn seek_match(&mut self, query: &str) {
+        let query = &search_text::folded(query);
         self.exhausted = None;
         if query.is_empty() {
             self.match_hit = None;
@@ -74,12 +75,13 @@ impl FileViewer {
     /// still be one before that place. The position stays unchanged when there is none up
     /// to that end of the file.
     pub fn seek_another_match(&mut self, query: &str, forward: bool) {
+        let query = &search_text::folded(query);
         let target = if forward {
             Target::NextMatch
         } else {
             Target::PreviousMatch
         };
-        let hit = self.match_hit.filter(|_| self.hit_query == query);
+        let hit = self.match_hit.filter(|_| self.hit_query == *query);
         let is_hopeless = query.is_empty()
             || self.exhausted == Some(forward)
             || (forward && hit.is_none() && self.is_missing(query));
@@ -160,7 +162,7 @@ impl FileViewer {
         };
         let (length, start) = (line.length, line.start);
         let found = self.occurrences_in(seek.line, &seek.query);
-        if let Some(at) = found.into_iter().find(|&at| at >= seek.edge) {
+        if let Some(at) = found.into_iter().find(|&(at, _)| at >= seek.edge) {
             self.hit(seek, at);
         }
         seek.done = start.saturating_sub(seek.start);
@@ -177,7 +179,7 @@ impl FileViewer {
             None => (0, seek.start),
         };
         let found = self.occurrences_in(seek.line, &seek.query);
-        if let Some(at) = found.into_iter().rfind(|&at| at < seek.edge) {
+        if let Some(at) = found.into_iter().rfind(|&(at, _)| at < seek.edge) {
             self.hit(seek, at);
         } else if seek.line == 0 {
             self.miss(seek);
@@ -189,14 +191,14 @@ impl FileViewer {
         length + LINE_COST
     }
 
-    fn hit(&mut self, seek: &mut Seek, at: usize) {
+    fn hit(&mut self, seek: &mut Seek, (at, length): (usize, usize)) {
         let place = (seek.line, at);
         if seek.target != Target::FirstMatch {
             self.origin = place;
             self.missing = None; // it was so for another origin
             self.exhausted = None;
         }
-        self.show_hit(&seek.query, place);
+        self.show_hit(&seek.query, place, length);
         seek.finish(true);
     }
 

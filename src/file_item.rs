@@ -19,8 +19,11 @@ pub struct FileItem {
     pub name: OsString,
     pub is_dir: bool,
     pub is_symlink: bool,
+    /// For a pipe, a socket or a device, its letter in `permissions`.
+    pub special: Option<char>,
     pub perm: u32,
-    /// `None` if it is not known without unpacking a compressed file.
+    /// `None` if it is not known: for a directory until it is counted (F3), and for a
+    /// compressed file until it is unpacked.
     pub size: Option<u64>,
     pub owner: String,
     pub group: String,
@@ -46,6 +49,7 @@ impl FileItem {
             name: name.into(),
             is_dir: false,
             is_symlink: false,
+            special: None,
             perm: 0o644,
             size: None,
             owner: String::new(),
@@ -64,8 +68,9 @@ impl FileItem {
         fs_util::to_string(&self.name)
     }
 
-    /// Single-character indicator distinguishing the three kinds of entry:
-    /// `/` directory, `@` symbolic link, ` ` (blank) regular file.
+    /// Single-character indicator distinguishing the kinds of entry: `/` directory,
+    /// `@` symbolic link, `|` pipe, `=` socket, `-` character and `+` block device,
+    /// ` ` (blank) regular file.
     pub fn indicator(&self) -> &'static str {
         if self.is_symlink {
             return "@";
@@ -73,7 +78,13 @@ impl FileItem {
         if self.is_dir {
             return "/";
         }
-        " "
+        match self.special {
+            Some('p') => "|",
+            Some('s') => "=",
+            Some('c') => "-",
+            Some('b') => "+",
+            _ => " ",
+        }
     }
 
     /// A directory, or a symlink to one.
@@ -81,37 +92,48 @@ impl FileItem {
         self.is_dir || self.link_to_dir
     }
 
-    /// A regular file with any execute bit set (directories and symlinks
-    /// excluded).
+    fn is_regular(&self) -> bool {
+        !self.is_dir && !self.is_symlink && self.special.is_none()
+    }
+
+    /// A regular file with any execute bit set.
     pub fn is_executable(&self) -> bool {
-        !self.is_dir && !self.is_symlink && (self.perm & 0o111) != 0
+        self.is_regular() && (self.perm & 0o111) != 0
     }
 
     /// A file whose name says it is an archive Enter can open.
     pub fn is_archive(&self) -> bool {
-        !self.is_dir && !self.is_symlink && ArchiveReader::is_archive_name(&self.name)
+        self.is_regular() && ArchiveReader::is_archive_name(&self.name)
     }
 
-    /// Unix-style 10-character permission string, e.g. `drwxr-xr-x`.
+    /// Unix-style 10-character permission string, e.g. `drwxr-xr-x`. As in `ls`, set-uid,
+    /// set-gid and sticky take the place of an execute bit, as a capital letter if that
+    /// is not set.
     pub fn permissions(&self) -> String {
         let type_char = if self.is_symlink {
             'l'
         } else if self.is_dir {
             'd'
         } else {
-            '-'
+            self.special.unwrap_or('-')
         };
         const FLAGS: [u32; 9] = [
             0o400, 0o200, 0o100, 0o040, 0o020, 0o010, 0o004, 0o002, 0o001,
         ];
         const LETTERS: [char; 9] = ['r', 'w', 'x', 'r', 'w', 'x', 'r', 'w', 'x'];
+        // Each belongs to the last letter of a group of three.
+        const EXTRA: [(u32, char, char); 3] =
+            [(0o4000, 's', 'S'), (0o2000, 's', 'S'), (0o1000, 't', 'T')];
         let mut s = String::with_capacity(10);
         s.push(type_char);
         for i in 0..9 {
-            s.push(if self.perm & FLAGS[i] != 0 {
-                LETTERS[i]
-            } else {
-                '-'
+            let is_set = self.perm & FLAGS[i] != 0;
+            let (flag, with_execute, alone) = EXTRA[i / 3];
+            s.push(match (i % 3 == 2 && self.perm & flag != 0, is_set) {
+                (true, true) => with_execute,
+                (true, false) => alone,
+                (false, true) => LETTERS[i],
+                (false, false) => '-',
             });
         }
         s
@@ -151,7 +173,8 @@ impl FileItem {
             .unwrap_or(false);
         let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
         let perm = meta.as_ref().map(|m| m.mode() & 0o7777).unwrap_or(0);
-        let size = meta.as_ref().map_or(0, |m| m.len());
+        // The length of a directory itself says nothing about what is in it.
+        let size = (!is_dir).then(|| meta.as_ref().map_or(0, |m| m.len()));
         let owner = meta
             .as_ref()
             .map(|m| {
@@ -182,8 +205,9 @@ impl FileItem {
             name,
             is_dir,
             is_symlink: is_link,
+            special: meta.as_ref().and_then(|m| special_letter(m.mode())),
             perm,
-            size: Some(size),
+            size,
             owner,
             group,
             created,
@@ -193,6 +217,17 @@ impl FileItem {
             link_broken,
             link_to_dir,
         }
+    }
+}
+
+/// The letter `ls` has for what is neither a file, a directory nor a link.
+pub fn special_letter(mode: u32) -> Option<char> {
+    match mode & 0o170000 {
+        0o010000 => Some('p'),
+        0o020000 => Some('c'),
+        0o060000 => Some('b'),
+        0o140000 => Some('s'),
+        _ => None,
     }
 }
 

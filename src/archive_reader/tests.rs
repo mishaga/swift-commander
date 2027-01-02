@@ -32,6 +32,7 @@ fn extract(
         source: inner.into(),
         dest: dest.into(),
         is_dir,
+        replaces: None,
     };
     let mut job = ExtractJob::new(Rc::clone(reader), vec![request]);
     finish(&mut job);
@@ -45,6 +46,7 @@ fn extract_together(reader: &Rc<ArchiveReader>, inner: &[&str], dest: &str) -> O
         source: inner.into(),
         dest: Path::new(dest).join(paths::last_component(inner)),
         is_dir: top.iter().any(|item| item.name == *inner && item.is_dir),
+        replaces: None,
     };
     let mut job = ExtractJob::new(Rc::clone(reader), inner.iter().map(request).collect());
     finish(&mut job);
@@ -189,6 +191,30 @@ fn tar_with_spaces_in_the_names_of_the_owner_and_the_group() {
     let input = sample(&dir);
     tool(&input, "tar", &[owner[0], owner[1], "-cf", "../x.tar", "."]);
     check_sample(&dir, &dir.join("x.tar"));
+}
+
+#[test]
+fn directories_are_counted_from_the_listing() {
+    let dir = TempDir::new();
+    dir.file("in/sub/a", "12345");
+    dir.file("in/sub/deep/b", "123");
+    dir.dir("in/empty");
+    dir.dir("in/other");
+    fs::hard_link(dir.join("in/sub/a"), dir.join("in/other/hard")).unwrap();
+    tool(
+        &dir.join("in"),
+        "tar",
+        &["-cf", "../x.tar", "sub", "empty", "other"],
+    );
+    let reader = open(&dir.join("x.tar"));
+    let tally = reader.count(Path::new(""), &reader.list("")[1..]);
+    for (name, size) in [("sub", 8), ("empty", 0), ("other", 5)] {
+        assert_eq!(tally.sizes.get(OsStr::new(name)), Some(&size), "{name}");
+    }
+    assert_eq!((tally.total, tally.files), (8, 2));
+    let tally = reader.count(Path::new("sub"), &reader.list("sub")[1..]);
+    assert_eq!(tally.sizes.len(), 1);
+    assert_eq!(tally.sizes.get(OsStr::new("deep")), Some(&3));
 }
 
 #[test]
@@ -783,5 +809,31 @@ fn hard_links_are_extracted_together_with_their_target() {
         }
         let left = fs_util::children(Path::new(&out.path())).unwrap();
         assert_eq!(left.len(), together.len(), "{left:?}");
+    }
+}
+
+#[test]
+fn archive_may_be_called_like_the_header_of_its_listing() {
+    let dir = TempDir::new();
+    dir.file("a", "");
+    tool(
+        &dir.path(),
+        "zip",
+        &["-q", "Length Date Time Name.zip", "a"],
+    );
+    let reader = open(&dir.join("Length Date Time Name.zip"));
+    assert_eq!(names(&reader, ""), ["..", "a"]);
+}
+
+#[test]
+fn reason_is_taken_from_the_complaint() {
+    let why = |complaint: &str| super::failure("extract", "a", complaint.as_bytes());
+    assert_eq!(why("tar: Error is not recoverable"), "could not extract a");
+    for complaint in [
+        "tar: a: Cannot write: No space left on device",
+        "a:  write error (disk full?).  Continue? (y/n/^C)",
+    ] {
+        let expected = "could not extract a: No space left on device";
+        assert_eq!(why(complaint), expected);
     }
 }

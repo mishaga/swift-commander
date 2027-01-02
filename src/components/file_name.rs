@@ -31,7 +31,8 @@ pub fn rename_error(
     validation_error(name, directory)
 }
 
-fn syntax_error(name: &OsStr) -> Option<String> {
+/// The same regardless of what there is already.
+pub fn syntax_error(name: &OsStr) -> Option<String> {
     if name.is_empty() {
         return Some("Name cannot be empty".to_string());
     }

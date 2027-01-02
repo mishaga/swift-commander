@@ -67,13 +67,16 @@ The binaries are ad-hoc signed, not notarized with an Apple Developer ID.
 ## Features
 
 - Two side-by-side panels listing files with columns you can show or hide:
-  - **indicator** — `/` directory, `@` symbolic link, ` ` (blank) regular file
-  - **permissions** — Unix style, e.g. `drwxr-xr-x`
+  - **indicator** — `/` directory, `@` symbolic link, `|` pipe, `=` socket, `-` character
+    device, `+` block device, ` ` (blank) regular file
+  - **permissions** — Unix style, e.g. `drwxr-xr-x`, with `s` and `t` for the set-uid,
+    set-gid and sticky bits
   - **owner** / **group** — the file owner's and group's account names
-  - **size** — in bytes (or human-readable)
+  - **size** — in bytes (or human-readable); `-` for a directory until `F3` counts it
   - **created** / **modified** — timestamps (hidden by default); where Linux does not
     know when a file was created, the time of its last change is shown
-  - **filename**
+  - **filename** — in a narrow terminal the other columns give way to it, group and owner
+    first; a name that still does not fit is shown in the status bar
 - A `..` entry for stepping up one directory (the current `.` is hidden).
 - Archives browse like directories: press `Enter` on a `.zip` (or `.jar`, `.war`,
   `.ear`), on the tar family (`.tar`, `.tar.gz` / `.tgz`, `.tar.bz2` / `.tbz2`,
@@ -82,7 +85,8 @@ The binaries are ad-hoc signed, not notarized with an Apple Developer ID.
   (`.gz`, `.bz2`, `.xz`, `.zst`, `.lz4`, `.lz`, `.lzma`, `.Z`) opens as an archive
   with one file in it, whose size is not known until it is unpacked. `F3`
   views a file within, `F5` extracts an entry to the other panel, and `..` at the
-  archive root steps back out. Archives are read-only. Permissions and modification
+  archive root steps back out. `Ctrl+R` reads an archive again if it has changed. An
+  archive inside another one has to be extracted first. Archives are read-only. Permissions and modification
   dates are those the archive has; of files older than half a year `bsdtar` (the `tar`
   of macOS) tells only the day.
   Reading is delegated to system tools rather than to a bundled decompressor:
@@ -96,24 +100,51 @@ The binaries are ad-hoc signed, not notarized with an Apple Developer ID.
   name, or, after `Ctrl+O`, by extension, size or date, in either direction; each
   panel has its own order. Numbers in names go by their value: `file2` comes before
   `file10`.
-- Copying, moving to another disk, deleting, opening an archive, extracting from it and
+- `F3` on a directory counts what it holds, and with several entries marked, all of
+  them: `*` and `F3` show what takes the space here. It adds up the lengths of the files,
+  a file with several hard links once; symlinks are not followed, and other disks mounted
+  inside are left out. If something cannot be read, the status bar says so, and the
+  column stays empty (`-`). The sizes are forgotten when you leave the directory, press
+  `Ctrl+R` or run a command.
+- Of files in an archive whose names differ only in case (`README` and `readme`), most disks of
+  a Mac can hold just one. `sc` refuses to extract both at once, so that you can give one of them
+  another name, and tells if one was lost inside an extracted directory.
+- Copying, moving to another disk, deleting, counting, opening an archive, extracting from it and
   unpacking a file to view it show their progress when they take long, and `Esc` cancels
-  them. So does closing
-  the window: nothing half-done is left behind.
+  them. So does `Enter`, but only after half a second without it, as the one that began the
+  operation may be pressed twice. Closing
+  the window cancels them too: nothing half-done is left behind.
+- Only the rows of the screen that change are sent to the terminal, which helps over a slow
+  SSH connection. If another program has written over the screen, `Ctrl+R` repaints it.
 - A panel whose directory is deleted moves to the nearest one above it.
 - File names may be in any script, and need not even be valid UTF-8.
 - Multi-selection: `Space` (or `Insert`, or `Shift+↓`) marks the entry under
   the cursor — shown in yellow — and steps down, so holding it sweeps a range;
   `Shift+↑` marks while stepping up; `*` inverts the marks (so with nothing
-  marked it selects everything — never `..`). While anything is marked, `F5`
+  marked it selects everything — never `..`). `Ctrl+G` marks or unmarks by mask:
+  `*` is any text, `?` one letter, `;` separates several masks (`*.jpg;*.png`), and
+  case does not matter; directories are left out unless you ask for them. While anything is marked, `F5`
   copy, `F6` move and `F8` delete act on the whole marked set (each entry keeps
   its own name); with nothing marked they act on the cursor entry as usual.
   Marks are cleared by navigating away.
-- Copying keeps permissions, timestamps, extended attributes (Finder tags among
-  them) and access control lists, as far as the target disk supports them, and never
-  overwrites anything. Moving to another disk also keeps the owner, where that is
-  permitted, and deletes the original only once the copy is safely stored. If
-  some entry cannot be read, or is a pipe, socket or device, nothing is copied.
+- The bottom edge of each panel shows how many entries are marked and their size
+  (`+ 2 dirs` are directories not in it, as `F3` has not counted them), and the free space
+  on the disk.
+- Copying keeps permissions, timestamps, extended attributes (Finder tags among them)
+  and access control lists, as far as the target disk supports them. Only the set-uid and
+  set-gid bits are dropped if the copy of a file gets another owner or group. Moving to another
+  disk also keeps the owner, where that is permitted, and deletes the original only
+  once the copy is safely stored; files that appear or change in it meanwhile are kept,
+  and `sc` says so. If some entry cannot be read, or is a pipe, socket
+  or device, nothing is copied.
+- On APFS, btrfs and XFS a copy within one disk is a clone: it is made at once, whatever the
+  size, and takes no room until it or the original changes. Sparse files stay sparse, and
+  files that are hard links to each other are still that in the copy if they are copied together.
+- Nothing is overwritten without asking. If a name is taken where an entry is copied,
+  moved or extracted to, you choose whether to skip the entry, to replace the existing
+  one or to give the new one another name — for each, or for all at once. A directory is
+  replaced as a whole, not merged. The existing entry stays until its replacement is
+  complete, so a cancelled or failed copy does not cost you the old one.
 - A status bar at the bottom.
 - Mostly relies on the terminal's own colour scheme — layout uses only
   reverse/bold/underline attributes, so it inherits your background and text
@@ -146,8 +177,9 @@ sc --version
 | `Space` / `Insert`  | Select / deselect the entry (shown yellow)    |
 | `Shift+↑` / `Shift+↓` | Select / deselect and move up / down        |
 | `*`                 | Invert the selection (select all when none)   |
+| `Ctrl+G`            | Select / deselect by mask (`*.jpg;*.png`)     |
 | `/`, `Ctrl+S`       | Search by name; `↑` / `↓`: previous / next match |
-| `Ctrl+R`            | Refresh / reload both panels                  |
+| `Ctrl+R`            | Reload both panels and repaint the screen     |
 | `Ctrl+C`            | Open an empty command prompt (see below)      |
 | `Ctrl+H`            | Toggle human-readable file sizes              |
 | `Ctrl+O`            | Choose the order of the entries               |
@@ -156,12 +188,13 @@ sc --version
 | `Ctrl+L`            | Symlink / hard link into the other panel      |
 | `F1`                | Show the help (all keys)                      |
 | `F2`                | File info: rename, permissions, owner / group |
-| `F3`                | View the selected file as text                |
+| `F3`                | View the selected file as text; count the size of a directory or of all marked entries |
 | `F4`                | Edit the file in a console editor (see *Settings*) |
 | `F5`                | Copy / unarchive to the other panel           |
 | `F6`                | Move / rename to the other panel              |
 | `F7`                | Create a directory                            |
 | `F8`                | Delete (asks for confirmation)                |
+| `Shift+F8`          | Delete for good, even if `F8` uses the Trash (macOS) |
 | `F9`                | Settings (see below)                          |
 | `F10`               | Quit                                          |
 | any text            | Start typing a shell command (see below)      |
@@ -233,8 +266,9 @@ instead. A line longer than 16 KB is shown in pieces, one under another, with th
 number only on the first. Bytes that are not valid UTF-8 are shown as Latin-1.
 
 The search looks from the top of the screen to the end of the file; `↑` also finds what is
-above. It ignores case, and its label turns red when there is no match. `Enter` or `Esc`
-closes it and leaves the match on the screen.
+above. It ignores case, finds `й` and `é` also where they are stored as two characters (as
+is usual on macOS), and its label turns red when there is no match. `Enter` or `Esc` closes
+it and leaves the match on the screen.
 
 Going to the end of a huge file, or searching it, shows the progress. `Esc` cancels that, and
 any other key ends it too and does what it always does, so you can go on typing.
@@ -268,6 +302,9 @@ any other key ends it too and does what it always does, so you can go on typing.
   flip them for the session.
 - **Wrap long lines in the file viewer** — how files open; `W` still flips it for
   the file being viewed.
+- **F8 moves to the Trash** (macOS only) — instead of deleting; Finder can put the
+  entries back. `Shift+F8` still deletes them for good. What cannot go to the Trash, as
+  on a disk that has none, stays where it is, and `sc` says why.
 
 They are stored in `$XDG_CONFIG_HOME/swift-commander/config.toml`, or
 `~/.config/swift-commander/config.toml` when that variable is not set. The file
@@ -293,12 +330,15 @@ default_editor = ""
 
 [viewer]
 wrap_lines = false
+
+[deletion]
+use_trash = false
 ```
 
 `sort_by` is `name`, `extension`, `size`, `modified` or `created`. Names go from A to
 Z, sizes and dates from the largest and the newest, unless `sort_reversed` is set.
 `default_editor` is the editor's command: `vim`, `nano`, `nvim`, `micro`,
-`emacs`, `hx`, `mcedit`, `vi`, `joe` or `kak`. Keys left out keep their defaults.
+`emacs`, `hx`, `mcedit`, `vi`, `joe` or `kak`. `use_trash` means nothing on Linux. Keys left out keep their defaults.
 If the file cannot be read or parsed, `sc` says so in the status bar and starts
 with the defaults; saving from the dialog then replaces it. Saving rewrites the
 whole file, so comments and unknown keys are not kept.

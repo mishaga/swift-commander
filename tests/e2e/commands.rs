@@ -52,6 +52,19 @@ fn command_gets_the_terminal_and_its_input() {
 }
 
 #[test]
+fn output_stays_after_a_command_that_left_the_input_non_blocking() {
+    let world = World::new(&[]);
+    let mut sc = world.start();
+    sc.type_text("perl -MFcntl -e 'fcntl(STDIN, F_SETFL, O_NONBLOCK) and print \"left so\"'");
+    let from = sc.screen.raw.len();
+    sc.send(ENTER);
+    sc.wait_for_output(from, "left so");
+    sc.wait_for_output(from, PROMPT);
+    sc.press("typed\n"); // ends the waiting; otherwise the panels would take it
+    sc.expect_gone("Command:");
+}
+
+#[test]
 fn touch_and_mkdir_run_in_place() {
     let world = World::new(&["z"]);
     let mut sc = world.start();

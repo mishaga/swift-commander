@@ -2,7 +2,7 @@
 //! remove), with the symlink-aware semantics the UI expects.
 
 use std::ffi::CString;
-use std::fs::{self, DirBuilder, File, Permissions};
+use std::fs::{self, DirBuilder, File, Metadata, Permissions};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
@@ -16,6 +16,59 @@ use super::paths;
 /// "over" one of those would create its target somewhere else entirely.
 pub fn entry_exists(path: impl AsRef<Path>) -> bool {
     fs::symlink_metadata(path).is_ok()
+}
+
+/// Bytes the user can still write to the disk `path` is on. `None` if that is unknown, or
+/// if there is no disk, as behind `/proc`.
+pub fn free_space(path: &Path) -> Option<u64> {
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // Not `statvfs` on macOS: its counts have 32 bits, too few for a disk of 16 TB.
+    // SAFETY: `path` is a valid C string and `info` is ours to fill.
+    #[cfg(target_os = "macos")]
+    let (result, info) = unsafe {
+        let mut info: libc::statfs = std::mem::zeroed();
+        (libc::statfs(path.as_ptr(), &mut info), info)
+    };
+    #[cfg(target_os = "macos")]
+    let block = u64::from(info.f_bsize);
+    // SAFETY: as above.
+    #[cfg(not(target_os = "macos"))]
+    let (result, info) = unsafe {
+        let mut info: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(path.as_ptr(), &mut info), info)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let block = info.f_frsize;
+    (result == 0 && info.f_blocks > 0).then(|| info.f_bavail.saturating_mul(block))
+}
+
+/// What tells an entry from any other, whatever it is called.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct EntryId {
+    device: u64,
+    inode: u64,
+}
+
+impl EntryId {
+    pub fn of(meta: &Metadata) -> EntryId {
+        EntryId {
+            device: meta.dev(),
+            inode: meta.ino(),
+        }
+    }
+}
+
+/// True if `holder` is `entry` itself, by whatever path, or a directory it is somewhere
+/// inside of: then `entry` would not survive the removal of `holder`.
+pub fn is_or_holds(holder: &Path, entry: &Path) -> bool {
+    let id = |path: &Path| fs::symlink_metadata(path).map(|m| EntryId::of(&m)).ok();
+    let Some(holder) = id(holder) else {
+        return false;
+    };
+    // The path as it is given may lead through a link, which is then needed too.
+    let real = entry.parent().and_then(|dir| fs::canonicalize(dir).ok());
+    let real = real.iter().flat_map(|dir| dir.ancestors());
+    entry.ancestors().chain(real).any(|p| id(p) == Some(holder))
 }
 
 /// True if `path` is a regular file, following symlinks. Anything else must not
@@ -113,6 +166,40 @@ pub fn rename_new(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> io::Result<()
         }
         _ => Err(error),
     }
+}
+
+/// Put `new` in the place of the entry at `dst`, provided that is still `victim`: what has
+/// appeared there since the user was asked is not theirs to lose. After a failure the
+/// old entry is where it was.
+///
+/// A directory cannot be replaced in one step. It is only set aside, under the name
+/// returned, as removing it may take long.
+pub fn replace(new: &Path, dst: &Path, victim: EntryId) -> io::Result<Option<PathBuf>> {
+    let old = match fs::symlink_metadata(dst) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return rename_new_unlocked(new, dst).map(|()| None);
+        }
+        result => result?,
+    };
+    if EntryId::of(&old) != victim {
+        return Err(io::Error::other("the existing one has changed meanwhile"));
+    }
+    if !old.is_dir() && !fs::symlink_metadata(new)?.is_dir() {
+        return fs::rename(new, dst).map(|()| None);
+    }
+    let aside = temp_path(dst.parent().unwrap_or(Path::new("/")), ".sc-old-");
+    rename_new(dst, &aside)?;
+    let Err(error) = rename_new_unlocked(new, dst) else {
+        return Ok(Some(aside));
+    };
+    Err(match rename_new(&aside, dst) {
+        Ok(()) => error,
+        Err(_) => io::Error::other(format!(
+            "{}; the existing one is now called {}",
+            message(&error),
+            to_string(paths::last_component(&aside))
+        )),
+    })
 }
 
 /// Rename in one step that fails if `dst` exists.
@@ -238,14 +325,40 @@ pub fn explain(path: impl AsRef<Path>, error: &io::Error) -> String {
 /// and a directory that is already there is never used, whoever made it — the
 /// next name is tried instead.
 pub fn create_temp_dir(base: &Path, prefix: &str) -> io::Result<PathBuf> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
     loop {
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = base.join(format!("{prefix}{}-{id}", std::process::id()));
+        let path = temp_path(base, prefix);
         match create_private_dir(&path) {
             Ok(()) => return Ok(path),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Whether names that differ only in case lead to the same entry in `directory`, which is
+/// found out by making one there.
+pub fn ignores_case(directory: &Path) -> io::Result<bool> {
+    let probe = create_temp_dir(directory, ".sc-case-")?;
+    let result = is_found_in_capitals(&probe);
+    fs::remove_dir(&probe)?;
+    Ok(result)
+}
+
+/// Whether the entry at `path`, which has small letters in its name, is found by its name in
+/// capital ones.
+pub fn is_found_in_capitals(path: &Path) -> bool {
+    let name = paths::last_component(path).to_ascii_uppercase();
+    entry_exists(path.with_file_name(name))
+}
+
+/// A free name in `base` for something temporary. It is never given out twice.
+pub fn temp_path(base: &Path, prefix: &str) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = base.join(format!("{prefix}{}-{id}", std::process::id()));
+        if !entry_exists(&path) {
+            return path;
         }
     }
 }

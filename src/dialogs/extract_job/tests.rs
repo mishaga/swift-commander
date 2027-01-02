@@ -13,6 +13,7 @@ fn job(dir: &TempDir, names: &[&str]) -> ExtractJob {
         source: name.into(),
         dest: dir.join(&format!("out-{name}")).into(),
         is_dir: false,
+        replaces: None,
     };
     ExtractJob::new(Rc::new(reader), names.iter().map(request).collect())
 }
@@ -66,6 +67,7 @@ fn many_names_are_divided_between_runs() {
         source: name.into(),
         dest: name.into(),
         is_dir: false,
+        replaces: None,
     };
     let sizes = |names: &[&str]| {
         let limit = 2 * (NAME_OVERHEAD + 1);

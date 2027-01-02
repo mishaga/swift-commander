@@ -2,11 +2,14 @@
 //! rather than methods: the overlay chain in `render` needs `&mut` on one dialog
 //! while reading other parts of `App`.
 
+use std::fs::Metadata;
+
 use super::overlay::{
     box_overlay, button_row, dialog_width, error_line, progress_bar, scrolled_to,
 };
 use crate::components::owner_group_selector::OwnerGroupSelector;
 use crate::components::permissions_editor::PermissionsEditor;
+use crate::dialogs::conflict_dialog::{ConflictChoice, ConflictDialog};
 use crate::dialogs::copy_dialog::{CopyDialog, CopyFocus};
 use crate::dialogs::delete_dialog::{DeleteDialog, DeleteFocus};
 use crate::dialogs::editor_dialog::{self, EditorDialog, EditorFocus};
@@ -16,9 +19,10 @@ use crate::dialogs::job::Progress;
 use crate::dialogs::link_dialog::{LinkDialog, LinkFocus, LinkKind};
 use crate::dialogs::list_picker::ListPicker;
 use crate::dialogs::make_file_dialog::{MakeFileDialog, MakeFileFocus};
+use crate::dialogs::mask_dialog::{MaskDialog, MaskFocus};
 use crate::dialogs::mkdir_dialog::{MkdirDialog, MkdirFocus};
 use crate::dialogs::settings_dialog::{SettingsDialog, SettingsFocus};
-use crate::utils::{byte_size, date_format, fs_util, style, text};
+use crate::utils::{byte_size, date_format, fs_util, paths, style, text, trash};
 
 pub(super) fn render_copy_dialog(d: &CopyDialog, rows: usize, cols: usize) -> String {
     let width = dialog_width(cols, 6, 44, 64);
@@ -65,6 +69,81 @@ pub(super) fn render_copy_dialog(d: &CopyDialog, rows: usize, cols: usize) -> St
     body.push(button_row(&["Cancel", d.verb()], focused, inner_w));
 
     box_overlay(d.verb(), &body, width, rows, cols)
+}
+
+/// What to do about a name that is taken: both entries, and a row for each choice, the
+/// focused one reversed (in the row with the name field, its caret is).
+pub(super) fn render_conflict_dialog(d: &ConflictDialog, rows: usize, cols: usize) -> String {
+    const RENAME: &str = "   Rename to ";
+    let width = dialog_width(cols, 6, 44, 64);
+    let inner_w = width - 2;
+    let Some(conflict) = d.current() else {
+        return String::new();
+    };
+
+    let dest = &conflict.request.dest;
+    let name = fs_util::to_string(paths::last_component(dest));
+    let place = fs_util::to_string(paths::deleting_last_component(dest));
+    let mut body = vec![
+        text::fit(&format!(" \"{name}\" already exists"), inner_w),
+        text::fit_tail(&format!(" in {place}"), inner_w),
+        text::spaces(inner_w),
+        text::fit(
+            &format!(" There: {}", description(&conflict.existing)),
+            inner_w,
+        ),
+    ];
+    if let Some(original) = &conflict.original {
+        let line = format!(" New:   {}", description(original));
+        body.push(text::fit(&line, inner_w));
+    }
+    if !conflict.can_replace {
+        body.push(text::fit(" It cannot replace itself.", inner_w));
+    } else if conflict.existing.is_dir() {
+        body.push(text::fit(" Replacing removes all its contents.", inner_w));
+    }
+    body.push(error_line(d.error.as_deref(), inner_w));
+
+    let count = d.pending_count();
+    for choice in d.choices() {
+        let is_focused = choice == d.focus;
+        let label = match choice {
+            ConflictChoice::Rename => {
+                let field_w = inner_w.saturating_sub(text::width(RENAME) + 1);
+                body.push(format!("{RENAME}{} ", d.field.render(field_w, is_focused)));
+                continue;
+            }
+            ConflictChoice::Skip => "Skip".to_string(),
+            ConflictChoice::Replace => "Replace".to_string(),
+            ConflictChoice::SkipAll => format!("Skip all {count}"),
+            ConflictChoice::ReplaceAll => match d.replaceable() {
+                (all, 0) => format!("Replace all {all}"),
+                (all, directories) => format!("Replace all {all} (directories: {directories})"),
+            },
+            ConflictChoice::RenameAll => format!("Rename all {count}"),
+            ConflictChoice::Cancel => "Cancel".to_string(),
+        };
+        let row = text::fit(&format!("   {label}"), inner_w);
+        body.push(if is_focused {
+            format!("{}{row}{}", style::REVERSE, style::RESET)
+        } else {
+            row
+        });
+    }
+
+    box_overlay(d.mode.verb(), &body, width, rows, cols)
+}
+
+/// An entry in a few words, to be compared with another one.
+fn description(meta: &Metadata) -> String {
+    let modified = date_format::compact(meta.modified().ok());
+    if meta.is_dir() {
+        format!("directory, {modified}")
+    } else if meta.is_symlink() {
+        format!("symlink, {modified}")
+    } else {
+        format!("{}, {modified}", byte_size::human(meta.len()))
+    }
 }
 
 /// A help modal: a `key  description` table sized to its widest row, with a
@@ -138,20 +217,62 @@ pub(super) fn render_mkdir_dialog(d: &MkdirDialog, rows: usize, cols: usize) -> 
     box_overlay("New Directory", &body, width, rows, cols)
 }
 
+pub(super) fn render_mask_dialog(d: &MaskDialog, rows: usize, cols: usize) -> String {
+    let width = dialog_width(cols, 6, 44, 64);
+    let inner_w = width - 2;
+
+    let mut body: Vec<String> = Vec::new();
+    body.push(text::fit(" Names like (* any text, ? a letter):", inner_w));
+    body.push(format!(
+        " {} ",
+        d.field.render(inner_w - 2, d.focus == MaskFocus::Field)
+    ));
+    body.push(text::spaces(inner_w));
+    let check = if d.directories { 'x' } else { ' ' };
+    let row = text::fit(&format!(" [{check}] Directories too"), inner_w);
+    body.push(if d.focus == MaskFocus::Directories {
+        format!("{}{row}{}", style::REVERSE, style::RESET)
+    } else {
+        row
+    });
+    body.push(error_line(d.error.as_deref(), inner_w));
+    let focused = match d.focus {
+        MaskFocus::Cancel => 0,
+        MaskFocus::Select => 1,
+        MaskFocus::Deselect => 2,
+        MaskFocus::Field | MaskFocus::Directories => -1,
+    };
+    const BUTTONS: [&str; 3] = ["Cancel", "Select", "Deselect"];
+    if inner_w >= 32 {
+        body.push(button_row(&BUTTONS, focused, inner_w));
+    } else {
+        // On the narrowest screens the three do not fit side by side.
+        body.push(button_row(&BUTTONS[..1], focused, inner_w));
+        body.push(button_row(&BUTTONS[1..], focused - 1, inner_w));
+    }
+
+    box_overlay("Select by Mask", &body, width, rows, cols)
+}
+
 pub(super) fn render_delete_dialog(d: &DeleteDialog, rows: usize, cols: usize) -> String {
     let width = dialog_width(cols, 6, 44, 64);
     let inner_w = width - 2;
     let multi = d.targets.len() > 1;
+    let (title, verb, place) = if d.to_trash {
+        ("Move to the Trash", "Move", " to the Trash")
+    } else {
+        ("Delete", "Delete", "")
+    };
 
     let mut body: Vec<String> = Vec::new();
     if multi {
         body.push(text::fit(
-            &format!(" Delete {} items", d.targets.len()),
+            &format!(" {verb} {} items{place}", d.targets.len()),
             inner_w,
         ));
     } else {
         let what = if d.is_directory { "directory" } else { "file" };
-        body.push(text::fit(&format!(" Delete {what}:"), inner_w));
+        body.push(text::fit(&format!(" {verb} {what}{place}:"), inner_w));
         body.push(text::fit_tail(
             &format!("   {}", fs_util::to_string(&d.targets[0].0)),
             inner_w,
@@ -159,6 +280,7 @@ pub(super) fn render_delete_dialog(d: &DeleteDialog, rows: usize, cols: usize) -
     }
     body.push(text::spaces(inner_w));
     let warning = match (multi, d.is_directory) {
+        _ if d.to_trash => " Finder can put back what is in the Trash.",
         (true, true) => " This removes them and all their contents.",
         (false, true) => " This removes it and all its contents.",
         (_, false) => " This cannot be undone.",
@@ -166,9 +288,9 @@ pub(super) fn render_delete_dialog(d: &DeleteDialog, rows: usize, cols: usize) -
     body.push(text::fit(warning, inner_w));
     body.push(text::spaces(inner_w));
     let focused = if d.focus == DeleteFocus::Cancel { 0 } else { 1 };
-    body.push(button_row(&["Cancel", "Delete"], focused, inner_w));
+    body.push(button_row(&["Cancel", verb], focused, inner_w));
 
-    box_overlay("Delete", &body, width, rows, cols)
+    box_overlay(title, &body, width, rows, cols)
 }
 
 pub(super) fn render_info_dialog(d: &InfoDialog, rows: usize, cols: usize) -> String {
@@ -212,16 +334,12 @@ pub(super) fn render_info_dialog(d: &InfoDialog, rows: usize, cols: usize) -> St
         inner_w,
     ));
 
-    // Size, then the creation / modification timestamps ("-" when unknown).
-    body.push(text::fit(
-        &format!(
-            "{}{} bytes ({})",
-            label("Size"),
-            d.size,
-            byte_size::human(d.size)
-        ),
-        inner_w,
-    ));
+    // Size, then the creation / modification timestamps ("-" when unknown, as the size
+    // of a directory F3 has not counted).
+    let size = d.size.map_or("-".to_string(), |size| {
+        format!("{size} bytes ({})", byte_size::human(size))
+    });
+    body.push(text::fit(&format!("{}{size}", label("Size")), inner_w));
     body.push(text::fit(
         &format!("{}{}", label("Created"), date_format::compact(d.created)),
         inner_w,
@@ -323,12 +441,12 @@ pub(super) fn render_link_dialog(d: &LinkDialog, rows: usize, cols: usize) -> St
         d.field.render(field_w, d.focus == LinkFocus::Name)
     ));
 
-    // Link type — a radio pair; the chosen option is reversed while the row
+    // Link type — a radio pair drawn as checkboxes; the chosen option is reversed while the row
     // has focus. Styling wraps already-sized text, so the line is padded by
     // hand to `inner_w` visible columns.
     let options = [LinkKind::Symlink, LinkKind::Hard].map(|kind| {
-        let mark = if kind == d.kind { '•' } else { ' ' };
-        (kind, format!("({mark}) {}", kind.label()))
+        let mark = if kind == d.kind { 'x' } else { ' ' };
+        (kind, format!("[{mark}] {}", kind.label()))
     });
     let options_w: usize = options.iter().map(|(_, option)| text::width(option)).sum();
     let (mut type_prefix, mut gap) = (label("Type"), 3);
@@ -446,17 +564,27 @@ pub(super) fn render_settings_dialog(d: &SettingsDialog, rows: usize, cols: usiz
             "Wrap long lines in the file viewer",
         ),
     )];
+    let deletion_rows = trash::IS_AVAILABLE.then(|| {
+        (
+            SettingsFocus::UseTrash,
+            checkbox(settings.deletion.use_trash, "F8 moves to the Trash"),
+        )
+    });
 
     let mut body: Vec<String> = vec![text::spaces(inner_w)];
     for (focus, row) in settings_rows
         .into_iter()
         .chain(column_rows)
         .chain(viewer_rows)
+        .chain(deletion_rows)
     {
         // A blank line sets each group of settings apart from the one above.
         if matches!(
             focus,
-            SettingsFocus::ShowHidden | SettingsFocus::Column(0) | SettingsFocus::WrapLines
+            SettingsFocus::ShowHidden
+                | SettingsFocus::Column(0)
+                | SettingsFocus::WrapLines
+                | SettingsFocus::UseTrash
         ) {
             body.push(text::spaces(inner_w));
         }

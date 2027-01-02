@@ -5,11 +5,13 @@
 //! bold / underline). This way the terminal keeps the user's own colour scheme
 //! (e.g. black background, grey text).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::stop_signals;
+use crate::utils::style::RESET;
 
 /// A key event read from the terminal in raw mode.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -38,6 +40,8 @@ pub enum Key {
     Insert,
     /// F1…F12.
     Function(u8),
+    /// Shift+F8. Shift with any other function key is that key alone.
+    ShiftF8,
     /// A typed character (ASCII or full Unicode).
     Char(char),
     /// Ctrl+letter or Ctrl+digit, e.g. `Ctrl('s')`, `Ctrl('1')`.
@@ -112,16 +116,41 @@ pub fn move_cursor(row: usize, col: usize) -> String {
     format!("\x1b[{row};{col}H")
 }
 
+/// How a frame that repaints everything starts, and one with changes only. Hiding the cursor
+/// again costs nothing, in case something has shown it; otherwise it is only put aside. The
+/// end-to-end tests tell the frames apart by this.
+const WHOLE_FRAME: &str = "\x1b[0m\x1b[?25l";
+const PARTIAL_FRAME: &str = "\x1b[0m\x1b[1;1H";
+
+/// What `frame` prints in each row, with the escape sequences that go with it. Every piece of
+/// a frame starts with `move_cursor` and stays in its row.
+fn rows_of(frame: &str) -> BTreeMap<usize, String> {
+    let mut rows: BTreeMap<usize, String> = BTreeMap::new();
+    let mut row = 1;
+    // Nothing comes before the first sequence, and names have none in them.
+    for piece in frame.split("\x1b[").skip(1) {
+        let end = piece.find(|ch: char| ch.is_ascii_alphabetic());
+        if let Some((place, _)) = end.and_then(|end| piece[..=end].split_once('H')) {
+            let number = place.split(';').next();
+            row = number.and_then(|n| n.parse().ok()).unwrap_or(row);
+        }
+        let content = rows.entry(row).or_default();
+        content.push_str("\x1b[");
+        content.push_str(piece);
+    }
+    rows
+}
+
 /// Write a string straight to the terminal, bypassing any buffering, so a frame
-/// reaches the screen as one uninterrupted burst.
-fn write_out(s: &str) {
-    write_to(libc::STDOUT_FILENO, s.as_bytes(), -1);
+/// reaches the screen as one uninterrupted burst. False if not all of it got there.
+fn write_out(s: &str) -> bool {
+    write_to(libc::STDOUT_FILENO, s.as_bytes(), -1)
 }
 
 /// Write all of `bytes`, giving up only if the terminal is gone or, when it is
 /// non-blocking, takes nothing for `patience_ms` (-1 = wait for as long as it takes).
-/// Async-signal-safe, as `emergency_restore` needs it.
-fn write_to(output: libc::c_int, bytes: &[u8], patience_ms: libc::c_int) {
+/// False in that case. Async-signal-safe, as `emergency_restore` needs it.
+fn write_to(output: libc::c_int, bytes: &[u8], patience_ms: libc::c_int) -> bool {
     let mut rest = bytes;
     while !rest.is_empty() {
         // SAFETY: the pointer and the length are those of a valid slice.
@@ -143,13 +172,14 @@ fn write_to(output: libc::c_int, bytes: &[u8], patience_ms: libc::c_int) {
                 };
                 // SAFETY: one valid pollfd. An interrupted wait (-1) just starts again.
                 if unsafe { libc::poll(&mut pfd, 1, patience_ms) } == 0 {
-                    return;
+                    return false;
                 }
             }
             // The terminal is gone and there is nothing useful to do.
-            _ => return,
+            _ => return false,
         }
     }
+    true
 }
 
 pub struct Terminal {
@@ -157,6 +187,11 @@ pub struct Terminal {
     input: libc::c_int,
     /// Text of the last `Key::Paste`, until it is taken.
     pasted: RefCell<String>,
+    /// What each row was last painted with, and the size of the screen then.
+    painted: BTreeMap<usize, String>,
+    painted_size: (usize, usize),
+    /// Whether the screen may show something else than that.
+    is_stale: Cell<bool>,
     pub rows: usize,
     pub cols: usize,
 }
@@ -166,6 +201,9 @@ impl Terminal {
         Terminal {
             input: libc::STDIN_FILENO,
             pasted: RefCell::new(String::new()),
+            painted: BTreeMap::new(),
+            painted_size: (0, 0),
+            is_stale: Cell::new(true),
             rows: 24,
             cols: 80,
         }
@@ -204,8 +242,16 @@ impl Terminal {
     }
 
     /// Undo what a program did to the modes of the terminal while it had it. Unlike
-    /// `disable_raw_mode` this keeps what has been typed meanwhile.
+    /// `disable_raw_mode` this keeps what has been typed meanwhile. Reading blocks again
+    /// too: that is a property of the open terminal, which we share with the program.
     pub fn restore_modes(&self) {
+        // SAFETY: fcntl only changes the flags of our own descriptor.
+        unsafe {
+            let flags = libc::fcntl(libc::STDIN_FILENO, libc::F_GETFL);
+            if flags >= 0 && flags & libc::O_NONBLOCK != 0 {
+                libc::fcntl(libc::STDIN_FILENO, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+            }
+        }
         if let Some(original) = ORIGINAL.get() {
             unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, original) };
         }
@@ -235,9 +281,14 @@ impl Terminal {
         }
     }
 
-    /// Returns true once if a resize happened since the last call.
+    /// Returns true once if a resize happened since the last call. The terminal may have moved
+    /// everything about, even if the size is the same again.
     pub fn consume_resize(&self) -> bool {
-        TERMINAL_RESIZED.swap(false, Ordering::SeqCst)
+        let is_resized = TERMINAL_RESIZED.swap(false, Ordering::SeqCst);
+        if is_resized {
+            self.forget_screen();
+        }
+        is_resized
     }
 
     // MARK: - Screen lifecycle
@@ -316,6 +367,7 @@ impl Terminal {
     pub fn resume(&mut self) {
         self.enable_raw_mode();
         self.enter_alt_screen();
+        self.forget_screen();
         self.hide_cursor();
         self.enable_enhanced_keys();
         self.enable_bracketed_paste();
@@ -350,12 +402,33 @@ impl Terminal {
 
     // MARK: - Output
 
-    /// Write a full pre-built frame in one shot to minimise flicker.
-    pub fn present(&self, frame: &str) {
-        let mut out = String::with_capacity(frame.len() + 4);
-        out.push_str("\x1b[0m");
-        out.push_str(frame);
-        write_out(&out);
+    /// Show a full pre-built frame, in one shot to minimise flicker. Only the rows that differ
+    /// from the last frame are sent, each as a whole with all that is drawn on top of it: over a
+    /// slow connection whole frames would pile up while a key is held down.
+    pub fn present(&mut self, frame: &str) {
+        let rows = rows_of(frame);
+        let size = (self.rows, self.cols);
+        let is_whole = self.is_stale.replace(false) || self.painted_size != size;
+        let mut out = String::from(if is_whole { WHOLE_FRAME } else { PARTIAL_FRAME });
+        for (row, content) in &rows {
+            if is_whole || self.painted.get(row) != Some(content) {
+                out.push_str(content);
+                // A dialog may leave its style on, which is not for the row below.
+                out.push_str(RESET);
+            }
+        }
+        // Rows this frame has nothing for are forgotten with the rest.
+        self.painted = rows;
+        self.painted_size = size;
+        if !write_out(&out) {
+            self.forget_screen();
+        }
+    }
+
+    /// Have the next frame repaint everything, as something else may be on the screen: another
+    /// program can write to the terminal at any time.
+    pub fn forget_screen(&self) {
+        self.is_stale.set(true);
     }
 
     /// Write arbitrary text to the terminal (used for the banner and footer
@@ -566,29 +639,25 @@ impl Terminal {
             let Some(nb) = self.read_byte() else { break };
             if (0x30..=0x3F).contains(&nb) {
                 params.push(nb as char);
+            } else if nb == b'[' && params.is_empty() {
+                // The Linux console sends F1-F5 as `ESC [ [ A` … `ESC [ [ E`.
+                let next = self.input_ready(30).then(|| self.read_byte()).flatten();
+                return match next {
+                    Some(key @ b'A'..=b'E') => Key::Function(key - b'A' + 1),
+                    _ => Key::Unknown,
+                };
             } else {
                 final_byte = nb;
                 break;
             }
         }
 
-        // A modified arrow arrives as `CSI 1;m A/B` (xterm and kitty alike,
-        // `m` = 1 + Shift 1 / Alt 2 / Ctrl 4). Only two mean anything to us:
-        // Shift+↑/↓ extends the panel selection, Ctrl+←/→ moves by a word.
+        // A modified arrow arrives as `CSI 1;m A/B` (xterm and kitty alike).
         let mods = csi_numbers(&params)
             .get(1)
             .map_or(1, |&mods| without_locks(mods));
-        let shifted = mods == 2;
-        let with_ctrl = mods == 5;
         match final_byte {
-            0x41 if shifted => Key::ShiftUp,
-            0x42 if shifted => Key::ShiftDown,
-            0x41 => Key::Up,
-            0x42 => Key::Down,
-            0x43 if with_ctrl => Key::CtrlRight,
-            0x44 if with_ctrl => Key::CtrlLeft,
-            0x43 => Key::Right,
-            0x44 => Key::Left,
+            0x41..=0x44 => arrow(final_byte, mods),
             0x48 => Key::Home,
             0x46 => Key::End,
             0x5A => Key::ShiftTab, // 'Z', the classic back-tab
@@ -599,6 +668,40 @@ impl Terminal {
             _ => Key::Unknown,
         }
     }
+}
+
+/// The arrow `letter` stands for, as in `CSI A`, with a modifier bitmask (`mods` = 1 + Shift 1 /
+/// Alt 2 / Ctrl 4). Only two mean anything to us: Shift+↑/↓ extends the panel selection,
+/// Ctrl+←/→ moves by a word.
+fn arrow(letter: u8, mods: i32) -> Key {
+    match (letter, mods) {
+        (b'A', 2) => Key::ShiftUp,
+        (b'B', 2) => Key::ShiftDown,
+        (b'C', 5) => Key::CtrlRight,
+        (b'D', 5) => Key::CtrlLeft,
+        (b'A', _) => Key::Up,
+        (b'B', _) => Key::Down,
+        (b'C', _) => Key::Right,
+        _ => Key::Left,
+    }
+}
+
+/// What a key of the keypad does without Num Lock, which kitty tells apart from the same key
+/// elsewhere. With Num Lock it is typed text. Modifiers matter as little as they do there.
+fn keypad_key(code: i32, mods: i32) -> Option<Key> {
+    Some(match code {
+        57417 => arrow(b'D', mods),
+        57418 => arrow(b'C', mods),
+        57419 => arrow(b'A', mods),
+        57420 => arrow(b'B', mods),
+        57421 => Key::PageUp,
+        57422 => Key::PageDown,
+        57423 => Key::Home,
+        57424 => Key::End,
+        57425 => Key::Insert,
+        57426 => Key::Delete,
+        _ => return None,
+    })
 }
 
 /// Numbers in a CSI parameter string: "27;5;49" → [27, 5, 49]. Kitty may attach
@@ -627,10 +730,10 @@ fn map_csi_tilde(params: &str) -> Key {
         return modified_key(nums[2], nums[1]);
     }
     match nums.first().copied() {
-        Some(1) => Key::Home,
+        Some(1 | 7) => Key::Home, // 7 and 8 in rxvt
         Some(2) => Key::Insert,
         Some(3) => Key::Delete,
-        Some(4) => Key::End,
+        Some(4 | 8) => Key::End,
         Some(5) => Key::PageUp,
         Some(6) => Key::PageDown,
         Some(11) => Key::Function(1),
@@ -640,11 +743,15 @@ fn map_csi_tilde(params: &str) -> Key {
         Some(15) => Key::Function(5),
         Some(17) => Key::Function(6),
         Some(18) => Key::Function(7),
+        Some(19) if nums.get(1).is_some_and(|&mods| without_locks(mods) == 2) => Key::ShiftF8,
         Some(19) => Key::Function(8),
         Some(20) => Key::Function(9),
         Some(21) => Key::Function(10),
         Some(23) => Key::Function(11),
         Some(24) => Key::Function(12),
+        // What macOS Terminal.app sends for Shift+F8. In other terminals it is F16, or
+        // even Shift+F6 (rxvt).
+        Some(29) if cfg!(target_os = "macos") => Key::ShiftF8,
         _ => Key::Unknown,
     }
 }
@@ -689,6 +796,9 @@ fn without_locks(mods: i32) -> i32 {
 /// everything else is ignored.
 fn modified_key(code: i32, mods: i32) -> Key {
     let mods = without_locks(mods);
+    if let Some(key) = keypad_key(code, mods) {
+        return key;
+    }
     if mods == 1 {
         return plain_key(code);
     }
@@ -729,7 +839,7 @@ fn plain_key(code: i32) -> Key {
         127 => Key::Backspace,
         57414 => Key::Enter, // the keypad's
         // Other keys without a character (kitty numbers them from the Private
-        // Use Area): media keys, the keypad's navigation, …
+        // Use Area): media keys and the like
         0xE000..=0xF8FF => Key::Unknown,
         c if c >= 0x20 && c != 0x7F => match char::from_u32(c as u32) {
             Some(ch) => Key::Char(ch),

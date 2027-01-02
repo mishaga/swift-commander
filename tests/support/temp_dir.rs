@@ -49,6 +49,16 @@ impl TempDir {
         path
     }
 
+    /// Have the file copied byte by byte, for a test of what happens meanwhile. On Linux that
+    /// is up to the filesystem: the usual ones for temporary files have no clones.
+    pub fn forbid_cloning(&self, name: &str) {
+        if cfg!(target_os = "macos") {
+            let mut chflags = std::process::Command::new("/usr/bin/chflags");
+            let status = chflags.arg("nodump").arg(self.join(name)).status();
+            assert!(status.unwrap().success());
+        }
+    }
+
     pub fn chmod(&self, name: &str, mode: u32) {
         fs::set_permissions(self.join(name), fs::Permissions::from_mode(mode)).unwrap();
     }

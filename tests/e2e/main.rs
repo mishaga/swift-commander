@@ -9,10 +9,13 @@ mod files;
 mod grid;
 mod keys;
 mod lifecycle;
+mod other_filesystem;
 mod screen;
 mod session;
 mod settings;
 #[path = "../support/temp_dir.rs"]
 mod temp_dir;
+#[cfg(target_os = "macos")]
+mod trash;
 mod viewer;
 mod world;

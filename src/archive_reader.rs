@@ -33,7 +33,9 @@ use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
 use crate::file_item::FileItem;
-use crate::utils::{executable, paths};
+use crate::utils::removal::Stamp;
+use crate::utils::tally::Tally;
+use crate::utils::{executable, paths, search_text};
 
 /// Suffixes browsed through `unzip`. The Java ones are ZIP files too.
 const ZIP_SUFFIXES: &[&str] = &[".zip", ".jar", ".war", ".ear"];
@@ -180,7 +182,7 @@ impl Backend {
 
     /// The tool, with the options it needs whatever it is to do.
     fn command(&self) -> Command {
-        match self {
+        let mut command = match self {
             Backend::Unzip(None) | Backend::Tar(_, None) => command(&[self.program()]),
             // The names come out in the encoding of the locale, so it has to be
             // one that has all the letters.
@@ -195,7 +197,9 @@ impl Backend {
             ]),
             Backend::Filter("bsdcat") => command(&["bsdcat"]),
             Backend::Filter(program) => command(&[program, "-dc"]),
-        }
+        };
+        speak_english(&mut command);
+        command
     }
 
     /// The command that prints what is in the archive. Of a compressed file it unpacks
@@ -206,10 +210,7 @@ impl Backend {
             Backend::Unzip(_) => command.arg("-l").arg(unzip_archive(archive)),
             // The owner and the group are asked for as numbers: a name may contain
             // spaces (`domain users`), which would shift the fields after it.
-            Backend::Tar(..) => {
-                speak_english(&mut command);
-                command.args(["--numeric-owner", "-tvf"]).arg(archive)
-            }
+            Backend::Tar(..) => command.args(["--numeric-owner", "-tvf"]).arg(archive),
             Backend::Filter(_) => return self.read(archive, OsStr::new("")),
         };
         Some(command)
@@ -289,6 +290,8 @@ struct Details {
     /// Whether `modified` is only known to the day.
     day_only: bool,
     is_symlink: bool,
+    /// See `FileItem::special`.
+    special: Option<char>,
     link_target: Option<PathBuf>,
 }
 
@@ -299,6 +302,7 @@ impl Details {
             modified: self.modified,
             modified_day_only: self.day_only,
             is_symlink: self.is_symlink,
+            special: self.special,
             link_target: self.link_target.clone(),
             ..item
         }
@@ -313,6 +317,8 @@ struct Child {
 pub struct ArchiveReader {
     /// Full filesystem path of the archive file.
     pub path: PathBuf,
+    /// What the file was like when it was opened.
+    stamp: Option<Stamp>,
     /// The tool this archive is read through, settled when it was opened.
     backend: Backend,
     /// Whether the tool is a libarchive tar, which takes member names for
@@ -348,7 +354,23 @@ impl ArchiveReader {
         Kind::of(name).is_some()
     }
 
+    /// Whether the file has changed since it was opened. One that is gone has not.
+    pub fn is_outdated(&self) -> bool {
+        stamp_of(&self.path).is_some_and(|stamp| Some(stamp) != self.stamp)
+    }
+
     // MARK: - Browsing
+
+    /// Whether `inner` is a directory in the archive ("" is its root).
+    pub fn has_directory(&self, inner: &Path) -> bool {
+        let (Some(parent), Some(name)) = (inner.parent(), inner.file_name()) else {
+            return true;
+        };
+        let siblings = self.children.get(parent).into_iter().flatten();
+        siblings
+            .into_iter()
+            .any(|kid| kid.is_dir && kid.name == name)
+    }
 
     /// Immediate children of `inner` ("" = archive root) as panel rows, in the
     /// order of the archive. A ".." entry always comes first so the user can step
@@ -358,7 +380,6 @@ impl ArchiveReader {
         let directory = |name: OsString| FileItem {
             is_dir: true,
             perm: 0o755,
-            size: Some(0),
             ..FileItem::in_archive(name)
         };
         let kids = self.children.get(inner).into_iter().flatten();
@@ -380,6 +401,24 @@ impl ArchiveReader {
         std::iter::once(directory("..".into()))
             .chain(items)
             .collect()
+    }
+
+    /// Add up what `entries` of the directory `inner` hold.
+    pub fn count(&self, inner: &Path, entries: &[FileItem]) -> Tally<&Path> {
+        let mut tally = Tally::new();
+        for entry in entries {
+            let mut waiting = vec![inner.join(&entry.name)];
+            while let Some(path) = waiting.pop() {
+                if let Some((file, &size)) = self.sizes.get_key_value(&path) {
+                    let content = self.links.get(file).unwrap_or(file);
+                    tally.add(size, Some(content.as_path()));
+                }
+                let kids = self.children.get(&path).into_iter().flatten();
+                waiting.extend(kids.map(|kid| path.join(&kid.name)));
+            }
+            tally.finish(entry.is_dir.then_some(&entry.name));
+        }
+        tally
     }
 
     /// The member that actually holds the bytes browsed as `inner`: itself,
@@ -469,12 +508,35 @@ impl ArchiveReader {
             .collect()
     }
 
+    /// Files in `entries` with the same path but for the case of the letters as another one before
+    /// them: the last of them, with that other one, and how many there are. A disk that ignores
+    /// case has room for one of each.
+    fn clashes(&self, entries: &[(PathBuf, bool)]) -> Option<(&Path, &Path, usize)> {
+        let files = self.files_of(entries.iter().map(|(inner, _)| inner.as_path()));
+        let mut seen: HashMap<String, &Path> = HashMap::with_capacity(files.len());
+        let mut last = None;
+        let mut count = 0;
+        for (file, _) in files {
+            let key = search_text::folded(&file.to_string_lossy());
+            if let Some(other) = seen.insert(key, file).filter(|&other| other != file) {
+                last = Some((other, file));
+                count += 1;
+            }
+        }
+        last.map(|(other, file)| (other, file, count))
+    }
+
     /// Bytes extracting all of `entries` will write, or `None` if the archive does
     /// not tell.
     pub fn size_of<'a>(&self, entries: impl Iterator<Item = &'a Path>) -> Option<u64> {
         let files = self.files_of(entries);
         files.into_iter().map(|(_, size)| size).sum()
     }
+}
+
+/// The stamp of the archive at `path`, or of what a link there leads to.
+fn stamp_of(path: &Path) -> Option<Stamp> {
+    std::fs::metadata(path).ok().map(|meta| Stamp::of(&meta))
 }
 
 /// True for the bookkeeping members tar leaves in a listing — a `git archive`
@@ -542,8 +604,8 @@ fn split_zip_line(line: &[u8], name_start: usize) -> Option<(&[u8], &[u8])> {
 
 // MARK: - tar
 
-/// Make tar print months and remarks in English, without touching the encoding of the
-/// names.
+/// Make a tool print months and complaints in English, without touching the encoding of
+/// the names.
 fn speak_english(command: &mut Command) {
     // It outranks the rest, so it has to go.
     if let Some(locale) = std::env::var_os("LC_ALL").filter(|locale| !locale.is_empty()) {
@@ -611,6 +673,9 @@ fn parse_tar_line(line: &[u8], now: SystemTime) -> Option<Entry> {
         modified: modified.map(|(time, _)| time),
         day_only: modified.is_some_and(|(_, day_only)| day_only),
         is_symlink,
+        special: b"bcps"
+            .contains(&type_char)
+            .then_some(char::from(type_char)),
         link_target: target.filter(|_| is_symlink).map(|t| unescape(t).into()),
     };
     let link_to = target.filter(|_| !is_symlink).map(|t| {
@@ -742,14 +807,34 @@ fn command(args: &[&str]) -> Command {
     command
 }
 
+/// What the tools say when it is not the archive that is to blame, in lower case, and what
+/// to tell the user. They print it in the words of the C library, which vary a little.
+const REASONS: &[(&str, &str)] = &[
+    ("no space left on device", "No space left on device"),
+    ("disk full", "No space left on device"), // unzip
+    ("quota exceeded", "Disk quota exceeded"),
+    ("read-only file system", "Read-only file system"),
+    ("file name too long", "File name too long"),
+    ("filename too long", "File name too long"),
+    ("file too large", "File too large"),
+    ("illegal byte sequence", "Illegal byte sequence"),
+    ("input/output error", "Input/output error"),
+    ("i/o error", "Input/output error"),
+    ("permission denied", "Permission denied"),
+    ("operation not permitted", "Operation not permitted"),
+];
+
 /// Why what is called `name` could not be processed, as far as the tool's `complaint`
 /// tells.
 fn failure(verb: &str, name: &str, complaint: &[u8]) -> String {
     let complaint = String::from_utf8_lossy(complaint).to_lowercase();
     if complaint.contains("password") || complaint.contains("passphrase") {
-        format!("{name} is password-protected")
-    } else {
-        format!("could not {verb} {name}")
+        return format!("{name} is password-protected");
+    }
+    let mut reasons = REASONS.iter();
+    match reasons.find(|(words, _)| complaint.contains(words)) {
+        Some((_, reason)) => format!("could not {verb} {name}: {reason}"),
+        None => format!("could not {verb} {name}"),
     }
 }
 
