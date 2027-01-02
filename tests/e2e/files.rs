@@ -4,11 +4,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use crate::grid::{GREEN, RED};
 use crate::keys::*;
-use crate::world::World;
-
-fn is_root() -> bool {
-    unsafe { libc::geteuid() == 0 }
-}
+use crate::world::{World, is_root};
 
 fn mode(world: &World, name: &str) -> u32 {
     let meta = std::fs::metadata(world.dir.join(name)).unwrap();

@@ -139,6 +139,31 @@ fn marks_toggle_sweep_and_invert() {
 }
 
 #[test]
+fn marks_by_mask_keep_the_others() {
+    let dir = TempDir::new();
+    for name in ["a.txt", "b.txt", "c.jpg", ".hidden.txt"] {
+        dir.file(name, "");
+    }
+    dir.dir("d.txt");
+    dir.symlink("d.txt", "link.txt");
+    let mut p = open(&dir, false);
+    let (texts, all) = (Mask::new("*.txt").unwrap(), Mask::new("*").unwrap());
+    p.marked.insert("c.jpg".into());
+
+    assert_eq!(p.mark_matching(&texts, false, true), Some(3)); // the link is no directory
+    assert_eq!(p.mark_matching(&texts, false, true), Some(0));
+    let expected = ["a.txt", "b.txt", "c.jpg", "link.txt"];
+    assert_eq!(p.marked, expected.map(OsString::from).into());
+    assert_eq!(p.mark_matching(&all, true, true), Some(1));
+    assert!(p.marked.contains(OsStr::new("d.txt")) && !p.marked.contains(OsStr::new("..")));
+
+    assert_eq!(p.mark_matching(&texts, false, false), Some(3));
+    assert_eq!(p.marked, ["c.jpg", "d.txt"].map(OsString::from).into());
+    let none = Mask::new("*.png").unwrap();
+    assert_eq!(p.mark_matching(&none, true, true), None);
+}
+
+#[test]
 fn jump_finds_a_prefix_ignoring_case() {
     let dir = TempDir::new();
     dir.file("Alpha", "");

@@ -93,3 +93,43 @@ fn write_protected_leftovers_are_removed() {
     assert_eq!(mode & 0o777, 0o555);
     dir.chmod("outside", 0o755);
 }
+
+/// Make `count` directories called `d` in one another and go back. The path of the last one may
+/// be too long for the system.
+fn nest(dir: &TempDir, count: usize) {
+    let mut parent = File::open(dir.path()).unwrap();
+    for _ in 0..count {
+        // SAFETY: a valid C string and an open descriptor.
+        check(unsafe { libc::mkdirat(parent.as_raw_fd(), c"d".as_ptr(), 0o755) }).unwrap();
+        parent = open_directory(parent.as_raw_fd(), c"d").unwrap();
+    }
+}
+
+#[test]
+fn few_directories_of_a_deep_tree_are_open() {
+    let dir = TempDir::new();
+    nest(&dir, 700);
+    let mut r = removal(&dir, &["d"]);
+    while r.step().unwrap() {
+        let open = r.levels.iter().filter(|level| level.directory.is_some());
+        assert!(open.count() <= OPEN_LEVELS);
+    }
+    assert_eq!(r.removed, 700);
+    assert!(!fs_util::entry_exists(dir.join("d")));
+}
+
+#[test]
+fn moved_directory_does_not_lead_to_another_place() {
+    let dir = TempDir::new();
+    nest(&dir, OPEN_LEVELS + 2);
+    dir.file("other/kept", "");
+    let mut r = removal(&dir, &["d"]);
+    while r.levels.len() < OPEN_LEVELS + 2 {
+        r.step().unwrap();
+    }
+    // The topmost ones are closed by now, and the way up from the third leads elsewhere.
+    fs::rename(dir.join("d/d/d"), dir.join("other/d")).unwrap();
+    let error = run(&mut r).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(fs_util::entry_exists(dir.join("other/kept")));
+}

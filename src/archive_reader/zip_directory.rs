@@ -8,6 +8,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use super::{Details, Entry};
+use crate::file_item;
 use crate::utils::date_format;
 
 /// Length of the record at the very end of the file, without its comment.
@@ -144,6 +145,7 @@ impl Member<'_> {
         if mode != 0 && UNIX_SYSTEMS.contains(&usize::from(self.header[5])) {
             details.perm = Some(mode & 0o7777);
             details.is_symlink = mode & TYPE_MASK == SYMLINK;
+            details.special = file_item::special_letter(mode);
         }
         if let Some(time) = self.unix_time().or_else(|| self.dos_time()) {
             details.modified = Some(time);

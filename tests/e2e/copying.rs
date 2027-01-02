@@ -63,13 +63,26 @@ fn right_panel_copies_to_the_left() {
 fn copy_is_cancelled_by_a_key() {
     let world = World::new(&[]);
     world.dir.file("left/big", vec![1u8; 32 << 20]);
+    world.dir.forbid_cloning("left/big");
     let mut sc = world.start_two_panels();
     sc.select("big");
     sc.press(F5);
-    // The second Enter is already waiting when the first slice has been copied.
-    sc.press("\r\r");
+    // Esc is already waiting when the first slice has been copied.
+    sc.press(&format!("{ENTER}{ESC}"));
     sc.expect_status("Copy cancelled", YELLOW);
     assert!(!world.exists("right/big") && world.exists("left/big"));
+}
+
+#[test]
+fn repeated_enter_does_not_cancel_what_it_began() {
+    let world = World::new(&[]);
+    world.dir.file("left/big", vec![1u8; 32 << 20]);
+    world.dir.forbid_cloning("left/big");
+    let mut sc = world.start_two_panels();
+    sc.select("big");
+    sc.press(F5);
+    sc.press("\r\r");
+    sc.expect_status("Copied to big", GREEN);
 }
 
 #[test]
@@ -156,6 +169,25 @@ fn entries_are_moved_and_extracted_across_filesystems() {
     assert_eq!(read("dir/link"), "dir/inner");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn directory_is_not_moved_to_a_disk_mounted_in_it() {
+    let world = World::new(&["dir/"]);
+    world.dir.file("left/dir/inner", "data");
+    let disk = OtherFilesystem::mounted_at(world.dir.dir("left/dir/disk"));
+    std::fs::write(format!("{}/other", disk.path), "on the disk").unwrap();
+    let mut sc = world.start();
+    sc.press(TAB);
+    sc.command(&format!("cd {}", disk.path));
+    sc.press(TAB);
+    sc.select("dir");
+    sc.press_all(&[F6, ENTER]);
+    sc.expect_status("Move failed: cannot move dir into itself", RED);
+    assert_eq!(world.read("left/dir/inner"), "data");
+    assert_eq!(world.read("left/dir/disk/other"), "on the disk");
+    assert!(!world.exists("left/dir/disk/dir"));
+}
+
 #[test]
 fn broken_link_in_the_way_is_neither_followed_nor_replaced() {
     let world = World::new(&["a"]);
@@ -189,9 +221,10 @@ fn pipes_are_refused() {
 fn entries_copied_before_a_cancel_are_shown() {
     let world = World::new(&["a"]);
     world.dir.file("left/big", vec![1u8; 32 << 20]);
+    world.dir.forbid_cloning("left/big");
     let mut sc = world.start_two_panels();
     sc.press_all(&["*", F5]);
-    sc.press("\r\r");
+    sc.press(&format!("{ENTER}{ESC}"));
     sc.expect_status("Copy cancelled", YELLOW);
     assert!(world.exists("right/a") && !world.exists("right/big"));
     sc.expect_right(" a ");

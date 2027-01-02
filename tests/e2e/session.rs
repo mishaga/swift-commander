@@ -8,7 +8,7 @@ use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 use crate::grid::Grid;
-use crate::keys::{ENTER, ESC, F10};
+use crate::keys::{ENTER, ESC, F10, ctrl};
 use crate::screen::Screen;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -91,9 +91,17 @@ impl Session {
     /// Press one key and wait until its effect is completely drawn.
     pub fn press(&mut self, key: &str) {
         let before = self.screen.frames;
+        // The only key that has everything repainted along with what it does.
+        let repaints = key == ctrl('r');
+        if repaints {
+            self.screen.changing_until = usize::MAX;
+        }
         self.send(key);
         self.wait_for_frames(before + 1);
         self.refresh();
+        if repaints {
+            self.screen.changing_until = self.screen.frames - 1;
+        }
     }
 
     pub fn press_all(&mut self, keys: &[&str]) {

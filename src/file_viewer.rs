@@ -5,7 +5,7 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-use crate::utils::text;
+use crate::utils::{search_text, text};
 
 mod lines;
 mod seek;
@@ -122,7 +122,7 @@ pub struct FileViewer {
     /// `None` until a search matches; left untouched by a search that finds
     /// nothing. It outlives the search bar.
     pub match_hit: Option<Match>,
-    /// What `match_hit` is a match of.
+    /// What `match_hit` is a match of. Queries are kept the way `search_text` folds them.
     hit_query: String,
     /// Where the search began: the first match from here on is shown, as a line and
     /// a `char` in it. ↑ / ↓ move it along with the hit.
@@ -389,30 +389,36 @@ impl FileViewer {
         self.exhausted = None;
     }
 
-    /// Where `query` starts in the line at `index`, as `char` offsets, including the
+    /// Where `query` occurs in the line at `index`, see `occurrences`, including the
     /// matches that end in the next piece of a cut line.
-    fn occurrences_in(&mut self, index: usize, query: &str) -> Vec<usize> {
-        let overlap = query.chars().count().saturating_sub(1);
+    fn occurrences_in(&mut self, index: usize, query: &str) -> Vec<(usize, usize)> {
+        // A letter may have two marks of its own there.
+        let overlap = 3 * query.chars().count();
         let next = self.lines.get(index + 1).filter(|next| next.continues);
         let more: Option<String> = next.map(|next| next.text.chars().take(overlap).collect());
         match (self.lines.get(index), more) {
-            (Some(line), Some(more)) => occurrences(query, &format!("{}{more}", line.text)),
+            (Some(line), Some(more)) => {
+                let length = line.length;
+                let mut found = occurrences(query, &format!("{}{more}", line.text));
+                found.retain(|&(start, _)| start < length); // the others are the next one's
+                found
+            }
             (Some(line), None) => occurrences(query, &line.text),
             (None, _) => Vec::new(),
         }
     }
 
-    /// Make the occurrence at `place` the current hit and scroll so it is
+    /// Make the occurrence at `place` with `length` characters the current hit and scroll so it is
     /// on screen: its line at the top, and sideways (or
     /// down through a line that wraps past the whole viewport) as needed so
     /// the matched text itself is visible, not just its line.
-    fn show_hit(&mut self, query: &str, place: (usize, usize)) {
+    fn show_hit(&mut self, query: &str, place: (usize, usize), length: usize) {
         let (viewport, cols) = self.screen;
         let (line, start) = place;
         let hit = Match {
             line,
             start,
-            length: query.chars().count(),
+            length,
         };
         self.hit_query = query.to_string();
         let width = self.text_width(cols);
@@ -469,21 +475,23 @@ impl FileViewer {
     }
 }
 
-/// Where `query` occurs in `line`, ignoring case, as `char` offsets. Comparison
-/// folds each character individually, so a found range lines up one-to-one with
-/// what gets highlighted.
-fn occurrences(query: &str, line: &str) -> Vec<usize> {
-    let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
-    let haystack: Vec<char> = line.chars().map(lower).collect();
-    let needle: Vec<char> = query.chars().map(lower).collect();
+/// Where the folded `query` occurs in `line`: where each match starts and how long it is, in
+/// `char`s. Its length may differ from that of the query, see `search_text`.
+fn occurrences(query: &str, line: &str) -> Vec<(usize, usize)> {
+    let needle: Vec<char> = query.chars().collect();
     if needle.is_empty() {
         return Vec::new();
     }
+    let haystack = search_text::places(line);
+    let end_of = |index: usize| match haystack.get(index) {
+        Some(&(_, place)) => place,
+        None => line.chars().count(),
+    };
     haystack
         .windows(needle.len())
         .enumerate()
-        .filter(|(_, window)| *window == needle)
-        .map(|(start, _)| start)
+        .filter(|(_, window)| window.iter().map(|(ch, _)| ch).eq(&needle))
+        .map(|(index, window)| (window[0].1, end_of(index + needle.len()) - window[0].1))
         .collect()
 }
 

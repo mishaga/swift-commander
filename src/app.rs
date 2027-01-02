@@ -7,11 +7,11 @@
 //! responsive and the task cancellable) → otherwise block on `read_key()` →
 //! `handle(key)` → `render()`.
 //!
-//! Rendering is full-frame every iteration: `render_browser` rewrites every cell
+//! Rendering is full-frame every iteration: `render_browser` draws every cell
 //! (both panels' rows, the status bar), then modal overlays are drawn on top
-//! with `move_cursor`. `Terminal::present()` does *not* clear the screen —
-//! correctness relies on every cell being repainted each frame. This is why
-//! stacking overlays (e.g. the `ListPicker` on top of `InfoDialog`) leaves no
+//! with `move_cursor`. `Terminal::present()` sends only the rows that have changed, and
+//! does *not* clear the screen — correctness relies on every frame having every cell.
+//! This is why stacking overlays (e.g. the `ListPicker` on top of `InfoDialog`) leaves no
 //! artifacts when the top one closes.
 
 mod render;
@@ -25,6 +25,7 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use self::render::panel::Columns;
 use crate::dialogs::command_dialog::{CommandDialog, CommandOutcome};
 use crate::dialogs::conflict_dialog::{ConflictChoice, ConflictDialog, ConflictOutcome};
 use crate::dialogs::copy_dialog::{
@@ -41,9 +42,11 @@ use crate::dialogs::job::{Job, Pace};
 use crate::dialogs::link_dialog::{LinkDialog, LinkFocus, LinkKind, LinkOutcome};
 use crate::dialogs::list_picker::{ListPicker, PickerOutcome};
 use crate::dialogs::make_file_dialog::{MakeFileDialog, MakeFileFocus, MakeFileOutcome};
+use crate::dialogs::mask_dialog::{MaskDialog, MaskFocus, MaskOutcome};
 use crate::dialogs::mkdir_dialog::{MkdirDialog, MkdirFocus, MkdirOutcome};
 use crate::dialogs::open_job::OpenJob;
 use crate::dialogs::settings_dialog::{SettingsDialog, SettingsOutcome};
+use crate::dialogs::size_job::SizeJob;
 use crate::dialogs::text_field::TextField;
 use crate::dialogs::trash_job::TrashJob;
 use crate::dialogs::view_job::ViewJob;
@@ -55,7 +58,9 @@ use crate::sorting::Sorting;
 use crate::stop_signals;
 use crate::terminal::{self, Key, Terminal};
 use crate::utils::executable::{self, Output};
-use crate::utils::{fs_util, paths, system_accounts, text, trash};
+use crate::utils::mask::Mask;
+use crate::utils::tally::Tally;
+use crate::utils::{byte_size, fs_util, paths, system_accounts, text, trash};
 
 /// Severity of a status-bar notice; picks the bar's colour (green / amber / red)
 /// so the message reads as a confirmation, a refusal, or a failure.
@@ -71,19 +76,25 @@ const TASK_SLICE: Duration = Duration::from_millis(50);
 /// How long a task that waits for another program sleeps before it asks again,
 /// unless a key is pressed.
 const TASK_WAIT_MS: i32 = 10;
+/// How long Enter has to be let go of before it can cancel a task.
+const ENTER_PAUSE: Duration = Duration::from_millis(500);
 
 /// An operation in progress. It takes entries of the active panel and, if it writes any,
 /// puts them into the other one; neither can change meanwhile, as all keys go to the
 /// task.
 enum Task {
     Copy(Box<CopyJob>),
-    Delete(DeleteJob),
+    Delete(Box<DeleteJob>),
     Trash(Box<TrashJob>),
     Extract(Box<ExtractJob>),
     /// Opens an archive for the active panel.
     Open(Box<OpenJob>),
+    /// Opens the archive of a panel again, of the left one if so, as it has changed.
+    Reopen(Box<OpenJob>, bool),
     /// Unpacks a file for the viewer.
     View(Box<ViewJob>),
+    /// Counts what directories of the active panel hold.
+    Size(Box<SizeJob>),
     /// The viewer looks for a place in its file. It does that itself, as it is on the
     /// screen meanwhile. Any key ends it, but this one: held down, it would only
     /// have the same begun again and again.
@@ -95,11 +106,12 @@ impl Task {
     fn job<'a>(&'a self, viewer: Option<&'a FileViewer>) -> Option<&'a dyn Job> {
         Some(match self {
             Task::Copy(job) => job.as_ref(),
-            Task::Delete(job) => job,
+            Task::Delete(job) => job.as_ref(),
             Task::Trash(job) => job.as_ref(),
             Task::Extract(job) => job.as_ref(),
-            Task::Open(job) => job.as_ref(),
+            Task::Open(job) | Task::Reopen(job, _) => job.as_ref(),
             Task::View(job) => job.as_ref(),
+            Task::Size(job) => job.as_ref(),
             Task::Seek(_) => viewer?,
         })
     }
@@ -107,11 +119,12 @@ impl Task {
     fn job_mut<'a>(&'a mut self, viewer: Option<&'a mut FileViewer>) -> Option<&'a mut dyn Job> {
         Some(match self {
             Task::Copy(job) => job.as_mut(),
-            Task::Delete(job) => job,
+            Task::Delete(job) => job.as_mut(),
             Task::Trash(job) => job.as_mut(),
             Task::Extract(job) => job.as_mut(),
-            Task::Open(job) => job.as_mut(),
+            Task::Open(job) | Task::Reopen(job, _) => job.as_mut(),
             Task::View(job) => job.as_mut(),
+            Task::Size(job) => job.as_mut(),
             Task::Seek(_) => viewer?,
         })
     }
@@ -179,6 +192,10 @@ pub struct App {
     settings_dialog: Option<SettingsDialog>,
     /// `Some` while the Ctrl+O chooser of the active panel's order is open.
     sort_picker: Option<ListPicker>,
+    /// `Some` while the Ctrl+G "select by mask" dialog is open.
+    mask_dialog: Option<MaskDialog>,
+    /// The mask used last in this session, and whether it was for directories too.
+    last_mask: (String, bool),
     /// `Some` while the F5 copy / F6 move dialog is asking for a target name.
     copy_dialog: Option<CopyDialog>,
     /// `Some` while it is asked what to do about names that are taken there.
@@ -186,6 +203,9 @@ pub struct App {
     /// `Some` while a long operation is in progress, driven cooperatively by the
     /// run loop.
     task: Option<Task>,
+    /// When Enter begins to cancel the task. Before that it is the Enter that began the task,
+    /// pressed twice or held down. `None` until the progress box is about to be shown.
+    enter_cancels_from: Option<Instant>,
     /// A key that ended a `Task::Seek` and is still to be handled.
     next_key: Option<Key>,
     /// `Some` while the "run command" input dialog is open (opened by typing any
@@ -217,6 +237,7 @@ pub struct App {
 impl App {
     pub fn new() -> App {
         let cwd = std::env::current_dir().unwrap_or_else(|_| "/".into());
+        let cwd = paths::standardizing(cwd);
         let (settings, problem) = Settings::load();
         let panel = || {
             let panels = &settings.panels;
@@ -245,9 +266,12 @@ impl App {
             link_dialog: None,
             settings_dialog: None,
             sort_picker: None,
+            mask_dialog: None,
+            last_mask: (String::new(), false),
             copy_dialog: None,
             conflict_dialog: None,
             task: None,
+            enter_cancels_from: None,
             next_key: None,
             command_dialog: None,
             search_field: None,
@@ -353,11 +377,13 @@ impl App {
     /// and should not flash a progress box.
     fn start(&mut self, task: Task) {
         self.task = Some(task);
+        self.enter_cancels_from = None;
         self.work();
     }
 
     /// Work on the task in progress for a moment. Esc or Enter cancels it, unless
-    /// there is no room to show what would be cancelled.
+    /// there is no room to show what would be cancelled; Enter only after a pause, as it
+    /// is also what began the task.
     fn work(&mut self) {
         let Some(task) = self.task.as_mut() else {
             return;
@@ -380,13 +406,23 @@ impl App {
                 Pace::Waiting => TASK_WAIT_MS,
             };
             match self.term.read_key_if_ready(wait) {
-                Some(Key::Escape | Key::Enter) if !self.too_small => job.cancel(),
+                Some(Key::Escape) if !self.too_small => job.cancel(),
+                Some(Key::Enter) if !self.too_small => {
+                    let now = Instant::now();
+                    if self.enter_cancels_from.is_some_and(|from| from <= now) {
+                        job.cancel();
+                    } else if self.enter_cancels_from.is_some() {
+                        self.enter_cancels_from = Some(now + ENTER_PAUSE);
+                    }
+                }
                 Some(_) => break, // it may have been a resize
                 None => {}
             }
         }
         if job.is_finished() {
             self.finish_task();
+        } else if self.enter_cancels_from.is_none() {
+            self.enter_cancels_from = Some(Instant::now() + ENTER_PAUSE);
         }
     }
 
@@ -442,6 +478,8 @@ impl App {
         let task = match self.task.take() {
             Some(Task::View(job)) => return self.finish_unpacking(*job),
             Some(Task::Open(job)) => return self.finish_opening(*job),
+            Some(Task::Reopen(job, is_left)) => return self.finish_reopening(*job, is_left),
+            Some(Task::Size(job)) => return self.finish_counting(*job),
             Some(Task::Seek(_)) => return self.finish_seek(),
             Some(task) => task,
             None => return,
@@ -479,7 +517,10 @@ impl App {
                 job.root_count,
                 job.dest_name.clone(),
             ),
-            Task::View(_) | Task::Open(_) | Task::Seek(_) => return, // dealt with above
+            // Dealt with above.
+            Task::View(_) | Task::Open(_) | Task::Reopen(..) | Task::Size(_) | Task::Seek(_) => {
+                return;
+            }
         };
         self.notice = Some(if let Some(error) = error {
             (format!("{verb} failed: {error}"), NoticeKind::Error)
@@ -496,9 +537,21 @@ impl App {
                 Task::Delete(_) => format!("{done} {shown_name}"),
                 _ => format!("{done} to {shown_name}"),
             };
-            (message, NoticeKind::Success)
+            match &task {
+                Task::Extract(job) if let Some(loss) = &job.loss => {
+                    (format!("{message}, but {loss}"), NoticeKind::Warning)
+                }
+                _ => (message, NoticeKind::Success),
+            }
         });
         let succeeded = error.is_none() && !was_cancelled;
+        // Sizes stay in the active panel if its directories are either gone or as they were,
+        // so that one can go on deleting the largest.
+        let writes = matches!(task, Task::Copy(_) | Task::Extract(_));
+        if !succeeded || writes && self.other().path.starts_with(&self.active().path) {
+            self.active_mut().forget_sizes();
+        }
+        self.other_mut().forget_sizes();
         if succeeded && count == 1 && !matches!(task, Task::Delete(_) | Task::Trash(_)) {
             self.other_mut().reload_selecting(&name);
         } else {
@@ -765,7 +818,7 @@ impl App {
                 self.start(if to_trash {
                     Task::Trash(Box::new(TrashJob::new(paths)))
                 } else {
-                    Task::Delete(DeleteJob::new(paths))
+                    Task::Delete(Box::new(DeleteJob::new(paths)))
                 });
             }
         }
@@ -793,7 +846,7 @@ impl App {
             directory,
             &item.name,
             InfoKind::of(&item),
-            item.size.unwrap_or(0),
+            item.size,
             item.created,
             item.modified,
             item.perm,
@@ -1233,6 +1286,50 @@ impl App {
         }
     }
 
+    // MARK: - Marks
+
+    fn start_mask_dialog(&mut self) {
+        let (mask, directories) = &self.last_mask;
+        self.mask_dialog = Some(MaskDialog::new(mask, *directories));
+    }
+
+    fn handle_mask_dialog(&mut self, key: Key) {
+        let Some(dialog) = self.mask_dialog.as_mut() else {
+            return;
+        };
+        match dialog.handle(key) {
+            MaskOutcome::Stay => {}
+            MaskOutcome::Cancel => self.mask_dialog = None,
+            MaskOutcome::Confirm { mask, select } => {
+                self.last_mask = (dialog.field.text(), dialog.directories);
+                self.mask_dialog = None;
+                self.mark_by_mask(&mask, select);
+            }
+        }
+    }
+
+    /// Mark or unmark what matches `mask`, which `last_mask` has as text, and tell how many.
+    fn mark_by_mask(&mut self, mask: &Mask, select: bool) {
+        let directories = self.last_mask.1;
+        let changed = self.active_mut().mark_matching(mask, directories, select);
+        let text = &self.last_mask.0;
+        let verb = if select { "Selected" } else { "Deselected" };
+        self.notice = Some(match changed {
+            None => {
+                // The directories left out may be just what was looked for.
+                let what = if directories { "Nothing" } else { "No file" };
+                (format!("{what} matches {text}"), NoticeKind::Warning)
+            }
+            Some(0) => {
+                let state = if select { "already" } else { "not" };
+                let notice = format!("What matches {text} is {state} selected");
+                (notice, NoticeKind::Warning)
+            }
+            Some(1) => (format!("{verb} 1 entry"), NoticeKind::Success),
+            Some(count) => (format!("{verb} {count} entries"), NoticeKind::Success),
+        });
+    }
+
     // MARK: - Run command
 
     /// Open the little "Command:" prompt for the active panel — empty (Ctrl+C)
@@ -1388,6 +1485,10 @@ impl App {
     // MARK: - Key dispatch
 
     fn handle(&mut self, key: Key) {
+        // Whatever is open: the output of a program in the background may be all over it.
+        if key == Key::Ctrl('r') {
+            self.term.forget_screen();
+        }
         // The terminal is gone, whatever is open: no dialog could ever be closed.
         if key == Key::Eof {
             self.running = false;
@@ -1419,6 +1520,8 @@ impl App {
             self.handle_settings_dialog(key);
         } else if self.sort_picker.is_some() {
             self.handle_sort_picker(key);
+        } else if self.mask_dialog.is_some() {
+            self.handle_mask_dialog(key);
         } else if self.main_help_dialog.is_some() {
             self.handle_main_help_dialog(key);
         } else if self.viewer_help_dialog.is_some() {
@@ -1485,11 +1588,11 @@ impl App {
             false
         } else if let Some(d) = &self.link_dialog {
             d.focus == LinkFocus::Name
-        } else if self.settings_dialog.is_some()
-            || self.sort_picker.is_some()
-            || self.main_help_dialog.is_some()
-            || self.viewer_help_dialog.is_some()
-        {
+        } else if self.settings_dialog.is_some() || self.sort_picker.is_some() {
+            false
+        } else if let Some(d) = &self.mask_dialog {
+            d.focus == MaskFocus::Field
+        } else if self.main_help_dialog.is_some() || self.viewer_help_dialog.is_some() {
             false
         } else if self.viewer_search_field.is_some() {
             true
@@ -1548,7 +1651,8 @@ impl App {
             Key::Char('/') | Key::Ctrl('s') => self.start_search(),
             Key::Function(1) => self.main_help_dialog = Some(HelpDialog::main()),
             Key::Function(2) => self.start_info_dialog(),
-            Key::Function(3) => self.open_viewer(),
+            Key::Function(3) if marked > 1 => self.count_sizes(),
+            Key::Function(3) => self.view_or_count(),
             Key::Function(4) => self.start_edit(),
             Key::Ctrl('t') => self.start_make_file_dialog(),
             // Not F11: macOS (Show Desktop) and most Linux terminals (full
@@ -1558,7 +1662,8 @@ impl App {
             Key::Ctrl('c') => self.start_command_dialog(""),
             Key::Ctrl('h') => self.human_sizes = !self.human_sizes,
             Key::Ctrl('o') => self.start_sort_picker(),
-            Key::Ctrl(digit @ '1'..='6') => self.columns.toggle(digit as usize - '1' as usize),
+            Key::Ctrl('g') => self.start_mask_dialog(),
+            Key::Ctrl(digit @ '1'..='6') => self.toggle_column(digit as usize - '1' as usize),
             Key::Function(5) => self.start_copy_dialog(),
             Key::Function(6) => self.start_move_dialog(),
             Key::Function(7) => self.start_mkdir_dialog(),
@@ -1570,6 +1675,30 @@ impl App {
             // character that opened it.
             Key::Char(ch) => self.start_command_dialog(&ch.to_string()),
             _ => {}
+        }
+    }
+
+    /// Show or hide a column, and tell if there is no room for it.
+    fn toggle_column(&mut self, index: usize) {
+        self.columns.toggle(index);
+        let columns = Columns {
+            shown: self.columns,
+            human_sizes: self.human_sizes,
+        };
+        let left = self.term.cols / 2;
+        let width = if self.active_is_left {
+            left
+        } else {
+            self.term.cols - left
+        };
+        let mut fitting = columns.fitting(self.active(), width).shown;
+        let [wanted, shown] = [&mut self.columns, &mut fitting].map(|columns| {
+            let column = columns.switches().into_iter().nth(index);
+            column.map(|(title, is_shown)| (title, *is_shown))
+        });
+        if let (Some((title, true)), Some((_, false))) = (wanted, shown) {
+            let notice = format!("No room for the column {title}");
+            self.notice = Some((notice, NoticeKind::Warning));
         }
     }
 
@@ -1732,6 +1861,66 @@ impl App {
         }
     }
 
+    /// F3 on a single entry: count a directory, view anything else.
+    fn view_or_count(&mut self) {
+        match self.active().selected_item() {
+            Some(item) if item.is_dir && item.name != ".." => self.count_sizes(),
+            _ => self.open_viewer(),
+        }
+    }
+
+    /// Count what the marked entries hold, or the one under the cursor. An archive has the
+    /// sizes in memory.
+    fn count_sizes(&mut self) {
+        let operands = self.operands();
+        let Some(first) = operands.first() else {
+            return;
+        };
+        let panel = self.active();
+        if let Some(archive) = &panel.archive {
+            let archive = Rc::clone(archive);
+            let tally = archive.count(&panel.inner_path, &operands);
+            self.show_sizes(tally, &first.name, operands.len(), 0);
+        } else {
+            let paths = operands.iter().map(|item| panel.path.join(&item.name));
+            let job = SizeJob::new(paths.collect());
+            self.start(Task::Size(Box::new(job)));
+        }
+    }
+
+    fn finish_counting(&mut self, job: SizeJob) {
+        if job.was_cancelled {
+            self.active_mut().show_sizes(job.tally.sizes);
+            self.notice = Some(("Counting cancelled".to_string(), NoticeKind::Warning));
+        } else {
+            self.show_sizes(job.tally, &job.name, job.root_count, job.unreadable);
+        }
+    }
+
+    /// Show what was counted in the panel, and the total in the status bar. `name` is that
+    /// of the only entry, if `count` is 1.
+    fn show_sizes<Id>(&mut self, tally: Tally<Id>, name: &OsStr, count: usize, unreadable: usize) {
+        let what = match count {
+            1 => fs_util::to_string(name),
+            _ => format!("{count} items"),
+        };
+        let size = byte_size::human(tally.total);
+        let files = match tally.files {
+            1 => "1 file".to_string(),
+            files => format!("{files} files"),
+        };
+        self.notice = Some(match unreadable {
+            0 => (format!("{what}: {size} in {files}"), NoticeKind::Success),
+            _ => {
+                let entries = if unreadable == 1 { "entry" } else { "entries" };
+                let problem = format!("{unreadable} {entries} cannot be read");
+                let message = format!("{what}: at least {size} in {files}, {problem}");
+                (message, NoticeKind::Warning)
+            }
+        });
+        self.active_mut().show_sizes(tally.sizes);
+    }
+
     /// Open the selected entry in the text viewer, but only if it is a file.
     /// Real files are read lazily from disk; files inside an archive are unpacked
     /// into a temporary one first. Directories and symlinks pointing to
@@ -1780,8 +1969,52 @@ impl App {
     /// Re-read both panels from disk (or their archive), picking up changes made
     /// outside `sc`. Each cursor stays on its entry, see `Panel::reload`.
     fn refresh_panels(&mut self) {
-        self.left.reload();
-        self.right.reload();
+        for panel in [&mut self.left, &mut self.right] {
+            panel.forget_sizes();
+            panel.reload();
+        }
+        self.reopen_changed(&[true, false]);
+    }
+
+    /// Open the archive of a panel again if it is not what it was: the listing is only in
+    /// memory. `sides` are the panels to look at, true for the left one. There is one task
+    /// at a time, so the next panel gets its turn when that is over.
+    fn reopen_changed(&mut self, sides: &[bool]) {
+        for &is_left in sides {
+            let panel = if is_left { &self.left } else { &self.right };
+            if let Some(archive) = &panel.archive
+                && archive.is_outdated()
+                && let Some(job) = OpenJob::new(&archive.path)
+            {
+                self.start(Task::Reopen(Box::new(job), is_left));
+                return;
+            }
+        }
+    }
+
+    /// Show what the archive has now; if it cannot be read any more, leave it. After a
+    /// cancel the old listing stays.
+    fn finish_reopening(&mut self, job: OpenJob, is_left: bool) {
+        if job.was_cancelled {
+            self.notice = Some(("Opening cancelled".to_string(), NoticeKind::Warning));
+            return;
+        }
+        let panel = if is_left {
+            &mut self.left
+        } else {
+            &mut self.right
+        };
+        match job.reader {
+            Some(reader) => panel.replace_archive(reader),
+            None => panel.exit_archive(),
+        }
+        if let Some(problem) = job.error {
+            self.notice = Some((problem, NoticeKind::Warning));
+        }
+        if is_left {
+            // Not the left one again: an archive being written would never let us go.
+            self.reopen_changed(&[false]);
+        }
     }
 
     // MARK: - Incremental search
@@ -1967,12 +2200,11 @@ fn has_operators(command: &str) -> bool {
 }
 
 /// The display name of a browser key whose command acts on a single entry
-/// (info, view, edit, link), or `None` for every other key. `handle_browser`
+/// (info, edit, link), or `None` for every other key. `handle_browser`
 /// refuses these while several entries are marked.
 fn single_entry_command(key: Key) -> Option<&'static str> {
     match key {
         Key::Function(2) => Some("F2"),
-        Key::Function(3) => Some("F3"),
         Key::Function(4) => Some("F4"),
         Key::Ctrl('l') => Some("Ctrl+L"),
         _ => None,

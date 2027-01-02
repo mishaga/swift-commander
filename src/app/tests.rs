@@ -83,6 +83,7 @@ fn handlers_ignore_keys_when_their_dialog_is_closed() {
     app.start_viewer_search();
     app.perform_extract(Vec::new());
     app.handle_sort_picker(Key::Enter);
+    app.handle_mask_dialog(Key::Enter);
     app.work();
     app.finish_task();
     assert!(app.notice.is_none() && app.viewer_search_field.is_none());
@@ -158,6 +159,12 @@ fn paste_goes_only_where_text_is_typed() {
     app.settings_dialog = Some(SettingsDialog::new(&Settings::default()));
     assert_eq!(app.paste_target(), PasteTarget::Nothing);
     app.settings_dialog = None;
+
+    app.mask_dialog = Some(MaskDialog::new("", false));
+    assert_eq!(app.paste_target(), PasteTarget::Field);
+    app.handle(Key::Tab);
+    assert_eq!(app.paste_target(), PasteTarget::Nothing);
+    app.mask_dialog = None;
 
     app.delete_dialog = Some(DeleteDialog::new(Vec::new(), false, false));
     app.paste("x\n");

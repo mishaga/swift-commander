@@ -72,6 +72,9 @@ fn work_is_done_in_slices_with_progress() {
     scan(&mut j);
     assert_eq!(j.fraction(), 0.0);
     j.pump(1); // opens the file, which costs more than that
+    let (input, output) = (File::open(dir.join("a")), File::create(dir.join("b")));
+    // Not as a clone, which has no slices.
+    j.copying = Some(FileCopy::streaming(input.unwrap(), output.unwrap()));
     j.pump(250);
     assert_eq!((j.copied_bytes, j.fraction()), (250, 0.25));
     assert!(!j.is_finished);
@@ -124,6 +127,7 @@ fn cancel_removes_only_the_unfinished_destination() {
     let dir = TempDir::new();
     dir.file("a", "done");
     dir.file("b", vec![0u8; 1000]);
+    dir.forbid_cloning("b");
     let mut j = job(&dir, &[("a", "to-a"), ("b", "to-b")], false);
     while j.copied_bytes < 100 {
         j.pump(50);
@@ -172,16 +176,17 @@ fn stream_errors_fail_the_job() {
 
     let mut j = job(&dir, &[("a", "b")], false);
     scan(&mut j);
-    j.input = Some(File::open(dir.path()).unwrap()); // a directory opens but cannot be read
-    j.output = Some(File::create(dir.join("b")).unwrap());
+    let directory = File::open(dir.path()).unwrap(); // opens but cannot be read
+    let output = File::create(dir.join("b")).unwrap();
+    j.copying = Some(FileCopy::streaming(directory, output));
     j.current_name = "b".to_string();
     run(&mut j);
     assert_eq!(j.error.as_deref(), Some("cannot read b: Is a directory"));
 
     let mut j = job(&dir, &[("a", "b")], false);
     scan(&mut j);
-    j.input = Some(File::open(&file).unwrap());
-    j.output = Some(File::open(&file).unwrap()); // opened for reading only
+    let open = || File::open(&file).unwrap(); // for reading only
+    j.copying = Some(FileCopy::streaming(open(), open()));
     j.current_name = "b".to_string();
     run(&mut j);
     assert_eq!(
@@ -339,6 +344,7 @@ fn partial_tree_is_removed_in_steps() {
         dir.file(&format!("src/a/{i}"), "");
     }
     dir.file("src/b", vec![0u8; 1000]);
+    dir.forbid_cloning("src/b");
     let mut j = job(&dir, &[("src", "dst")], true);
     while j.copied_bytes == 0 {
         j.pump(100);
@@ -353,6 +359,106 @@ fn partial_tree_is_removed_in_steps() {
     assert_eq!(j.error, None);
     assert!(!fs_util::entry_exists(dir.join("dst")));
     assert!(fs_util::entry_exists(dir.join("src/a/499")));
+}
+
+/// Names in `dir` of one file: how many there are, and whether they are really one.
+fn are_linked(dir: &TempDir, names: &[&str]) -> bool {
+    let metas = names.iter().map(|n| fs::metadata(dir.join(n)).unwrap());
+    let ids: Vec<_> = metas.map(|m| (m.ino(), m.nlink())).collect();
+    ids.iter().all(|id| *id == (ids[0].0, names.len() as u64))
+}
+
+#[test]
+fn hard_links_stay_linked_among_the_copies() {
+    for is_move in [false, true] {
+        let dir = TempDir::new();
+        dir.file("one", "data");
+        dir.dir("tree/sub");
+        for name in ["tree/two", "tree/sub/three", "outside"] {
+            fs::hard_link(dir.join("one"), dir.join(name)).unwrap();
+        }
+        let pairs = [("one", "to-one"), ("tree", "to-tree")];
+        let mut j = job(&dir, &pairs, is_move);
+        scan(&mut j);
+        assert_eq!(j.total_bytes, 4);
+        run(&mut j);
+        assert_eq!((j.error.as_deref(), j.copied_bytes), (None, 4));
+        let copies = ["to-one", "to-tree/two", "to-tree/sub/three"];
+        assert!(are_linked(&dir, &copies));
+        assert_eq!(fs::read(dir.join("to-tree/two")).unwrap(), b"data");
+        assert_eq!(fs_util::entry_exists(dir.join("tree")), !is_move);
+        assert_eq!(fs::read(dir.join("outside")).unwrap(), b"data");
+    }
+}
+
+#[test]
+fn hard_link_that_cannot_be_made_becomes_a_copy() {
+    let dir = TempDir::new();
+    dir.file("src/a", "data");
+    fs::hard_link(dir.join("src/a"), dir.join("src/b")).unwrap();
+    let mut j = job(&dir, &[("src", "dst")], true);
+    scan(&mut j);
+    for op in &mut j.ops {
+        if let Op::HardLink { original, .. } = op {
+            *original = dir.join("gone").into();
+        }
+    }
+    run(&mut j);
+    assert_eq!((j.error.as_deref(), j.copied_bytes), (None, 8));
+    assert_eq!(j.fraction(), 1.0);
+    assert_eq!(fs::read(dir.join("dst/b")).unwrap(), b"data");
+    assert!(!fs_util::entry_exists(dir.join("src")));
+}
+
+#[test]
+fn hard_links_survive_that_their_copies_replace_something() {
+    let dir = TempDir::new();
+    dir.file("file", "new");
+    dir.dir("tree");
+    for name in ["tree/a", "last"] {
+        fs::hard_link(dir.join("file"), dir.join(name)).unwrap();
+    }
+    let other = dir.file("tree/x", "other");
+    fs::hard_link(other, dir.join("x")).unwrap();
+    let sources = ["file", "tree", "last", "x"];
+    for name in sources {
+        dir.file(&format!("to/{name}"), "old");
+    }
+    let requests = sources.map(|name| {
+        let dest = PathBuf::from(dir.join(&format!("to/{name}")));
+        CopyRequest {
+            source: dir.join(name).into(),
+            replaces: Some(EntryId::of(&fs::symlink_metadata(&dest).unwrap())),
+            dest,
+            is_dir: false,
+        }
+    });
+    let mut j = CopyJob::of_requests(requests.into(), false);
+    run(&mut j);
+    assert_eq!(j.error, None);
+    assert_eq!(names(&dir), ["file", "last", "tree", "x"]);
+    assert!(are_linked(&dir, &["to/file", "to/tree/a", "to/last"]));
+    assert!(are_linked(&dir, &["to/tree/x", "to/x"]));
+    assert_eq!(fs::read(dir.join("to/last")).unwrap(), b"new");
+}
+
+/// A locked original gives a copy that is not locked, and can be removed.
+#[cfg(target_os = "macos")]
+#[test]
+fn copy_of_a_locked_file_is_not_locked() {
+    use std::os::macos::fs::MetadataExt as _;
+    let dir = TempDir::new();
+    dir.file("a", "1");
+    tool(&dir.path(), "chflags", &["uchg,hidden", "a"]);
+    let mut j = job(&dir, &[("a", "b")], false);
+    run(&mut j);
+    tool(&dir.path(), "chflags", &["nouchg", "a"]);
+    assert_eq!(j.error, None);
+    let flags = fs::metadata(dir.join("b")).unwrap().st_flags();
+    assert_eq!(
+        flags & (libc::UF_IMMUTABLE | libc::UF_HIDDEN),
+        libc::UF_HIDDEN
+    );
 }
 
 /// A job that puts `source` in the place of what is at `dest`.
@@ -416,6 +522,7 @@ fn entry_of_any_kind_is_replaced() {
 fn replaced_entry_survives_a_cancel_and_a_failure() {
     let dir = TempDir::new();
     dir.file("big", vec![0u8; 1000]);
+    dir.forbid_cloning("big");
     dir.file("to/x/old", "old");
     let mut j = replacing(&dir, "big", "to/x", false);
     while j.copied_bytes == 0 {
@@ -503,4 +610,56 @@ fn directory_can_replace_one_inside_itself() {
     assert!(j.error.is_some());
     assert!(fs_util::entry_exists(dir.join("x/to/x/to/x/old")));
     assert_eq!(FileItem::list(dir.join("x/to")).len(), 1 + 1);
+}
+
+#[test]
+fn what_changes_during_a_move_stays() {
+    let dir = TempDir::new();
+    for name in ["same", "grown", "sub/same", "other/same"] {
+        dir.file(&format!("src/{name}"), "1");
+    }
+    let mut j = job(&dir, &[("src", "dst")], true);
+    while !matches!(j.stage, Stage::Removing(_)) {
+        j.pump(1);
+    }
+    dir.file("src/grown", "12");
+    dir.file("src/sub/new", "");
+    dir.file("src/new dir/file", "");
+    run(&mut j);
+    let error = j.error.unwrap();
+    assert!(error.starts_with("copied, but source not removed: "));
+    assert!(error.ends_with(" (and 2 more) is new or has changed meanwhile"));
+    let exists = |name: &str| fs_util::entry_exists(dir.join(name));
+    for name in ["grown", "sub/new", "new dir/file"] {
+        assert!(exists(&format!("src/{name}")), "{name}");
+    }
+    for name in ["same", "sub/same", "other"] {
+        assert!(!exists(&format!("src/{name}")), "{name}");
+        assert!(exists(&format!("dst/{name}")), "{name}");
+    }
+}
+
+#[test]
+fn directory_is_not_moved_into_itself() {
+    let dir = TempDir::new();
+    dir.file("a", "");
+    dir.file("src/sub/file", "");
+    dir.symlink("src/sub", "link");
+    for place in ["src", "src/sub", "link"] {
+        // Neither by renaming nor by copying, and what comes first stays as well.
+        for renames in [false, true] {
+            let (a, src) = (format!("{place}/a"), format!("{place}/src"));
+            let mut j = job(&dir, &[("a", &a), ("src", &src)], true);
+            j.renames = renames;
+            run(&mut j);
+            assert_eq!(j.error.as_deref(), Some("cannot move src into itself"));
+            assert!(fs_util::entry_exists(dir.join("a")));
+            assert!(!fs_util::entry_exists(dir.join(&src)));
+        }
+    }
+    // A link to the place is not the place.
+    let mut j = job(&dir, &[("link", "link/link")], true).renaming_first();
+    run(&mut j);
+    assert_eq!(j.error, None);
+    assert!(fs_util::entry_exists(dir.join("src/sub/link")));
 }

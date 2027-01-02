@@ -165,3 +165,19 @@ fn write_protected_directory_is_moved_with_its_mode() {
     assert_eq!(mode(dst), 0o555);
     dir.chmod("to/locked", 0o755);
 }
+
+#[test]
+fn free_space_is_that_of_the_disk() {
+    let dir = TempDir::new();
+    let free = free_space(Path::new(&dir.path())).unwrap();
+    let output = std::process::Command::new("df")
+        .args(["-Pk", &dir.path()])
+        .output()
+        .unwrap();
+    let output = String::from_utf8(output.stdout).unwrap();
+    let row = output.lines().nth(1).unwrap();
+    let available: u64 = row.split_whitespace().nth(3).unwrap().parse().unwrap();
+    // Others write to the disk meanwhile.
+    assert!(free.abs_diff(available * 1024) < 1 << 30, "{free}: {row}");
+    assert_eq!(free_space(Path::new(&dir.join("none"))), None);
+}

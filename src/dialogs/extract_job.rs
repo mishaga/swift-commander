@@ -2,7 +2,7 @@
 //! filesystem. They are unpacked together next to where they go, and then moved there
 //! one by one, so a failure or a cancel usually leaves none of them.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -13,7 +13,7 @@ use super::copy_job::CopyJob;
 use super::job::{Job, Pace, Progress};
 use crate::archive_reader::{ArchiveReader, Extraction};
 use crate::utils::removal::Removal;
-use crate::utils::{fs_util, paths};
+use crate::utils::{fs_util, paths, search_text};
 
 /// Most bytes of names given to one run of the tool: the system limits how long its
 /// arguments may be (to 1 MB on macOS, with the environment).
@@ -28,12 +28,17 @@ pub struct ExtractJob {
     pub dest_name: OsString,
     pub was_cancelled: bool,
     pub error: Option<String>,
+    /// What is missing although nothing has failed, see `Extraction::loss`.
+    pub loss: Option<String>,
     is_finished: bool,
 
     reader: Rc<ArchiveReader>,
     /// Entries still to be unpacked, those of each run of the tool together. Nearly
     /// always there is just one.
     batches: vec::IntoIter<Vec<CopyRequest>>,
+    /// Two names to be given that differ only in case, until it is known that the disk has
+    /// room for both.
+    twins: Option<(OsString, OsString)>,
     /// The entries being unpacked. Empty once that is done.
     batch: Vec<CopyRequest>,
     /// The tool unpacking them into a temporary directory, which stays until all of
@@ -66,7 +71,9 @@ impl ExtractJob {
                 .unwrap_or_default(),
             was_cancelled: false,
             error: None,
+            loss: None,
             is_finished: false,
+            twins: twins(&requests),
             total_bytes: reader.size_of(requests.iter().map(|r| r.source.as_path())),
             reader,
             batches: batches(requests, MAX_NAMES).into_iter(),
@@ -130,7 +137,17 @@ impl ExtractJob {
         // All of them go to the same directory.
         let place = batch.first().and_then(|r| r.dest.parent());
         let place = place.unwrap_or(Path::new("/"));
-        self.extraction = Some(Extraction::start(&self.reader, &entries, place)?);
+        if let Some((one, other)) = self.twins.take()
+            && fs_util::ignores_case(place).unwrap_or(false)
+        {
+            let (one, other) = (fs_util::to_string(one), fs_util::to_string(other));
+            return Err(format!(
+                "{one} and {other} differ only in case, extract them one by one"
+            ));
+        }
+        let extraction = Extraction::start(&self.reader, &entries, place)?;
+        self.loss = self.loss.take().or(extraction.loss.clone());
+        self.extraction = Some(extraction);
         self.batch = batch;
         Ok(Pace::Busy)
     }
@@ -185,18 +202,37 @@ impl ExtractJob {
     }
 }
 
+/// Two of the names `requests` ask for that differ only in case.
+fn twins(requests: &[CopyRequest]) -> Option<(OsString, OsString)> {
+    let mut seen = HashMap::new();
+    requests.iter().find_map(|request| {
+        let name = paths::last_component(&request.dest);
+        let other = seen.insert(folded(&request.dest), name.clone())?;
+        (other != name).then_some((other, name))
+    })
+}
+
+fn folded(path: &Path) -> String {
+    search_text::folded(&path.to_string_lossy())
+}
+
 /// Divide `requests` so that the names in each part take at most `limit` bytes, unless
-/// it is a single one.
+/// it is a single one. Entries whose names in the archive differ only in case are not unpacked
+/// together: one may end up in the place of the other.
 fn batches(requests: Vec<CopyRequest>, limit: usize) -> Vec<Vec<CopyRequest>> {
     let mut batches: Vec<Vec<CopyRequest>> = Vec::new();
     let mut used = 0;
+    let mut names = HashSet::new();
     for request in requests {
         let length = request.source.as_os_str().len() + NAME_OVERHEAD;
         used += length;
         match batches.last_mut() {
-            Some(batch) if used <= limit => batch.push(request),
+            Some(batch) if used <= limit && names.insert(folded(&request.source)) => {
+                batch.push(request);
+            }
             _ => {
                 used = length;
+                names = HashSet::from([folded(&request.source)]);
                 batches.push(vec![request]);
             }
         }

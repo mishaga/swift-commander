@@ -5,7 +5,8 @@ pub fn human(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
     let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
+    // What would be rounded up to 1024 is one of the next unit.
+    while value >= 1023.95 && unit < UNITS.len() - 1 {
         value /= 1024.0;
         unit += 1;
     }
@@ -25,11 +26,12 @@ pub fn compact(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["K", "M", "G", "T", "P"];
     let mut value = bytes as f64 / 1024.0;
     let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
+    // As above, but larger values are rounded to whole numbers.
+    while value >= 1023.5 && unit < UNITS.len() - 1 {
         value /= 1024.0;
         unit += 1;
     }
-    if value >= 10.0 {
+    if value >= 9.95 {
         format!("{}{}", value.round() as u64, UNITS[unit])
     } else {
         format!("{value:.1}{}", UNITS[unit])

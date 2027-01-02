@@ -44,8 +44,11 @@ Things to know before changing them:
   work as in real life.
 - `Session::press` returns once the key's effect is fully drawn: it sends SIGWINCH and
   waits for the *next* frame to start. Never add sleeps; use `expect*` / `wait_until`.
-- `Screen` fails a test when a frame leaves a cell unpainted or prints past the edge, so
-  every end-to-end test also checks the full-repaint and width rules below.
+- `Screen` fails a test when a whole frame leaves a cell unpainted, or one with changes only a
+  part of a row, or when it prints past the edge, so
+  every end-to-end test also checks the full-repaint and width rules below. The SIGWINCH of `press`
+  has everything repainted, which must change nothing: otherwise the frames before it have left
+  something out (`check_unchanged`). Hence `expect*` see the screen as the partial frames made it.
 - Anything that depends on environment variables or the current directory belongs in the
   end-to-end tests: the unit tests share one process.
 - `zip`, `unzip` and `tar` must be installed. Moves across filesystems use a temporary
@@ -61,10 +64,11 @@ it for up to 50 ms (keeps the UI responsive and the task cancellable) → otherw
 `term.read_key()` → `handle(key)` → `render()`.
 
 A `Task` is a copy, a deletion, a move to the Trash, an extraction, the opening of an archive, the unpacking of a file to
-view, or the viewer looking for the end of its file or a match; each implements `Job`
+view, the counting of directories, or the viewer looking for the end of its file or a match; each implements `Job`
 ([src/dialogs/job.rs](src/dialogs/job.rs)). `App::start` gives a new one its first slice at
 once, so that a short operation never flashes a progress box, and `App::work` looks for a
-cancel key after every `advance()` — hence a step must stay small. Nothing that may take
+cancel key after every `advance()` — hence a step must stay small. Enter counts as one only after
+`ENTER_PAUSE` without it: pressed twice or held down, the Enter that began the task would end it. Nothing that may take
 long (removing a tree, walking one, waiting for a tool) belongs outside a job. That includes
 cleaning up: after `cancel()` or a failure a job goes on until `is_finished()`, removing its
 leftovers bit by bit (`Removal::of_leftovers`), without a Cancel button (`Progress::can_cancel`).
@@ -80,10 +84,14 @@ flag; the loop then cancels the task, which removes what it left unfinished, and
 exits at once; it also does when the loop has not responded for two seconds (`alarm`), as
 while a `mkdir` of the command prompt hangs.
 
-Rendering is **full-frame every iteration**: `render_browser` rewrites every cell
+Rendering is **full-frame every iteration**: `render_browser` draws every cell
 (both panels' rows, status bar), then modal overlays are drawn on top with
-`move_cursor`. `Terminal::present()` does *not* clear the screen — correctness relies on
-every cell being repainted each frame. This is why stacking overlays (e.g. the
+`move_cursor`. `Terminal::present()` takes the frame apart by rows (`rows_of`) and sends only those
+that differ from the last frame, each as a whole with the overlay on it. So every piece of a frame
+must start with `move_cursor` and stay in its row. Everything is sent after `forget_screen`: on a
+SIGWINCH, after `resume`, after a failed write and on `Ctrl+R`, which is how the user gets rid of the
+output of other programs. The screen is *not* cleared — correctness relies on
+every frame having every cell. This is why stacking overlays (e.g. the
 `ListPicker` on top of `InfoDialog`) leaves no artifacts when the top one closes.
 
 ### Modal dialogs
@@ -108,6 +116,9 @@ by `style::REVERSE`, so the focused control must be the first thing drawn revers
 panel, `render/viewer.rs` the F3 viewer, `render/dialogs.rs` the dialogs, and
 `render/overlay.rs` holds what those share (the box, button rows, list scrolling).
 
+In a narrow panel columns are left out until a name gets `MIN_NAME_WIDTH` (`Columns::fitting`); the
+settings and `App::columns` do not change by that. The status bar shows a name that is cut.
+
 The dialogs' render functions are **free functions, not methods**. That is deliberate: the
 overlay chain needs `&mut` on one dialog while reading other parts of `App`, and
 `move_cursor` is a free function for the same reason. Taking the dialog by
@@ -129,7 +140,9 @@ path out of that text. `TextField` keeps such bytes too: `name()` is the exact c
 
 `Panel::reload` is where entries are filtered and ordered (`Sorting`,
 [src/sorting.rs](src/sorting.rs)); the listings themselves come in no particular order. It
-also leaves a directory or an archive that is gone.
+also leaves a directory or an archive that is gone, and asks for the free space on the disk, which
+`border_bottom` shows next to the marks (not every frame: a dead network disk would hang each). An archive that has changed is opened again by
+`App::refresh_panels` (`Task::Reopen`), as its listing is only in memory.
 
 Most mutating operations guard on `active().archive.is_none()` (you can't write into an
 archive). The exception is **F5 copy**: when the source panel is inside an archive it
@@ -175,7 +188,7 @@ from the tool's standard output, so that a symlink in an archive shows no file o
 file is removed as soon as it is open. Dropping it kills the whole process group (GNU
 tar has a decompressor working for it) and removes the directory.
 
-Archives are untrusted input, and four rules keep the tools in check:
+Archives are untrusted input, and six rules keep the tools in check:
 
 - **Member names go to a tool only through `ArchiveReader::pattern`.** `unzip` and
   libarchive match them as globs (`a[1].txt` would find `a1.txt`), GNU tar literally, so
@@ -186,6 +199,12 @@ Archives are untrusted input, and four rules keep the tools in check:
 - **The exit status counts** as well as what materialised: a member with a bad checksum is
   written out all the same. `unzip` status 1 is only a warning. A failed extraction leaves
   nothing behind.
+- **Complaints are read from a pipe as they come** (`Tool::try_wait`): a full pipe would stop
+  the tool, and a file would stay empty on a full disk, just when the reason is needed. Only
+  the known `REASONS` are shown, hence `speak_english` for every tool.
+- **Names may differ only in case**, and then one file takes the place of the other on most disks of
+  a Mac. `ExtractJob` refuses two such names for the entries asked for (`twins`), does not unpack
+  such entries in one run, and reports what was lost in a directory (`Extraction::loss`).
 - **Names are printed escaped** by both tars (`\\`, `\320`); `unescape` undoes that.
 
 Three things about tar shape the code and are easy to regress:
@@ -249,7 +268,18 @@ of them (or `text::printable`).
   Directory modes and timestamps are applied last (`Op::StampDir`). A move flushes every
   copy, and fails if that does, before the first source is removed. A move is always this job
   too: with `renaming_first` it renames what stays within the filesystem, one root per step,
-  and such a root is not in `roots`, so that a cancel does not remove it.
+  and such a root is not in `roots`, so that a cancel does not remove it. Only what was
+  scanned and is still the same (`Stamp`: kind, size, mtime) is removed from the sources, never
+  a whole tree blindly. A directory is not moved into itself (`check_places`): with a disk mounted
+  in it the system does not prevent that.
+- `FileCopy` ([src/utils/file_copy.rs](src/utils/file_copy.rs)) copies the content of each file for
+  it: as a clone (`fclonefileat`, `FICLONE`), which is one step of any size, else by `copy_file_range`
+  on Linux, else through a buffer, to which every failure falls back. On macOS the clone needs
+  `CLONE_NOFOLLOW`, or it writes through a broken link at the destination, and a file with flags
+  such as "locked" is not cloned, as the clone would have them. Holes are found by the zeros read,
+  deliberately not by `SEEK_HOLE`. A test of what happens in the middle of a file has to call
+  `TempDir::forbid_cloning`. Further names of a file (`Op::HardLink`) are linked to its first copy
+  in the same job, and copied if that fails.
 - `ConflictDialog` ([src/dialogs/conflict_dialog.rs](src/dialogs/conflict_dialog.rs)) opens after
   the copy dialog if destinations are taken, and turns the answers into `CopyRequest`s before
   anything is touched. `replaces` holds the identity (`EntryId`) of the entry the user was asked
@@ -263,9 +293,15 @@ of them (or `text::printable`).
   Trash, and never falls back to deleting. That tool reports success for an entry that is in the
   Trash already, so the job checks that the entries are gone. It ignores `$HOME`: a test that
   lets it succeed must work on a disk image (`tests/e2e/trash.rs`), or it fills the real Trash.
+- `SizeJob` ([src/dialogs/size_job.rs](src/dialogs/size_job.rs)) is F3 on a directory or on several
+  marked entries; an archive answers at once (`ArchiveReader::count`). Both add up in a `Tally`, which
+  counts hard links once. `FileItem::size` of a directory is `None` until then. `Panel::counted` keeps
+  the sizes by name across reloads, so whatever may change the content of a listed directory has to
+  call `Panel::forget_sizes`. An incomplete size goes only to the status bar.
 - `Removal` ([src/utils/removal.rs](src/utils/removal.rs)) deletes a tree entry by entry,
   relative to open directories, so that a directory swapped for a symlink meanwhile is not
-  followed.
+  followed. Only the last `OPEN_LEVELS` of them stay open; the way back up is `..`, checked by device
+  and inode number.
 
 Whether a name is free is a question for `fs_util::entry_exists`, not `Path::exists`: the
 latter follows symlinks, so a broken one looks like a free name and gets written through.
@@ -274,7 +310,9 @@ Even so the name may be taken a moment later, so entries are renamed with
 
 `metadata::copy` ([src/utils/metadata.rs](src/utils/metadata.rs)) gives a copy the mode,
 timestamps, extended attributes and ACL of its original, and the owner if it is a move. The
-order matters: `chown` clears set-id bits, so the mode comes after it (F2 too).
+order matters: `chown` clears set-id bits, so the mode comes after it (F2 too). A file whose
+copy has another owner or group loses those bits. On macOS the time of creation and the hidden
+flag are copied too. A symlink gets its times and owner from `metadata::copy_to_link`.
 
 ### Cross-platform & terminal
 
@@ -308,7 +346,9 @@ F9 (`SettingsDialog`) and stored in `~/.config/swift-commander/config.toml`
 (`$XDG_CONFIG_HOME` is honoured). Only the dialog's Save writes the file: `Ctrl+H`, `Ctrl+O`, `Ctrl+1` … `Ctrl+6` and the
 viewer's `W` change the session state (`App::human_sizes`, the order of each `Panel`,
 `App::columns`, `FileViewer::wrap`), which
-merely *starts* from the setting. The struct mirrors the file through serde derive: one
+merely *starts* from the setting. Save applies every setting, changed in the dialog or not, so it
+also resets the order of both panels, the columns and the format of sizes chosen for the session: this is
+intended, not a bug (`App::handle_settings_dialog`). The struct mirrors the file through serde derive: one
 nested struct per section (`PanelSettings`, `EditorSettings`, `ViewerSettings`, `DeletionSettings`), one field
 per key, so renaming a field renames the key in users' files. `#[serde(default)]` covers
 missing keys; unknown ones are ignored on load, and a save rewrites the whole file, so
@@ -428,12 +468,17 @@ archive section above), all through one code path:
 
 **Multi-selection.** `Space` / `Insert` / `Shift+↓` toggles a mark on the entry under
 the cursor (drawn in yellow) and steps down, `Shift+↑` toggles and steps up, `*` inverts
-the marks (select all when nothing is marked; `..` stays unmarkable); while any entries
+the marks (select all when nothing is marked; `..` stays unmarkable), `Ctrl+G` marks or unmarks by
+`Mask` ([src/utils/mask.rs](src/utils/mask.rs)), files only unless told otherwise; while any entries
 are marked, F5 / F6 / F8 act on the marked set instead of the cursor, each entry keeping
 its own name (the copy/move dialog shows a count and no rename field). Marks live per
 panel (`Panel::marked`, a set of names valid only for the current location — cleared on
 any navigation, pruned on reload, which also keeps the cursor on its entry by name) and `CopyJob` carries multiple top-level roots,
 cancel/failure removing only the partially-written destination.
+
+**Searching.** Both searches, and the masks, compare text folded by `search_text`: without case, and with a letter and
+its combining mark as one character, as names on macOS often have `й` as two. A match may therefore
+be longer than the query, so its length comes from `occurrences`, never from the query.
 
 **Viewer line wrapping and sideways scrolling.** By default the viewer cuts lines at the
 right edge; `←` / `→` scroll sideways one column at a time (never past the end of the

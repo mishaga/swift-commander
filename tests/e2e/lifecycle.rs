@@ -21,6 +21,19 @@ fn version_is_printed_without_a_terminal() {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn title_has_no_private_prefix_at_the_start() {
+    let world = World::new(&[]);
+    let real = std::fs::canonicalize(world.dir.join("left")).unwrap();
+    assert!(real.starts_with("/private"));
+    let mut command = world.command();
+    command.current_dir(&real);
+    let mut sc = Session::start(command, ROWS, 2 * COLS); // or the path would be cut
+    sc.expect_left("/left ");
+    assert!(!sc.screen.shown.text().contains("/private"));
+}
+
 #[test]
 fn terminal_is_taken_over_and_given_back() {
     let world = World::new(&[]);

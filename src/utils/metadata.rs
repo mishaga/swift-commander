@@ -19,39 +19,94 @@ const SET_ID: u32 = 0o6000;
 pub fn copy(original: &File, copy: &File, meta: &Metadata, is_move: bool) {
     let mut mode = meta.mode() & 0o7777;
     // The owner goes first: changing it takes away set-id bits and capabilities.
-    if is_move && !give_to_owner(copy, meta) {
-        mode &= !SET_ID; // they would lend the rights of somebody else
+    if is_move {
+        give_to_owner(copy, meta);
+    }
+    // In other hands they would lend the rights of somebody else: of whoever copies, most
+    // of all. On a directory they lend nothing, its new entries merely get its group.
+    if !meta.is_dir() && !has_same_owner(copy, meta) {
+        mode &= !SET_ID;
     }
     copy_attributes(original, copy, is_move);
-    if let (Ok(accessed), Ok(modified)) = (meta.accessed(), meta.modified()) {
-        let times = FileTimes::new()
-            .set_accessed(accessed)
-            .set_modified(modified);
-        let _ = copy.set_times(times);
-    }
+    copy_times(copy, meta);
     let _ = copy.set_permissions(Permissions::from_mode(mode));
+    #[cfg(target_os = "macos")]
+    copy_hidden_flag(copy, meta);
     copy_acl(original, copy);
 }
 
-/// Whether the copy now has the owner and the group of its original.
-fn give_to_owner(copy: &File, meta: &Metadata) -> bool {
+fn copy_times(copy: &File, meta: &Metadata) {
+    let (Ok(accessed), Ok(modified)) = (meta.accessed(), meta.modified()) else {
+        return;
+    };
+    let times = FileTimes::new()
+        .set_accessed(accessed)
+        .set_modified(modified);
+    // Linux has no way to set the time of creation.
+    #[cfg(target_os = "macos")]
+    if let Ok(created) = meta.created() {
+        use std::os::macos::fs::FileTimesExt;
+        if copy.set_times(times.set_created(created)).is_ok() {
+            return;
+        }
+    }
+    let _ = copy.set_times(times);
+}
+
+/// What Finder does not show. The other flags are not copied: a locked copy could neither
+/// be put in the place of what it replaces nor be removed after a cancel.
+#[cfg(target_os = "macos")]
+fn copy_hidden_flag(copy: &File, meta: &Metadata) {
+    use std::os::macos::fs::MetadataExt as _;
+    if meta.st_flags() & libc::UF_HIDDEN != 0
+        && let Ok(now) = copy.metadata()
+    {
+        // SAFETY: the descriptor is open.
+        unsafe { libc::fchflags(copy.as_raw_fd(), now.st_flags() | libc::UF_HIDDEN) };
+    }
+}
+
+/// Give the copy the owner and the group of its original, as far as that is permitted.
+fn give_to_owner(copy: &File, meta: &Metadata) {
     const SAME: libc::uid_t = libc::uid_t::MAX;
     let fd = copy.as_raw_fd();
     // SAFETY: the descriptor is open.
     unsafe {
-        libc::fchown(fd, meta.uid(), meta.gid()) == 0 || {
+        if libc::fchown(fd, meta.uid(), meta.gid()) != 0 {
             // Who may not give a file away may still have it in another group.
             libc::fchown(fd, SAME, meta.gid());
-            false
         }
     }
 }
 
-/// Give a moved symlink the owner of its original.
-pub fn give_link_to_owner(link: &Path, meta: &Metadata) {
-    if let Ok(path) = CString::new(link.as_os_str().as_bytes()) {
-        // SAFETY: `path` is a valid C string for the duration of the call.
-        unsafe { libc::lchown(path.as_ptr(), meta.uid(), meta.gid()) };
+/// Whether the copy has the owner and the group of its original.
+fn has_same_owner(copy: &File, meta: &Metadata) -> bool {
+    copy.metadata()
+        .is_ok_and(|copy| (copy.uid(), copy.gid()) == (meta.uid(), meta.gid()))
+}
+
+/// The same for the symlink at `link`, which cannot be opened: its times and, for a move,
+/// its owner.
+pub fn copy_to_link(link: &Path, meta: &Metadata, is_move: bool) {
+    let Ok(path) = CString::new(link.as_os_str().as_bytes()) else {
+        return;
+    };
+    let time = |tv_sec, tv_nsec| libc::timespec { tv_sec, tv_nsec };
+    let times = [
+        time(meta.atime(), meta.atime_nsec()),
+        time(meta.mtime(), meta.mtime_nsec()),
+    ];
+    // SAFETY: `path` is a valid C string and `times` has the two values asked for.
+    unsafe {
+        if is_move {
+            libc::lchown(path.as_ptr(), meta.uid(), meta.gid());
+        }
+        libc::utimensat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        );
     }
 }
 

@@ -19,6 +19,7 @@ use crate::dialogs::job::Progress;
 use crate::dialogs::link_dialog::{LinkDialog, LinkFocus, LinkKind};
 use crate::dialogs::list_picker::ListPicker;
 use crate::dialogs::make_file_dialog::{MakeFileDialog, MakeFileFocus};
+use crate::dialogs::mask_dialog::{MaskDialog, MaskFocus};
 use crate::dialogs::mkdir_dialog::{MkdirDialog, MkdirFocus};
 use crate::dialogs::settings_dialog::{SettingsDialog, SettingsFocus};
 use crate::utils::{byte_size, date_format, fs_util, paths, style, text, trash};
@@ -216,6 +217,43 @@ pub(super) fn render_mkdir_dialog(d: &MkdirDialog, rows: usize, cols: usize) -> 
     box_overlay("New Directory", &body, width, rows, cols)
 }
 
+pub(super) fn render_mask_dialog(d: &MaskDialog, rows: usize, cols: usize) -> String {
+    let width = dialog_width(cols, 6, 44, 64);
+    let inner_w = width - 2;
+
+    let mut body: Vec<String> = Vec::new();
+    body.push(text::fit(" Names like (* any text, ? a letter):", inner_w));
+    body.push(format!(
+        " {} ",
+        d.field.render(inner_w - 2, d.focus == MaskFocus::Field)
+    ));
+    body.push(text::spaces(inner_w));
+    let check = if d.directories { 'x' } else { ' ' };
+    let row = text::fit(&format!(" [{check}] Directories too"), inner_w);
+    body.push(if d.focus == MaskFocus::Directories {
+        format!("{}{row}{}", style::REVERSE, style::RESET)
+    } else {
+        row
+    });
+    body.push(error_line(d.error.as_deref(), inner_w));
+    let focused = match d.focus {
+        MaskFocus::Cancel => 0,
+        MaskFocus::Select => 1,
+        MaskFocus::Deselect => 2,
+        MaskFocus::Field | MaskFocus::Directories => -1,
+    };
+    const BUTTONS: [&str; 3] = ["Cancel", "Select", "Deselect"];
+    if inner_w >= 32 {
+        body.push(button_row(&BUTTONS, focused, inner_w));
+    } else {
+        // On the narrowest screens the three do not fit side by side.
+        body.push(button_row(&BUTTONS[..1], focused, inner_w));
+        body.push(button_row(&BUTTONS[1..], focused - 1, inner_w));
+    }
+
+    box_overlay("Select by Mask", &body, width, rows, cols)
+}
+
 pub(super) fn render_delete_dialog(d: &DeleteDialog, rows: usize, cols: usize) -> String {
     let width = dialog_width(cols, 6, 44, 64);
     let inner_w = width - 2;
@@ -296,16 +334,12 @@ pub(super) fn render_info_dialog(d: &InfoDialog, rows: usize, cols: usize) -> St
         inner_w,
     ));
 
-    // Size, then the creation / modification timestamps ("-" when unknown).
-    body.push(text::fit(
-        &format!(
-            "{}{} bytes ({})",
-            label("Size"),
-            d.size,
-            byte_size::human(d.size)
-        ),
-        inner_w,
-    ));
+    // Size, then the creation / modification timestamps ("-" when unknown, as the size
+    // of a directory F3 has not counted).
+    let size = d.size.map_or("-".to_string(), |size| {
+        format!("{size} bytes ({})", byte_size::human(size))
+    });
+    body.push(text::fit(&format!("{}{size}", label("Size")), inner_w));
     body.push(text::fit(
         &format!("{}{}", label("Created"), date_format::compact(d.created)),
         inner_w,

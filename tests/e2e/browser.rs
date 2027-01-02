@@ -2,8 +2,10 @@
 
 use crate::grid::{BLUE, GREEN, PURPLE, RED, YELLOW};
 use crate::keys::*;
+#[cfg(target_os = "macos")]
+use crate::other_filesystem::OtherFilesystem;
 use crate::session::Session;
-use crate::world::{COLS, ROWS, World};
+use crate::world::{COLS, ROWS, World, is_root};
 
 #[test]
 fn cursor_moves_and_pages() {
@@ -95,6 +97,176 @@ fn columns_are_toggled() {
 }
 
 #[test]
+fn long_names_are_readable_on_a_narrow_screen() {
+    let name = "a-name-that-is-longer-than-the-column-it-is-in.txt";
+    let longer = format!("b{}c", "-very".repeat(13));
+    let world = World::new(&[name, &longer]);
+    world.dir.symlink(name, "left/link");
+    let mut sc = Session::start(world.command(), 24, 80);
+    sc.expect("Permission");
+    assert!(!sc.screen.shown.contains("Group"));
+    sc.press(DOWN);
+    sc.expect_left("a-name-that-is-long");
+    let status = sc.screen.shown.status();
+    assert!(status.contains(name) && status.contains("F10 Quit"));
+    sc.press(DOWN);
+    let status = sc.screen.shown.status(); // the keys give way
+    assert!(status.contains(&longer) && !status.contains("F10 Quit"));
+    sc.press(DOWN);
+    assert!(sc.screen.shown.status().starts_with(" → a-name"));
+
+    sc.press_all(&[&ctrl('3'), &ctrl('3')]); // off and on again
+    sc.expect_status("No room for the column Group", YELLOW);
+}
+
+#[test]
+fn only_changed_rows_are_sent() {
+    let world = World::new(&["a", "b"]);
+    let mut sc = world.start();
+    let from = sc.screen.raw.len();
+    let before = sc.screen.frames;
+    sc.send(DOWN);
+    sc.expect_selected("a");
+    assert!(sc.screen.frames > before);
+    let raw = String::from_utf8_lossy(&sc.screen.raw[from..]).into_owned();
+    // From its start up to the whole frame the test has asked for.
+    let (_, frame) = raw.split_once("\x1b[0m\x1b[1;1H").unwrap();
+    let (frame, _) = frame.split_once("\x1b[?25l").unwrap();
+    assert!(
+        frame.contains("\x1b[4;1H") && frame.len() < 1500,
+        "{frame:?}"
+    );
+}
+
+#[test]
+fn output_of_others_is_cleared_by_a_refresh() {
+    let world = World::new(&["a"]);
+    let mut sc = world.start();
+    for open in [None, Some(F7), Some(F1)] {
+        if let Some(key) = open {
+            sc.press(key);
+        }
+        sc.screen.scribble("WALL");
+        sc.screen.changing_until = usize::MAX;
+        assert!(sc.screen.shown.contains("WALL"));
+        sc.send(&ctrl('r'));
+        sc.expect_gone("WALL");
+        sc.press(ESC);
+        sc.screen.changing_until = sc.screen.frames;
+    }
+}
+
+#[test]
+fn selection_and_free_space_are_summed_up() {
+    let world = World::new(&["dir/"]);
+    world.dir.file("left/dir/file", [0; 1024]);
+    world.dir.file("left/a", [0; 1024]);
+    world.dir.file("left/b", [0; 2048]);
+    world.dir.symlink("a", "left/link");
+    world.tool("tar", &["-cf", "x.tar", "a"]);
+    let mut sc = world.start();
+    for left in [true, false] {
+        assert!(sc.screen.shown.half(left).contains("B free ─┘"));
+    }
+    sc.press_all(&[DOWN, " "]);
+    sc.expect_left("─ 1 selected ─");
+    sc.press_all(&[" ", " ", " "]);
+    sc.expect_left("─ 4 selected: 3.0 KB + 1 dir ─");
+    sc.press(F3);
+    sc.expect_status("4 items: 4.0 KB in 3 files", GREEN);
+    sc.expect_left("─ 4 selected: 4.0 KB ─");
+    sc.expect_right("B free ─┘");
+    assert!(!sc.screen.shown.half(false).contains("selected"));
+    // Nothing can be written into an archive.
+    sc.enter_archive("x.tar");
+    assert!(!sc.screen.shown.half(true).contains("free"));
+    assert!(!sc.screen.shown.half(true).contains("selected"));
+}
+
+#[test]
+fn directories_are_counted() {
+    let world = World::new(&["empty/", "small/", "zero"]);
+    world.dir.file("left/small/file", [0; 1234]);
+    world.dir.file("left/big/deep/file", [0; 45678]);
+    world.dir.file("left/file", [0; 1000]);
+    let mut sc = world.start();
+    let row = |sc: &Session, name: &str| {
+        let shown = sc.screen.shown.half(true).text();
+        let mut rows = shown.lines().map(str::to_string);
+        rows.find(|row| row.contains(name)).unwrap()
+    };
+    sc.press(&ctrl('h'));
+    assert!(row(&sc, " small").contains(" - "));
+
+    sc.select("small");
+    sc.press(F3);
+    sc.expect_status("small: 1.2 KB in 1 file", GREEN);
+    assert!(row(&sc, " small").contains(" 1234 "));
+    assert!(row(&sc, " big").contains(" - "));
+
+    sc.press_all(&["*", F3]);
+    sc.expect_status("5 items: 46.8 KB in 4 files", GREEN);
+    assert!(row(&sc, " big").contains(" 45678 "));
+    assert!(row(&sc, " empty").contains(" 0 "));
+    sc.press("*");
+
+    // By size, the largest first; deleting one does not take the other sizes away.
+    sc.press_all(&[&ctrl('o'), DOWN, DOWN, DOWN, DOWN, ENTER]);
+    sc.press_all(&[HOME, DOWN]);
+    sc.expect_selected("big");
+    sc.press_all(&[F8, ENTER]);
+    sc.expect_status("Deleted big", GREEN);
+    sc.expect_selected("small");
+    assert!(row(&sc, " small").contains(" 1234 "));
+
+    world.dir.file("left/small/more", "1");
+    sc.press(&ctrl('r'));
+    assert!(row(&sc, " small").contains(" - "));
+}
+
+#[test]
+fn incomplete_size_is_told_but_not_shown_in_the_panel() {
+    if is_root() {
+        return;
+    }
+    let world = World::new(&["dir/locked/"]);
+    world.dir.file("left/dir/file", "123");
+    world.dir.chmod("left/dir/locked", 0);
+    let mut sc = world.start();
+    sc.press_all(&[DOWN, F3]);
+    sc.expect_status(
+        "dir: at least 3 B in 1 file, 1 entry cannot be read",
+        YELLOW,
+    );
+    world.dir.chmod("left/dir/locked", 0o755);
+    sc.press(F3);
+    sc.expect_status("dir: 3 B in 1 file", GREEN);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn disk_mounted_in_a_directory_is_not_counted() {
+    let world = World::new(&[]);
+    world.dir.file("left/dir/file", "123");
+    let disk = OtherFilesystem::mounted_at(world.dir.dir("left/dir/disk"));
+    std::fs::write(format!("{}/other", disk.path), "on the disk").unwrap();
+    let mut sc = world.start();
+    sc.press_all(&[DOWN, F3]);
+    sc.expect_status("dir: 3 B in 1 file", GREEN);
+}
+
+#[test]
+fn directories_of_an_archive_are_counted() {
+    let world = World::new(&[]);
+    world.dir.file("left/sub/deep/file", "12345");
+    world.tool("tar", &["-cf", "x.tar", "sub"]);
+    let mut sc = world.start();
+    sc.enter_archive("x.tar");
+    sc.press_all(&[DOWN, F3]);
+    sc.expect_status("sub: 5 B in 1 file", GREEN);
+}
+
+#[test]
 fn marks_are_shown_and_limit_single_entry_commands() {
     let world = World::new(&["a1", "b1", "c1"]);
     let mut sc = world.start();
@@ -103,7 +275,7 @@ fn marks_are_shown_and_limit_single_entry_commands() {
     for (name, colour) in [("a1", YELLOW), ("b1", YELLOW), ("c1", 0)] {
         assert_eq!(sc.screen.shown.entry_style(name).colour, colour, "{name}");
     }
-    for (key, name) in [(F2, "F2"), (F3, "F3"), (F4, "F4"), (&ctrl('l'), "Ctrl+L")] {
+    for (key, name) in [(F2, "F2"), (F4, "F4"), (&ctrl('l'), "Ctrl+L")] {
         sc.press(key);
         let message = format!("{name} works on one entry only, 2 are selected");
         sc.expect_status(&message, YELLOW);
@@ -114,6 +286,64 @@ fn marks_are_shown_and_limit_single_entry_commands() {
     sc.press_all(&[SHIFT_UP, SHIFT_DOWN]);
     assert_eq!(sc.screen.shown.entry_style("b1").colour, YELLOW);
     assert_eq!(sc.screen.shown.entry_style("c1").colour, 0);
+}
+
+#[test]
+fn entries_are_marked_by_mask() {
+    let world = World::new(&["a.jpg", "b.PNG", "c.txt", "sub.jpg/inner", "мои\u{306}.doc"]);
+    let mut sc = world.start();
+    let colours = |sc: &Session, names: [&str; 4]| {
+        names.map(|name| sc.screen.shown.entry_style(name).colour == YELLOW)
+    };
+    let names = ["a.jpg", "b.PNG", "c.txt", "sub.jpg"];
+
+    sc.press("\x07"); // as terminals without the newer protocols send Ctrl+G
+    sc.expect("Select by Mask");
+    sc.press(ENTER);
+    sc.expect("Enter a mask");
+    sc.press(&pasted("*.jpg;*.png"));
+    sc.press(ENTER);
+    sc.expect_status("Selected 2 entries", GREEN);
+    assert_eq!(colours(&sc, names), [true, true, false, false]);
+
+    // The mask is still there; this time for directories too.
+    sc.press_all(&[&ctrl('g'), TAB, " ", ENTER]);
+    sc.expect_status("Selected 1 entry", GREEN);
+    assert_eq!(colours(&sc, names), [true, true, false, true]);
+    sc.press_all(&[&ctrl('g'), ENTER]);
+    sc.expect_status("What matches *.jpg;*.png is already selected", YELLOW);
+
+    sc.press_all(&[&ctrl('g'), SHIFT_TAB, ENTER]);
+    sc.expect_status("Deselected 3 entries", GREEN);
+    assert_eq!(colours(&sc, names), [false; 4]);
+
+    sc.press_all(&[&ctrl('g'), TAB, " ", SHIFT_TAB]);
+    sc.press_all(&[BACKSPACE; 11]);
+    sc.type_text("sub*");
+    sc.press(ENTER);
+    sc.expect_status("No file matches sub*", YELLOW);
+
+    sc.press(&ctrl('g'));
+    sc.press_all(&[BACKSPACE; 4]);
+    sc.type_text("*й.doc");
+    sc.press(ENTER);
+    sc.expect_status("Selected 1 entry", GREEN);
+    sc.press_all(&[&ctrl('g'), ESC]);
+    sc.expect_gone("Select by Mask");
+}
+
+#[test]
+fn entries_of_an_archive_are_marked_by_mask() {
+    let world = World::new(&["a.txt", "b.jpg", "c.txt"]);
+    world.tool("tar", &["-cf", "x.tar", "a.txt", "b.jpg", "c.txt"]);
+    let mut sc = world.start_two_panels();
+    sc.enter_archive("x.tar");
+    sc.press(&ctrl('g'));
+    sc.type_text("*.txt");
+    sc.press_all(&[ENTER, F5, ENTER]);
+    sc.expect_status("Extracted 2 items", GREEN);
+    assert!(world.exists("right/a.txt") && world.exists("right/c.txt"));
+    assert!(!world.exists("right/b.jpg"));
 }
 
 #[test]
@@ -158,6 +388,23 @@ fn incremental_search_jumps_to_a_prefix() {
     sc.press(TAB);
     sc.press(&ctrl('s'));
     sc.expect_right("Search:");
+}
+
+#[test]
+fn search_finds_letters_made_of_two_characters() {
+    let world = World::new(&["b", "чаи\u{306}ник", "е\u{308}ж"]);
+    let mut sc = world.start();
+    for (query, found) in [
+        ("чайн", "чаи\u{306}"),
+        ("Ё", "е\u{308}"),
+        ("айн", "чаи\u{306}"),
+    ] {
+        sc.press("/");
+        sc.type_text(query);
+        sc.press(ESC);
+        let plain = found.replace(['\u{306}', '\u{308}'], ""); // all the emulator keeps
+        sc.expect_selected(&plain);
+    }
 }
 
 #[test]

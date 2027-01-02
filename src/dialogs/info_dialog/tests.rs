@@ -6,7 +6,7 @@ fn dialog(directory: &str) -> InfoDialog {
         directory,
         "a",
         InfoKind::File,
-        1,
+        Some(1),
         None,
         None,
         0o644,

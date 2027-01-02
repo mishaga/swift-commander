@@ -18,8 +18,32 @@ pub fn entry_exists(path: impl AsRef<Path>) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
+/// Bytes the user can still write to the disk `path` is on. `None` if that is unknown, or
+/// if there is no disk, as behind `/proc`.
+pub fn free_space(path: &Path) -> Option<u64> {
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // Not `statvfs` on macOS: its counts have 32 bits, too few for a disk of 16 TB.
+    // SAFETY: `path` is a valid C string and `info` is ours to fill.
+    #[cfg(target_os = "macos")]
+    let (result, info) = unsafe {
+        let mut info: libc::statfs = std::mem::zeroed();
+        (libc::statfs(path.as_ptr(), &mut info), info)
+    };
+    #[cfg(target_os = "macos")]
+    let block = u64::from(info.f_bsize);
+    // SAFETY: as above.
+    #[cfg(not(target_os = "macos"))]
+    let (result, info) = unsafe {
+        let mut info: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(path.as_ptr(), &mut info), info)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let block = info.f_frsize;
+    (result == 0 && info.f_blocks > 0).then(|| info.f_bavail.saturating_mul(block))
+}
+
 /// What tells an entry from any other, whatever it is called.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct EntryId {
     device: u64,
     inode: u64,
@@ -309,6 +333,22 @@ pub fn create_temp_dir(base: &Path, prefix: &str) -> io::Result<PathBuf> {
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Whether names that differ only in case lead to the same entry in `directory`, which is
+/// found out by making one there.
+pub fn ignores_case(directory: &Path) -> io::Result<bool> {
+    let probe = create_temp_dir(directory, ".sc-case-")?;
+    let result = is_found_in_capitals(&probe);
+    fs::remove_dir(&probe)?;
+    Ok(result)
+}
+
+/// Whether the entry at `path`, which has small letters in its name, is found by its name in
+/// capital ones.
+pub fn is_found_in_capitals(path: &Path) -> bool {
+    let name = paths::last_component(path).to_ascii_uppercase();
+    entry_exists(path.with_file_name(name))
 }
 
 /// A free name in `base` for something temporary. It is never given out twice.

@@ -42,7 +42,7 @@ fn every_key_orders_both_ways() {
         ),
         (
             SortKey::Size,
-            "y z C.rs a.txt b.txt",
+            "z y C.rs a.txt b.txt",
             "y z b.txt a.txt C.rs",
         ),
         (
@@ -58,6 +58,17 @@ fn every_key_orders_both_ways() {
     ] {
         assert_eq!(sorted(key, false), format!(".. {natural}"), "{key:?}");
         assert_eq!(sorted(key, true), format!(".. {reversed}"), "{key:?}");
+    }
+}
+
+#[test]
+fn directories_not_counted_come_after_the_counted() {
+    for reversed in [false, true] {
+        let mut items = [item("a", true, 0, 0), item("b", true, 1, 0)];
+        items[0].size = None;
+        let key = SortKey::Size;
+        Sorting { key, reversed }.sort(&mut items);
+        assert_eq!(items[0].name, "b");
     }
 }
 

@@ -77,13 +77,21 @@ fn dialogs_are_rectangular_at_any_size() {
                 assert_fits(&render_delete_dialog(&d, rows, cols), rows, cols);
             }
         }
+        let mut d = MaskDialog::new(name, true);
+        d.error = Some("a problem".to_string());
+        for _ in 0..5 {
+            let overlay = render_mask_dialog(&d, rows, cols);
+            assert_fits(&overlay, rows, cols);
+            assert_eq!(overlay.matches(style::REVERSE).count(), 1, "{:?}", d.focus);
+            d.handle(Key::Tab);
+        }
         let d = MkdirDialog::new(dir.path());
         assert_fits(&render_mkdir_dialog(&d, rows, cols), rows, cols);
         let d = InfoDialog::new(
             "/",
             name,
             InfoKind::Directory, // the longest title
-            1,
+            Some(1),
             None,
             None,
             0o644,

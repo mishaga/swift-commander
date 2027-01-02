@@ -14,7 +14,8 @@ use crate::archive_reader::ArchiveReader;
 use crate::file_item::FileItem;
 use crate::file_viewer::FileByteSource;
 use crate::sorting::Sorting;
-use crate::utils::{fs_util, paths};
+use crate::utils::mask::Mask;
+use crate::utils::{fs_util, paths, search_text};
 
 /// What F3 finds under the cursor.
 pub enum Viewable {
@@ -56,6 +57,13 @@ pub struct Panel {
     /// Only meaningful for the location currently shown: navigating anywhere
     /// clears it, and a reload drops names that no longer exist.
     pub marked: HashSet<OsString>,
+    /// Sizes of the directories F3 has counted here, by name. They live as long as the
+    /// marks, and are forgotten when something may have changed in the directories.
+    counted: HashMap<OsString, u64>,
+
+    /// Bytes free on the disk of the directory, as of the last `reload`. `None` if unknown,
+    /// and in an archive, where nothing can be written.
+    pub free_space: Option<u64>,
 
     /// Whether entries whose name starts with a dot are listed.
     show_hidden: bool,
@@ -73,6 +81,8 @@ impl Panel {
             archive: None,
             inner_path: PathBuf::new(),
             marked: HashSet::new(),
+            counted: HashMap::new(),
+            free_space: None,
             show_hidden,
             sorting,
         };
@@ -117,9 +127,16 @@ impl Panel {
             Some(archive) => archive.list(&self.inner_path),
             None => FileItem::list(&self.path),
         };
+        self.free_space = match &self.archive {
+            Some(_) => None,
+            None => fs_util::free_space(&self.path),
+        };
         if !self.show_hidden {
             self.items
                 .retain(|item| item.name == ".." || !item.name.as_bytes().starts_with(b"."));
+        }
+        for item in self.items.iter_mut().filter(|item| item.is_dir) {
+            item.size = self.counted.get(&item.name).copied();
         }
         self.sorting.sort(&mut self.items);
         let listed: HashMap<&OsStr, usize> = self
@@ -139,6 +156,26 @@ impl Panel {
         // never act on something the user cannot see.
         self.marked
             .retain(|name| listed.contains_key(name.as_os_str()));
+        // Another directory may get the name of a deleted one.
+        self.counted
+            .retain(|name, _| listed.contains_key(name.as_os_str()));
+    }
+
+    /// Show these sizes of directories listed here.
+    pub fn show_sizes(&mut self, sizes: HashMap<OsString, u64>) {
+        self.counted.extend(sizes);
+        self.reload();
+    }
+
+    /// Show no sizes of directories from the next `reload` on, as they may be outdated.
+    pub fn forget_sizes(&mut self) {
+        self.counted.clear();
+    }
+
+    /// Forget all that is known of the entries by their names, on the way to another place.
+    fn forget_entries(&mut self) {
+        self.marked.clear();
+        self.counted.clear();
     }
 
     /// Step out of an archive that was deleted, and up from a deleted directory
@@ -162,7 +199,7 @@ impl Panel {
         if moved {
             self.inner_path = PathBuf::new();
             self.scroll_offset = 0;
-            self.marked.clear();
+            self.forget_entries();
             // No entry of the old place may pass for one of the new.
             self.items.clear();
             self.selected_index = 0;
@@ -269,18 +306,40 @@ impl Panel {
             .collect();
     }
 
+    /// Mark the entries `mask` matches, or unmark them if not `select`; the other marks stay.
+    /// Directories count only with `directories`, a symlink to one being none. Returns how many
+    /// marks have changed, or `None` if nothing matches.
+    pub fn mark_matching(&mut self, mask: &Mask, directories: bool, select: bool) -> Option<usize> {
+        let mut changed = None;
+        for item in &self.items {
+            if item.name == ".."
+                || (item.is_dir && !directories)
+                || !mask.matches(&item.display_name())
+            {
+                continue;
+            }
+            let is_new = if select {
+                self.marked.insert(item.name.clone())
+            } else {
+                self.marked.remove(&item.name)
+            };
+            *changed.get_or_insert(0) += usize::from(is_new);
+        }
+        changed
+    }
+
     /// Move the cursor to the first entry whose name starts with `query`, or else
-    /// to the first one that has it anywhere (case-insensitive), used by the
+    /// to the first one that has it anywhere (see `search_text`), used by the
     /// incremental search bar. Returns true if a match was found; on no match the
     /// cursor is left where it was.
     pub fn jump_to_match(&mut self, query: &str) -> bool {
         if query.is_empty() {
             return false;
         }
-        let q = query.to_lowercase();
+        let q = search_text::folded(query);
         let mut inside = None;
         for (index, item) in self.items.iter().enumerate() {
-            match item.display_name().to_lowercase().find(&q) {
+            match search_text::folded(&item.display_name()).find(&q) {
                 Some(0) => {
                     self.selected_index = index;
                     return true;
@@ -300,13 +359,13 @@ impl Panel {
         if query.is_empty() {
             return false;
         }
-        let q = query.to_lowercase();
+        let q = search_text::folded(query);
         let count = self.items.len();
         // The current entry comes last: it may be the only match.
         let found = (1..=count)
             .map(|step| if forward { step } else { count - step })
             .map(|offset| (self.selected_index + offset) % count)
-            .find(|&index| self.items[index].display_name().to_lowercase().contains(&q));
+            .find(|&index| search_text::folded(&self.items[index].display_name()).contains(&q));
         self.selected_index = found.unwrap_or(self.selected_index);
         found.is_some()
     }
@@ -326,6 +385,12 @@ impl Panel {
         let is_dir = item.is_dir;
         if self.archive.is_none() {
             self.enter_real(&name)
+        } else if item.is_archive() {
+            // It looks like one that can be entered.
+            let shown = item.display_name();
+            Entered::Failed(format!(
+                "Cannot open {shown} inside an archive, extract it first"
+            ))
         } else {
             self.enter_archive(&name, is_dir);
             Entered::Done
@@ -338,9 +403,27 @@ impl Panel {
         self.archive = Some(Rc::new(reader));
         self.inner_path = PathBuf::new();
         self.scroll_offset = 0;
-        self.marked.clear();
+        self.forget_entries();
         self.reload();
         self.selected_index = 0;
+    }
+
+    /// Show what the archive has after it was changed: the same directory in it, or the
+    /// nearest one above that is still there.
+    pub fn replace_archive(&mut self, reader: ArchiveReader) {
+        let before = self.inner_path.clone();
+        while !reader.has_directory(&self.inner_path) {
+            self.inner_path.pop();
+        }
+        if self.inner_path != before {
+            self.scroll_offset = 0;
+            self.forget_entries();
+            self.items.clear();
+            self.selected_index = 0;
+        }
+        self.archive = Some(Rc::new(reader));
+        self.forget_sizes();
+        self.reload();
     }
 
     /// Step up one level regardless of the current selection: to the parent
@@ -358,7 +441,7 @@ impl Panel {
             let leaving = paths::last_component(&self.inner_path);
             self.inner_path = paths::deleting_last_component(&self.inner_path);
             self.scroll_offset = 0;
-            self.marked.clear();
+            self.forget_entries();
             self.reload();
             self.select_entry(Some(&leaving));
         }
@@ -394,7 +477,7 @@ impl Panel {
             self.previous_path = Some(std::mem::replace(&mut self.path, path));
         }
         self.scroll_offset = 0;
-        self.marked.clear();
+        self.forget_entries();
         self.reload();
         self.select_entry(select);
     }
@@ -413,14 +496,15 @@ impl Panel {
         } else if is_dir {
             self.inner_path = self.child_inner(name);
             self.scroll_offset = 0;
-            self.marked.clear();
+            self.forget_entries();
             self.reload();
             self.selected_index = 0;
         }
         // Files inside the archive are opened with F3, not Enter.
     }
 
-    fn exit_archive(&mut self) {
+    /// Step out of the archive, onto its file.
+    pub fn exit_archive(&mut self) {
         let Some(reader) = &self.archive else {
             return;
         };
@@ -428,7 +512,7 @@ impl Panel {
         self.archive = None;
         self.inner_path = PathBuf::new();
         self.scroll_offset = 0;
-        self.marked.clear();
+        self.forget_entries();
         self.reload();
         self.select_entry(Some(&archive_name)); // land back on the archive we came out of
     }

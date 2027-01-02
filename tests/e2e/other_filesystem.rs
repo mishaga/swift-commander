@@ -17,13 +17,8 @@ impl OtherFilesystem {
     pub fn new() -> Option<OtherFilesystem> {
         if cfg!(target_os = "macos") {
             let image = TempDir::new();
-            let (file, path) = (image.join("disk.dmg"), image.dir("mount"));
-            hdiutil(&["create", "-size", "4m", "-fs", "HFS+", &file]);
-            hdiutil(&["attach", "-nobrowse", "-mountpoint", &path, &file]);
-            return Some(OtherFilesystem {
-                path,
-                image: Some(image),
-            });
+            let path = image.dir("mount");
+            return Some(OtherFilesystem::mount(image, path));
         }
         let device = |path: &str| std::fs::metadata(path).map(|m| m.dev()).ok();
         let shared = device("/dev/shm")?;
@@ -34,6 +29,22 @@ impl OtherFilesystem {
         let path = format!("/dev/shm/sc-test-{}", std::process::id());
         std::fs::create_dir(&path).ok()?;
         Some(OtherFilesystem { path, image: None })
+    }
+
+    /// One mounted at `path`, an empty directory. Only on macOS: elsewhere that takes root.
+    #[cfg(target_os = "macos")]
+    pub fn mounted_at(path: String) -> OtherFilesystem {
+        OtherFilesystem::mount(TempDir::new(), path)
+    }
+
+    fn mount(image: TempDir, path: String) -> OtherFilesystem {
+        let file = image.join("disk.dmg");
+        hdiutil(&["create", "-size", "4m", "-fs", "HFS+", &file]);
+        hdiutil(&["attach", "-nobrowse", "-mountpoint", &path, &file]);
+        OtherFilesystem {
+            path,
+            image: Some(image),
+        }
     }
 }
 

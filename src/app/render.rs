@@ -3,7 +3,7 @@
 
 mod dialogs;
 mod overlay;
-mod panel;
+pub(super) mod panel;
 mod viewer;
 
 use self::dialogs::*;
@@ -61,6 +61,8 @@ impl App {
             }
         } else if let Some(picker) = self.sort_picker.as_mut() {
             frame += &render_list_picker(picker, rows, cols);
+        } else if let Some(dialog) = self.mask_dialog.as_ref() {
+            frame += &render_mask_dialog(dialog, rows, cols);
         } else if let Some(dialog) = self.main_help_dialog.as_mut() {
             frame += &render_help_dialog(dialog, rows, cols);
         } else if let Some(dialog) = self.viewer_help_dialog.as_mut() {
@@ -85,25 +87,27 @@ impl App {
         };
         let active_is_left = self.active_is_left;
 
-        let (mut left_lines, left_rows) = render_panel(
+        let mut left = render_panel(
             &mut self.left,
             left_width,
             panel_height,
             active_is_left,
             columns,
         );
-        let (mut right_lines, right_rows) = render_panel(
+        let mut right = render_panel(
             &mut self.right,
             right_width,
             panel_height,
             !active_is_left,
             columns,
         );
-        self.content_rows = if active_is_left {
-            left_rows
+        let active = if active_is_left {
+            &mut left
         } else {
-            right_rows
+            &mut right
         };
+        self.content_rows = active.file_rows;
+        let is_name_cut = active.is_name_cut;
 
         // An inline prompt (the search bar or the command prompt) replaces the
         // active panel's bottom border while open. At most one is open at a time.
@@ -125,21 +129,16 @@ impl App {
                 .as_ref()
                 .map(|dialog| input_border(" Command: ", &dialog.field, inner_width, false))
         };
-        if let Some(bar) = prompt {
-            let lines = if active_is_left {
-                &mut left_lines
-            } else {
-                &mut right_lines
-            };
-            if let Some(last) = lines.last_mut() {
-                *last = bar;
-            }
+        if let Some(bar) = prompt
+            && let Some(last) = active.lines.last_mut()
+        {
+            *last = bar;
         }
 
         let mut frame = String::new();
         for r in 0..panel_height {
-            let l = left_lines.get(r).map(String::as_str).unwrap_or("");
-            let rr = right_lines.get(r).map(String::as_str).unwrap_or("");
+            let l = left.lines.get(r).map(String::as_str).unwrap_or("");
+            let rr = right.lines.get(r).map(String::as_str).unwrap_or("");
             frame.push_str(&move_cursor(panel_top + r, 1));
             frame.push_str(l);
             // A terminal may disagree about the width of a rare character; this
@@ -149,25 +148,39 @@ impl App {
         }
 
         frame.push_str(&move_cursor(rows, 1));
-        frame.push_str(&self.status_bar(cols));
+        frame.push_str(&self.status_bar(cols, is_name_cut));
         frame
     }
 
-    fn status_bar(&self, width: usize) -> String {
+    /// A message, or what the panel does not show about the entry under the cursor: its name if
+    /// that `is_name_cut`, and where a link leads.
+    fn status_bar(&self, width: usize, is_name_cut: bool) -> String {
         const HINT: &str = " F1 Help  F10 Quit ";
         let info = if let Some((notice, _)) = self.notice.as_ref() {
             format!(" {notice}")
         } else {
             match self.active().selected_item() {
-                // A ZIP does not tell where its links lead.
-                Some(item) => item.link_target.as_deref().map_or(String::new(), |target| {
-                    format!(" → {}", fs_util::to_string(target))
-                }),
+                Some(item) => {
+                    let mut info = String::new();
+                    if is_name_cut {
+                        info += &format!(" {}", item.display_name());
+                    }
+                    // A ZIP does not tell where its links lead.
+                    if let Some(target) = item.link_target.as_deref() {
+                        info += &format!(" → {}", fs_util::to_string(target));
+                    }
+                    info
+                }
                 None => String::new(),
             }
         };
         let avail = width.saturating_sub(text::width(HINT));
-        let content = format!("{}{HINT}", text::fit(&info, avail));
+        // There is no other place to read a long name in, the keys are in the help too.
+        let content = if is_name_cut && self.notice.is_none() && text::width(&info) > avail {
+            info
+        } else {
+            format!("{}{HINT}", text::fit(&info, avail))
+        };
         // A notice tints the whole bar to match its severity; under reverse the
         // colour shows as the bar's background, which reads as success / alert.
         let colour = self

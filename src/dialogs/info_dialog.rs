@@ -102,7 +102,8 @@ pub struct InfoDialog {
     pub directory: PathBuf,
     pub original_name: OsString,
     pub kind: InfoKind,
-    pub size: u64,
+    /// `None` for a directory that has not been counted.
+    pub size: Option<u64>,
     /// Creation / last-modification timestamps, `None` when unavailable.
     pub created: Option<SystemTime>,
     pub modified: Option<SystemTime>,
@@ -120,7 +121,7 @@ impl InfoDialog {
         directory: impl Into<PathBuf>,
         name: impl AsRef<OsStr>,
         kind: InfoKind,
-        size: u64,
+        size: Option<u64>,
         created: Option<SystemTime>,
         modified: Option<SystemTime>,
         perm: u32,
