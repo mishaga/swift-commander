@@ -10,7 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use crate::archive_reader::{ArchiveReader, OpenFailure};
+use crate::archive_reader::ArchiveReader;
 use crate::file_item::FileItem;
 use crate::file_viewer::FileByteSource;
 use crate::sorting::Sorting;
@@ -23,6 +23,17 @@ pub enum Viewable {
     Member(PathBuf),
     /// A directory, a symlink to one, or "..".
     Nothing,
+}
+
+/// What came of Enter.
+pub enum Entered {
+    /// All is done, if there was anything to do.
+    Done,
+    /// The entry is this file. If it is an archive, it has to be opened first, and then
+    /// goes to `Panel::enter_opened`.
+    File(PathBuf),
+    /// A message for the status bar.
+    Failed(String),
 }
 
 pub struct Panel {
@@ -300,25 +311,36 @@ impl Panel {
         found.is_some()
     }
 
-    /// Enter the selected entry. On the real filesystem this steps into a
-    /// directory, steps up via "..", or opens an archive as if it were a folder.
+    /// Enter the selected entry. On the real filesystem this steps into a directory or
+    /// up via "..", and leaves it to the caller to open an archive as if it were a folder.
     /// Inside an archive it walks the archive's virtual tree, stepping back out
     /// to the real filesystem when ".." is used at the archive's root.
     ///
-    /// Returns a message for the status bar when a directory cannot be read, or
-    /// an entry that names an archive could not be opened — an unreadable file,
-    /// or a format this system has no tool for — so that keypress does not just
+    /// A directory that cannot be read is reported, so that the keypress does not just
     /// look ignored.
-    pub fn enter(&mut self) -> Option<String> {
-        let item = self.selected_item()?;
+    pub fn enter(&mut self) -> Entered {
+        let Some(item) = self.selected_item() else {
+            return Entered::Done;
+        };
         let name = item.name.clone();
         let is_dir = item.is_dir;
         if self.archive.is_none() {
             self.enter_real(&name)
         } else {
             self.enter_archive(&name, is_dir);
-            None
+            Entered::Done
         }
+    }
+
+    /// Treat an archive in this directory as a directory and drop into it at its root.
+    /// `path` stays on the containing directory so we can step back out later.
+    pub fn enter_opened(&mut self, reader: ArchiveReader) {
+        self.archive = Some(Rc::new(reader));
+        self.inner_path = PathBuf::new();
+        self.scroll_offset = 0;
+        self.marked.clear();
+        self.reload();
+        self.selected_index = 0;
     }
 
     /// Step up one level regardless of the current selection: to the parent
@@ -342,46 +364,24 @@ impl Panel {
         }
     }
 
-    fn enter_real(&mut self, name: &OsStr) -> Option<String> {
+    fn enter_real(&mut self, name: &OsStr) -> Entered {
         if name == ".." {
             self.go_up();
-            return None;
+            return Entered::Done;
         }
 
         let resolved = paths::standardizing(self.path.join(name));
-        let name = fs_util::to_string(name);
 
         // `is_directory` follows symlinks, so a link to a directory works too.
-        if fs_util::is_directory(&resolved) {
-            // Without this a directory we may not read would look empty.
-            if let Err(e) = fs::read_dir(&resolved) {
-                return Some(format!("Cannot open {name}: {}", fs_util::message(&e)));
-            }
-            self.navigate(&resolved, None);
-            return None;
+        if !fs_util::is_directory(&resolved) {
+            return Entered::File(resolved);
         }
-
-        match ArchiveReader::open(&resolved) {
-            Ok(reader) => {
-                // Treat the archive as a directory and drop into it at its root.
-                // `path` stays on the containing directory so we can step back
-                // out later.
-                self.archive = Some(Rc::new(reader));
-                self.inner_path = PathBuf::new();
-                self.scroll_offset = 0;
-                self.marked.clear();
-                self.reload();
-                self.selected_index = 0;
-                None
-            }
-            // Enter on an ordinary file is not an "open the archive" gesture, so
-            // it stays silent; the other two cases are worth telling the user.
-            Err(OpenFailure::NotArchive) => None,
-            Err(OpenFailure::NoTool(program)) => {
-                Some(format!("Cannot open {name}: {program} is not installed"))
-            }
-            Err(OpenFailure::Unreadable) => Some(format!("Cannot read {name}")),
+        // Without this a directory we may not read would look empty.
+        if let Err(e) = fs::read_dir(&resolved) {
+            return Entered::Failed(format!("Cannot open {}", fs_util::explain(name, &e)));
         }
+        self.navigate(&resolved, None);
+        Entered::Done
     }
 
     fn navigate(&mut self, dir: &Path, select: Option<&OsStr>) {

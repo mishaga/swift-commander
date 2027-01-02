@@ -122,6 +122,14 @@ impl Session {
         self.expect_selected(name);
     }
 
+    /// Enter an archive of the left panel. Opening one may take long enough to be a task,
+    /// which would take the next keys for its own.
+    pub fn enter_archive(&mut self, name: &str) {
+        self.select(name);
+        self.press(ENTER);
+        self.expect_left(&format!("/{name} "));
+    }
+
     pub fn resize(&mut self, rows: usize, cols: usize) {
         self.screen.resize(rows, cols);
         let size = window(rows, cols);

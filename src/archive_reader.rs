@@ -9,15 +9,19 @@
 //! Unlike ZIP, a tar has no central directory: every listing, every view and
 //! every extraction reads the archive from the start, decompressing as it goes.
 //! That is why the whole listing is parsed once, when the panel enters the
-//! archive, and every question about the tree is answered from memory
+//! archive (see `Opening`), and every question about the tree is answered from memory
 //! afterwards; only reading a file's bytes goes back to the tool.
 
 mod extraction;
+mod listing;
+mod opening;
 mod tar_dates;
+mod tool;
 mod zip_directory;
 mod zip_names;
 
 pub use extraction::Extraction;
+pub use opening::{OpenFailure, Opened, Opening};
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -29,8 +33,7 @@ use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
 use crate::file_item::FileItem;
-use crate::utils::{executable, fs_util, paths};
-use zip_directory::ZipDirectory;
+use crate::utils::{executable, paths};
 
 /// Suffixes browsed through `unzip`. The Java ones are ZIP files too.
 const ZIP_SUFFIXES: &[&str] = &[".zip", ".jar", ".war", ".ear"];
@@ -84,18 +87,6 @@ const BSDCAT: Backend = Backend::Filter("bsdcat");
 
 /// The character set of names in ZIP files made by Russian versions of Windows.
 const CP866: &str = "CP866";
-
-/// Why an entry could not be opened as an archive.
-pub enum OpenFailure {
-    /// The name is not one of the browsable archive suffixes — Enter on it is
-    /// simply not an "open the archive" gesture, so there is nothing to report.
-    NotArchive,
-    /// No tool that reads this format is installed; the one to reach for.
-    NoTool(&'static str),
-    /// A tool ran but could not read the file: corrupt, truncated, or encrypted
-    /// (a password prompt fails rather than hanging the UI, see `run`).
-    Unreadable,
-}
 
 /// What kind of archive a name says it is. The suffix decides, because sniffing
 /// content would mean opening every file the cursor is pointed at.
@@ -187,14 +178,6 @@ impl Backend {
         executable::find(self.program()).is_some()
     }
 
-    fn listing(&self, archive: &Path) -> Option<Vec<Entry>> {
-        match self {
-            Backend::Unzip(_) => self.zip_listing(archive),
-            Backend::Tar(..) => self.tar_listing(archive),
-            Backend::Filter(_) => self.filter_listing(archive),
-        }
-    }
-
     /// The tool, with the options it needs whatever it is to do.
     fn command(&self) -> Command {
         match self {
@@ -213,6 +196,23 @@ impl Backend {
             Backend::Filter("bsdcat") => command(&["bsdcat"]),
             Backend::Filter(program) => command(&[program, "-dc"]),
         }
+    }
+
+    /// The command that prints what is in the archive. Of a compressed file it unpacks
+    /// the only member there is.
+    fn list(&self, archive: &Path) -> Option<Command> {
+        let mut command = self.command();
+        match self {
+            Backend::Unzip(_) => command.arg("-l").arg(unzip_archive(archive)),
+            // The owner and the group are asked for as numbers: a name may contain
+            // spaces (`domain users`), which would shift the fields after it.
+            Backend::Tar(..) => {
+                speak_english(&mut command);
+                command.args(["--numeric-owner", "-tvf"]).arg(archive)
+            }
+            Backend::Filter(_) => return self.read(archive, OsStr::new("")),
+        };
+        Some(command)
     }
 
     /// The command that writes the member matching `pattern` to standard output.
@@ -343,95 +343,9 @@ pub struct ArchiveReader {
 }
 
 impl ArchiveReader {
-    /// Whether a file called `name` is one `open` would try to read.
+    /// Whether a file called `name` is one `Opening` would try to read.
     pub fn is_archive_name(name: &OsStr) -> bool {
         Kind::of(name).is_some()
-    }
-
-    /// Open `path` for browsing, choosing the first installed tool that can read
-    /// it, or explain why that was not possible.
-    pub fn open(path: impl AsRef<Path>) -> Result<ArchiveReader, OpenFailure> {
-        let path = path.as_ref();
-        let Some(kind) = Kind::of(&paths::last_component(path)) else {
-            return Err(OpenFailure::NotArchive);
-        };
-
-        // Opening a pipe called `x.tar` would wait for a writer forever.
-        if !fs_util::is_regular_file(path) {
-            return Err(OpenFailure::Unreadable);
-        }
-
-        let zip_directory = matches!(kind, Kind::Zip)
-            .then(|| ZipDirectory::read(path))
-            .flatten();
-        let reader = |backend: Backend, mut entries: Vec<Entry>| {
-            if let Some(directory) = &zip_directory {
-                directory.describe(&mut entries);
-            }
-            ArchiveReader::new(path, backend, &entries)
-        };
-
-        if zip_directory.as_ref().is_some_and(zip_names::are_cp866) {
-            let listing = |backend: Backend| {
-                let entries = backend.available().then(|| backend.listing(path))??;
-                (!entries.is_empty()).then(|| reader(backend, entries))
-            };
-            if let Some(reader) = CP866_BACKENDS.into_iter().find_map(listing) {
-                return Ok(reader);
-            }
-        }
-
-        let mut required_missing = false;
-        let mut garbled = None;
-        for backend in kind.backends() {
-            if !backend.available() {
-                required_missing |= backend.program() == kind.required();
-                continue;
-            }
-            let Some(entries) = backend.listing(path) else {
-                if matches!(kind, Kind::Filter(_)) {
-                    break; // bsdcat would hand garbage over as it is
-                }
-                continue;
-            };
-            // The unzip of macOS destroys the non-ASCII names it prints, and a
-            // member whose name is lost cannot be extracted either. bsdtar reads
-            // them right; without it a garbled listing is still better than none.
-            if matches!(backend, Backend::Unzip(_))
-                && entries.iter().any(|e| e.stored.to_str().is_none())
-            {
-                garbled = Some((*backend, entries));
-                continue;
-            }
-            return Ok(reader(*backend, entries));
-        }
-
-        if let Some((backend, entries)) = garbled {
-            return Ok(reader(backend, entries));
-        }
-        if required_missing {
-            Err(OpenFailure::NoTool(kind.required()))
-        } else {
-            Err(OpenFailure::Unreadable)
-        }
-    }
-
-    fn new(path: &Path, backend: Backend, entries: &[Entry]) -> ArchiveReader {
-        let dotted = |e: &Entry| e.stored.as_bytes().starts_with(b"./");
-        let mut reader = ArchiveReader {
-            path: path.to_path_buf(),
-            backend,
-            libarchive: matches!(backend, Backend::Tar(program, _) if is_libarchive(program)),
-            children: HashMap::new(),
-            sizes: HashMap::new(),
-            details: HashMap::new(),
-            files: Vec::new(),
-            stored: HashMap::new(),
-            links: HashMap::new(),
-            prefix: if entries.iter().any(dotted) { "./" } else { "" },
-        };
-        reader.build(entries);
-        reader
     }
 
     // MARK: - Browsing
@@ -561,56 +475,6 @@ impl ArchiveReader {
         let files = self.files_of(entries);
         files.into_iter().map(|(_, size)| size).sum()
     }
-
-    // MARK: - Building the tree
-
-    fn build(&mut self, entries: &[Entry]) {
-        let mut seen: HashSet<PathBuf> = HashSet::new();
-
-        for entry in entries {
-            if entry.inner.as_os_str().is_empty() || is_metadata(&entry.inner) {
-                continue;
-            }
-
-            // Walk the path so every intermediate directory is registered too.
-            let mut full = PathBuf::new();
-            let mut parts = entry.inner.iter().peekable();
-            while let Some(part) = parts.next() {
-                let parent = full.clone();
-                full.push(part);
-                if seen.insert(full.clone()) {
-                    self.children.entry(parent).or_default().push(Child {
-                        name: part.to_os_string(),
-                        is_dir: parts.peek().is_some() || entry.is_dir,
-                    });
-                }
-            }
-            if !entry.is_dir {
-                self.files.push(full.clone());
-                if let Some(size) = entry.size {
-                    self.sizes.insert(full.clone(), size);
-                }
-            }
-            self.details.insert(full.clone(), entry.details.clone());
-            self.stored.insert(full, entry.stored.clone());
-        }
-
-        // A hard link is listed with size 0 and holds no bytes of its own: both
-        // are the target member's. Recorded once the walk above has seen every
-        // member, since a link can precede the member it points at.
-        for entry in entries {
-            let Some(target) = &entry.link_to else {
-                continue;
-            };
-            if !self.stored.contains_key(target) {
-                continue; // points outside the archive; nothing to borrow
-            }
-            if let Some(size) = self.sizes.get(target).copied() {
-                self.sizes.insert(entry.inner.clone(), size);
-            }
-            self.links.insert(entry.inner.clone(), target.clone());
-        }
-    }
 }
 
 /// True for the bookkeeping members tar leaves in a listing — a `git archive`
@@ -659,101 +523,6 @@ fn unzip_archive(path: &Path) -> PathBuf {
         }
     }
     path.with_file_name(OsString::from_vec(name))
-}
-
-impl Backend {
-    /// Parse `unzip -l` output into entries.
-    fn zip_listing(&self, zip: &Path) -> Option<Vec<Entry>> {
-        let mut command = self.command();
-        let output = command.arg("-l").arg(unzip_archive(zip)).output().ok()?;
-        if !self.succeeded(output.status.code()) {
-            return None;
-        }
-
-        let mut lines = output.stdout.split(|&b| b == b'\n');
-        // The header row fixes where the variable-width Name column begins.
-        // Everything in front of it is ASCII, so columns are bytes.
-        let name_start = lines.find_map(|line| {
-            let header = std::str::from_utf8(line).ok()?;
-            header.contains("Length").then(|| header.find("Name"))?
-        })?;
-
-        let mut entries: Vec<Entry> = Vec::new();
-        // Skip the dashed separator directly beneath the header.
-        for line in lines.skip(1) {
-            // A dashed line marks the footer separator before the totals row.
-            if line.trim_ascii_start().starts_with(b"---") {
-                break;
-            }
-            let Some((head, name)) = split_zip_line(line, name_start) else {
-                continue;
-            };
-            let stored = OsString::from_vec(name.to_vec());
-            entries.push(Entry {
-                inner: normalise(&stored),
-                is_dir: name.ends_with(b"/"),
-                stored,
-                size: Some(fields(head).next().and_then(number).unwrap_or(0)),
-                link_to: None,
-                details: Details::default(), // see `ZipDirectory::describe`
-            });
-        }
-        Some(entries)
-    }
-
-    /// Parse `tar -tvf` output into entries. The owner and the group are asked for as
-    /// numbers: a name may contain spaces (`domain users`), which would shift the fields
-    /// after it.
-    fn tar_listing(&self, archive: &Path) -> Option<Vec<Entry>> {
-        let mut command = self.command();
-        speak_english(&mut command);
-        let output = command
-            .args(["--numeric-owner", "-tvf"])
-            .arg(archive)
-            .output()
-            .ok()?;
-        if !self.succeeded(output.status.code()) {
-            return None;
-        }
-        let lines = output.stdout.split(|&b| b == b'\n');
-        let now = SystemTime::now();
-        Some(lines.filter_map(|line| parse_tar_line(line, now)).collect())
-    }
-
-    /// The one member of a compressed file, called like it without the suffix.
-    /// Its size is not known: finding out would take unpacking it all. Only the
-    /// start is unpacked, to see whether the tool can.
-    fn filter_listing(&self, archive: &Path) -> Option<Vec<Entry>> {
-        let mut command = self.read(archive, OsStr::new(""))?;
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let started = child
-            .stdout
-            .take()
-            .is_some_and(|mut output| fs_util::read(&mut output, &mut [0]).is_ok_and(|n| n > 0));
-        if started {
-            let _ = child.kill();
-        }
-        // Nothing may also have come out of an empty file.
-        let status = child.wait().ok()?;
-        if !started && !self.succeeded(status.code()) {
-            return None;
-        }
-        let stored = Path::new(&paths::last_component(archive))
-            .file_stem()?
-            .to_os_string();
-        Some(vec![Entry {
-            inner: normalise(&stored),
-            stored,
-            size: None,
-            is_dir: false,
-            link_to: None,
-            details: Details::default(),
-        }])
-    }
 }
 
 /// What `unzip -l` prints before the name of a member, and the name, which may itself

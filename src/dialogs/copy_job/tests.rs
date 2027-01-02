@@ -130,7 +130,9 @@ fn cancel_removes_only_the_unfinished_destination() {
     }
     assert_eq!(j.current_name, "to-b");
     j.cancel();
-    assert!(j.was_cancelled && j.is_finished);
+    assert!(j.was_cancelled && !j.is_finished);
+    assert!(!j.progress().can_cancel);
+    run(&mut j);
     assert!(fs_util::entry_exists(dir.join("to-a")));
     assert!(!fs_util::entry_exists(dir.join("to-b")));
 }
@@ -328,4 +330,27 @@ fn extended_attributes_are_kept() {
             assert_eq!(attribute(&path).as_deref(), Some(&b"kept"[..]), "{path}");
         }
     }
+}
+
+#[test]
+fn partial_tree_is_removed_in_steps() {
+    let dir = TempDir::new();
+    for i in 0..500 {
+        dir.file(&format!("src/a/{i}"), "");
+    }
+    dir.file("src/b", vec![0u8; 1000]);
+    let mut j = job(&dir, &[("src", "dst")], true);
+    while j.copied_bytes == 0 {
+        j.pump(100);
+    }
+    dir.chmod("dst/a", 0o500); // as if it had been given its mode already
+    j.cancel();
+    j.advance();
+    assert!(!j.is_finished && fs_util::entry_exists(dir.join("dst")));
+    assert!(j.progress().detail.starts_with("Cleaning up: "));
+    j.cancel(); // once is enough
+    run(&mut j);
+    assert_eq!(j.error, None);
+    assert!(!fs_util::entry_exists(dir.join("dst")));
+    assert!(fs_util::entry_exists(dir.join("src/a/499")));
 }

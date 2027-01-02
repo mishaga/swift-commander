@@ -106,8 +106,8 @@ fn stop_signals_clean_up_after_a_task() {
             let pid = world.dir.join("pid");
             world.program("gzip", &format!("echo $$ > '{pid}'; echo data; sleep 1000"));
             let mut sc = world.start_two_panels();
-            sc.select("x.gz");
-            sc.press_all(&[ENTER, DOWN]);
+            sc.enter_archive("x.gz");
+            sc.press_all(&[DOWN]);
             sc.press_all(keys);
             sc.expect(title);
             sc.expect("5 B");
@@ -124,8 +124,8 @@ fn closed_window_ends_a_task() {
     let world = World::new(&["x.gz"]);
     world.program("gzip", "echo data; sleep 1000");
     let mut sc = world.start_two_panels();
-    sc.select("x.gz");
-    sc.press_all(&[ENTER, DOWN, F5, ENTER]);
+    sc.enter_archive("x.gz");
+    sc.press_all(&[DOWN, F5, ENTER]);
     sc.expect("5 B");
     sc.hang_up();
     assert_eq!(sc.wait_for_exit().code(), Some(128 + libc::SIGHUP));
@@ -158,13 +158,13 @@ fn stop_signal_is_obeyed_after_a_command() {
     assert_eq!(sc.wait_for_exit().code(), Some(128 + libc::SIGINT));
 }
 
-/// Listing an archive is not something the app can interrupt.
+/// Creating a directory is not something the app can interrupt.
 #[test]
 fn stop_signal_is_obeyed_while_the_app_is_stuck() {
-    let world = World::new(&["x.tar"]);
-    world.program("tar", "sleep 10");
+    let world = World::new(&[]);
+    world.program("mkdir", "sleep 10");
     let mut sc = world.start();
-    sc.select("x.tar");
+    sc.type_text("mkdir x");
     sc.send(ENTER);
     std::thread::sleep(std::time::Duration::from_millis(200));
     sc.signal(libc::SIGTERM);

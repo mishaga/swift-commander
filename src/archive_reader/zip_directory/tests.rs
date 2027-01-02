@@ -35,7 +35,7 @@ fn garbage_is_survived() {
         let path = dir.file("x.zip", content);
         assert!(ZipDirectory::read(Path::new(&path)).is_none());
     }
-    let cut = ZipDirectory([&b"PK\x01\x02"[..], &[0xFF; 50]].concat());
+    let cut = ZipDirectory::new([&b"PK\x01\x02"[..], &[0xFF; 50]].concat());
     assert_eq!(cut.members().count(), 0);
 }
 

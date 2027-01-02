@@ -222,10 +222,62 @@ fn file_inside_an_archive_is_viewed() {
         &["-cf", "x.tar", "-C", &input.path(), "dir", "note.txt"],
     );
     let mut sc = world.start();
-    sc.select("x.tar");
-    sc.press_all(&[ENTER, DOWN, F3]);
+    sc.enter_archive("x.tar");
+    sc.press_all(&[DOWN, F3]);
     sc.expect_status("Cannot view dir: it is a directory", YELLOW);
     sc.press_all(&[DOWN, F3]);
     sc.expect("/x.tar/note.txt");
     sc.expect("from the archive");
+}
+
+/// A file in which it takes a while to get anywhere. It is sparse, so it takes no room,
+/// and has lines only at its start: those without an end are slow to draw.
+fn endless(world: &World) {
+    let path = world.dir.file("left/endless", "x\n".repeat(100));
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_len(1 << 36).unwrap();
+}
+
+#[test]
+fn going_to_the_end_shows_progress_and_can_be_cancelled() {
+    let world = World::new(&[]);
+    endless(&world);
+    let mut sc = view(&world, "endless");
+    sc.press(END);
+    sc.expect(" Reading ");
+    sc.press(END); // asks for the same
+    sc.expect(" of 64.0 GB");
+    sc.press(ESC);
+    sc.expect_status("Reading cancelled", YELLOW);
+    sc.expect(" View ");
+    // Another key does not wait.
+    sc.press(END);
+    sc.expect(" Reading ");
+    sc.press("w");
+    sc.expect("W Unwrap");
+    sc.expect_gone(" Reading ");
+}
+
+#[test]
+fn search_goes_on_while_typing_and_can_be_cancelled() {
+    let world = World::new(&[]);
+    endless(&world);
+    let mut sc = view(&world, "endless");
+    sc.press(F7);
+    sc.press("a");
+    sc.expect(" Searching ");
+    sc.press("b");
+    sc.expect("Search: ab");
+    sc.expect(" Searching ");
+    sc.press(ESC);
+    sc.expect_status("Search cancelled", YELLOW);
+    sc.expect("Search: ab");
+    sc.press(DOWN); // tries again
+    sc.expect(" Searching ");
+    sc.press("\x1b[200~cd\x1b[201~");
+    sc.expect("Search: abcd");
+    sc.press(ENTER);
+    sc.expect_status("Search cancelled", YELLOW);
+    sc.signal(libc::SIGTERM);
+    assert_eq!(sc.wait_for_exit().code(), Some(128 + libc::SIGTERM));
 }

@@ -12,6 +12,7 @@ use super::copy_dialog::CopyRequest;
 use super::copy_job::CopyJob;
 use super::job::{Job, Pace, Progress};
 use crate::archive_reader::{ArchiveReader, Extraction};
+use crate::utils::removal::Removal;
 use crate::utils::{fs_util, paths};
 
 /// Most bytes of names given to one run of the tool: the system limits how long its
@@ -42,6 +43,10 @@ pub struct ExtractJob {
     unpacked: VecDeque<(PathBuf, PathBuf)>,
     /// `Some` while one is being copied there because it cannot be moved.
     carrying: Option<CopyJob>,
+    /// Temporary directory being removed, with whatever is still in it.
+    leftovers: Option<Removal>,
+    /// Whether it has failed or was cancelled, and only cleans up.
+    is_stopping: bool,
 
     total_bytes: Option<u64>,
     /// Bytes of the batches already extracted.
@@ -68,6 +73,8 @@ impl ExtractJob {
             extraction: None,
             unpacked: VecDeque::new(),
             carrying: None,
+            leftovers: None,
+            is_stopping: false,
             done_bytes: 0,
             written_bytes: 0,
         }
@@ -77,12 +84,23 @@ impl ExtractJob {
         if let Some(job) = &mut self.carrying {
             let pace = job.advance();
             if job.is_finished {
-                if let Some(problem) = job.error.take() {
+                let problem = job.error.take();
+                self.carrying = None;
+                if let Some(problem) = problem.filter(|_| !self.is_stopping) {
                     return Err(problem);
                 }
-                self.carrying = None;
             }
             return Ok(pace);
+        }
+        if let Some(leftovers) = &mut self.leftovers {
+            if !leftovers.clean() {
+                self.leftovers = None;
+            }
+            return Ok(Pace::Busy);
+        }
+        if self.is_stopping {
+            self.is_finished = true;
+            return Ok(Pace::Busy);
         }
         if let Some((file, dest)) = self.unpacked.pop_front() {
             self.deliver(file, dest)?;
@@ -91,7 +109,7 @@ impl ExtractJob {
         if let Some(extraction) = &mut self.extraction {
             if self.batch.is_empty() {
                 self.done_bytes = self.written_bytes;
-                self.extraction = None; // removes the temporary directory
+                self.leftovers = self.extraction.take().map(Extraction::stop);
                 return Ok(Pace::Busy);
             }
             self.written_bytes = self.done_bytes + extraction.written();
@@ -146,13 +164,16 @@ impl ExtractJob {
         Ok(())
     }
 
+    /// Do nothing more but clean up: first the destination, then what was unpacked.
     fn stop(&mut self) {
-        // First what writes into the destination, then what it reads from.
-        if let Some(mut job) = self.carrying.take() {
+        self.is_stopping = true;
+        if let Some(job) = &mut self.carrying {
             job.cancel();
         }
-        self.extraction = None;
-        self.is_finished = true;
+        if let Some(extraction) = self.extraction.take() {
+            self.leftovers = Some(extraction.stop());
+        }
+        self.is_finished = self.carrying.is_none() && self.leftovers.is_none();
     }
 }
 
@@ -185,8 +206,12 @@ impl Job for ExtractJob {
     }
 
     fn cancel(&mut self) {
-        self.was_cancelled = true;
-        self.stop();
+        // Once everything is in its place there is nothing left to cancel.
+        let is_done = self.leftovers.is_some() && self.batches.len() == 0;
+        if !self.is_stopping && !is_done {
+            self.was_cancelled = true;
+            self.stop();
+        }
     }
 
     fn is_finished(&self) -> bool {
@@ -205,6 +230,9 @@ impl Job for ExtractJob {
             Some(extraction) => extraction.current(),
             None => fs_util::to_string(&self.dest_name),
         };
+        if let Some(leftovers) = &self.leftovers {
+            return Progress::of_cleanup(TITLE, name, leftovers.removed);
+        }
         Progress::of_bytes(TITLE, name, self.written_bytes, self.total_bytes)
     }
 }

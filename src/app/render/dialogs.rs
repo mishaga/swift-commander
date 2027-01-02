@@ -570,7 +570,11 @@ pub(super) fn render_progress(p: &Progress, rows: usize, cols: usize) -> String 
         },
         text::fit(&format!(" {}", p.detail), inner_w),
         text::spaces(inner_w),
-        button_row(&["Cancel"], 0, inner_w),
+        if p.can_cancel {
+            button_row(&["Cancel"], 0, inner_w)
+        } else {
+            text::spaces(inner_w)
+        },
     ];
 
     box_overlay(p.title, &body, width, rows, cols)

@@ -225,6 +225,11 @@ impl Lines {
         self.is_finished && !self.is_damaged
     }
 
+    /// Bytes scanned so far.
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+
     /// Size of the source in bytes.
     pub fn size(&self) -> u64 {
         self.source.size()
@@ -235,32 +240,39 @@ impl Lines {
     /// Ensure lines `0…index` are scanned (or EOF reached).
     pub fn scan(&mut self, through_line: usize) {
         while !self.is_finished && self.count <= through_line {
-            let chunk = self
-                .source
-                .read(self.position, CHUNK_SIZE)
-                .unwrap_or_else(|e| {
-                    // What there is so far can still be looked at.
-                    self.is_damaged = true;
-                    self.problem = Some(fs_util::message(&e));
-                    Vec::new()
-                });
-            if chunk.is_empty() {
-                // The bytes after the last newline are a line too, possibly an empty
-                // one: the trailing blank line of a file ending in \n.
-                self.add_line(self.splitter.continues, self.position);
-                self.splitter = Splitter::default();
-                self.is_finished = true;
-                break;
+            self.scan_chunk();
+        }
+    }
+
+    /// Scan a little further.
+    pub fn scan_chunk(&mut self) {
+        if self.is_finished {
+            return;
+        }
+        let chunk = self
+            .source
+            .read(self.position, CHUNK_SIZE)
+            .unwrap_or_else(|e| {
+                // What there is so far can still be looked at.
+                self.is_damaged = true;
+                self.problem = Some(fs_util::message(&e));
+                Vec::new()
+            });
+        if chunk.is_empty() {
+            // The bytes after the last newline are a line too, possibly an empty
+            // one: the trailing blank line of a file ending in \n.
+            self.add_line(self.splitter.continues, self.position);
+            self.splitter = Splitter::default();
+            self.is_finished = true;
+        }
+        for byte in chunk {
+            let continues = self.splitter.continues;
+            match self.splitter.take(byte) {
+                Boundary::None => {}
+                Boundary::LineBreak => self.add_line(continues, self.position + 1),
+                Boundary::Cut => self.add_line(continues, self.position),
             }
-            for byte in chunk {
-                let continues = self.splitter.continues;
-                match self.splitter.take(byte) {
-                    Boundary::None => {}
-                    Boundary::LineBreak => self.add_line(continues, self.position + 1),
-                    Boundary::Cut => self.add_line(continues, self.position),
-                }
-                self.position += 1;
-            }
+            self.position += 1;
         }
     }
 

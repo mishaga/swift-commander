@@ -1,5 +1,6 @@
 use super::lines::{CHUNK_SIZE, MAX_LINE, MAX_OVERRUN};
 use super::*;
+use crate::dialogs::job::Job;
 use crate::test_support::TempDir;
 
 /// Serves bytes from memory.
@@ -25,6 +26,31 @@ fn viewer(content: &str, wrap: bool) -> FileViewer {
     let mut viewer = FileViewer::new("x".to_string(), Box::new(source), wrap);
     viewer.prepare(VIEWPORT, COLS);
     viewer
+}
+
+impl FileViewer {
+    fn finish(&mut self, viewport: usize, cols: usize) -> bool {
+        self.screen = (viewport, cols);
+        while !self.is_finished() {
+            self.advance();
+        }
+        self.seek.take().unwrap().is_found
+    }
+
+    fn scroll_to_end(&mut self, viewport: usize, cols: usize) {
+        self.seek_end();
+        self.finish(viewport, cols);
+    }
+
+    fn find(&mut self, query: &str, viewport: usize, cols: usize) -> bool {
+        self.seek_match(query);
+        self.finish(viewport, cols)
+    }
+
+    fn find_another(&mut self, query: &str, forward: bool, viewport: usize, cols: usize) -> bool {
+        self.seek_another_match(query, forward);
+        self.finish(viewport, cols)
+    }
 }
 
 /// The line and the place in it of the current hit.

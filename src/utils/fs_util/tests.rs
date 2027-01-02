@@ -16,31 +16,6 @@ fn kinds_of_entries_are_told_apart() {
 }
 
 #[test]
-fn remove_item_removes_files_and_trees() {
-    let dir = TempDir::new();
-    let file = dir.file("file", "");
-    dir.file("tree/deep/file", "");
-
-    remove_item(&file).unwrap();
-    remove_item(dir.join("tree")).unwrap();
-
-    assert!(!entry_exists(&file) && !entry_exists(dir.join("tree")));
-    assert!(remove_item(&file).is_err());
-}
-
-#[test]
-fn remove_item_does_not_follow_a_symlink() {
-    let dir = TempDir::new();
-    let kept = dir.file("tree/file", "");
-    let link = dir.symlink("tree", "link");
-
-    remove_item(&link).unwrap();
-
-    assert!(fs::symlink_metadata(&link).is_err());
-    assert!(entry_exists(&kept));
-}
-
-#[test]
 fn renaming_never_replaces_an_entry() {
     let dir = TempDir::new();
     let file = dir.file("file", "new");
@@ -170,23 +145,6 @@ fn to_string_converts_a_path() {
     assert_eq!(to_string("/a/b"), "/a/b");
     let broken = std::ffi::OsStr::from_bytes(b"\xef.txt");
     assert_eq!(to_string(broken), "\u{FFFD}.txt");
-}
-
-#[test]
-fn write_protected_tree_is_discarded() {
-    let dir = TempDir::new();
-    let kept = dir.file("outside/file", "");
-    dir.chmod("outside", 0o555);
-    dir.file("tree/locked/closed/file", "");
-    dir.symlink("../../outside", "tree/locked/link");
-    dir.chmod("tree/locked/closed", 0);
-    dir.chmod("tree/locked", 0o555);
-    discard(Path::new(&dir.join("tree")));
-    assert!(!entry_exists(dir.join("tree")));
-    assert!(entry_exists(&kept)); // neither removed nor unlocked
-    let mode = fs::metadata(dir.join("outside")).unwrap().mode();
-    assert_eq!(mode & 0o777, 0o555);
-    dir.chmod("outside", 0o755);
 }
 
 #[test]

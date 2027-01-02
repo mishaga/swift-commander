@@ -2,18 +2,21 @@
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 
+use super::tool::Tool;
 use super::{ArchiveReader, Backend, failure};
+use crate::utils::removal::Removal;
 use crate::utils::{fs_util, paths};
 
 /// A tool at work, unpacking into a directory of our own. Dropping it stops the
 /// tool and removes the directory with everything in it, so that a failed or
-/// cancelled extraction leaves nothing behind.
+/// cancelled extraction leaves nothing behind. Where that may be a lot, use `stop`.
 pub struct Extraction {
     /// `None` once it has ended.
-    child: Option<Child>,
+    tool: Option<Tool>,
     backend: Backend,
+    /// Empty once somebody else has to remove it.
     scratch: PathBuf,
     /// What is being done, for the messages.
     verb: &'static str,
@@ -86,7 +89,7 @@ impl Extraction {
         expected: Vec<(PathBuf, Option<u64>)>,
     ) -> Extraction {
         Extraction {
-            child: None,
+            tool: None,
             backend: reader.backend,
             scratch,
             verb,
@@ -137,7 +140,7 @@ impl Extraction {
         // Into a file: nobody reads a pipe while the tool is running, and it
         // would wait forever once that is full.
         command.stderr(File::create(self.complaint_file()).ok()?);
-        self.child = Some(command.spawn().ok()?);
+        self.tool = Some(Tool::start(&mut command)?);
         Some(())
     }
 
@@ -146,13 +149,13 @@ impl Extraction {
     /// error. A damaged file must not pass for a good one, so the tool's verdict
     /// counts as well.
     pub fn poll(&mut self) -> Option<Result<Vec<PathBuf>, String>> {
-        let succeeded = match self.child.as_mut().map(Child::try_wait) {
+        let succeeded = match self.tool.as_mut().map(Tool::try_wait) {
             Some(Ok(None)) => return None,
             Some(Ok(Some(status))) => self.backend.succeeded(status.code()),
             Some(Err(_)) => false,
             None => true, // there was nothing to do for a tool
         };
-        self.child = None;
+        self.tool = None;
         Some(if succeeded && self.missing().is_none() {
             Ok(self.entries.iter().map(|(_, file)| file.clone()).collect())
         } else {
@@ -181,6 +184,12 @@ impl Extraction {
             None => format!("one of {} items", self.entries.len()),
         };
         failure(self.verb, &name, complaint)
+    }
+
+    /// Stop the tool, and leave it to the caller to remove the directory bit by bit.
+    pub fn stop(mut self) -> Removal {
+        self.tool = None;
+        Removal::of_leftovers(std::mem::take(&mut self.scratch))
     }
 
     /// Bytes written so far, judging by the files that have appeared.
@@ -213,12 +222,10 @@ impl Extraction {
 
 impl Drop for Extraction {
     fn drop(&mut self) {
-        if let Some(child) = &mut self.child {
-            // The whole group: GNU tar has a decompressor working for it.
-            // SAFETY: the child is not waited for yet, so the id is still its own.
-            unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-            let _ = child.wait();
+        self.tool = None; // or it would go on writing there
+        if !self.scratch.as_os_str().is_empty() {
+            let mut leftovers = Removal::of_leftovers(std::mem::take(&mut self.scratch));
+            while leftovers.clean() {}
         }
-        fs_util::discard(&self.scratch);
     }
 }

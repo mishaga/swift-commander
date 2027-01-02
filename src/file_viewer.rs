@@ -8,8 +8,11 @@ use std::path::Path;
 use crate::utils::text;
 
 mod lines;
+mod seek;
 
 use lines::Lines;
+use seek::Seek;
+pub use seek::Target;
 
 /// Byte source for the viewer: a file on disk, or a stand-in for one in the
 /// tests.
@@ -94,7 +97,8 @@ pub struct Position {
 
 /// Lines are read and decoded on demand from a `ByteSource`, so opening a huge
 /// file is cheap. Pressing End reads to the end on demand, like a pager, but the text
-/// passed on the way is not held in memory, see `Lines`.
+/// passed on the way is not held in memory, see `Lines`. That, and a search, is done in
+/// small steps: the viewer is the `Job` for it.
 ///
 /// A line longer than `lines::MAX_LINE` is kept as several `Line`s. To everything that
 /// moves around they are lines of their own; only the numbers shown, and a search
@@ -130,6 +134,11 @@ pub struct FileViewer {
     /// reason: the key may be held down.
     exhausted: Option<bool>,
 
+    /// What is being looked for, until the result is taken from here.
+    pub seek: Option<Seek>,
+    /// The rows and columns `prepare` was last given.
+    screen: (usize, usize),
+
     lines: Lines,
 }
 
@@ -146,6 +155,8 @@ impl FileViewer {
             origin: (0, 0),
             missing: None,
             exhausted: None,
+            seek: None,
+            screen: (1, 1),
             lines: Lines::new(source),
         }
     }
@@ -213,6 +224,7 @@ impl FileViewer {
     /// `viewport` lines is an upper bound on what wrapping can need, since
     /// every line takes at least one row.
     pub fn prepare(&mut self, viewport: usize, cols: usize) {
+        self.screen = (viewport, cols);
         self.lines.scan(self.top + viewport);
         let width = self.text_width(cols);
         if self.lines.is_finished() {
@@ -333,11 +345,6 @@ impl FileViewer {
         self.top_row = 0;
     }
 
-    pub fn scroll_to_end(&mut self, viewport: usize, cols: usize) {
-        self.lines.scan(usize::MAX); // read to EOF on demand
-        (self.top, self.top_row) = self.last_top(viewport, self.text_width(cols));
-    }
-
     /// Switch line wrapping on or off. Both the horizontal offset and the
     /// sub-row only mean something in one of the modes, so they reset.
     pub fn toggle_wrap(&mut self) {
@@ -382,90 +389,6 @@ impl FileViewer {
         self.exhausted = None;
     }
 
-    /// Scroll to the first occurrence of `query` (case-insensitive) from where the
-    /// search began to the end of the file. Meant to be called as the query is typed: a longer one is looked for from the hit of the shorter one, so
-    /// that typing it reads the file once at most. Returns false, leaving the position
-    /// unchanged, when there is none; an empty query always "matches".
-    pub fn find(&mut self, query: &str, viewport: usize, cols: usize) -> bool {
-        self.exhausted = None;
-        if query.is_empty() {
-            self.match_hit = None;
-            return true;
-        }
-        if self.missing.as_ref().is_some_and(|m| query.contains(m)) {
-            return false;
-        }
-        let from = self
-            .match_hit
-            .filter(|_| query.starts_with(&self.hit_query))
-            .map_or(self.origin, |hit| (hit.line, hit.start));
-        let found = self.first_match(query, from);
-        match found {
-            Some(place) => self.show_hit(query, place, viewport, cols),
-            None => self.missing = Some(query.to_string()),
-        }
-        found.is_some()
-    }
-
-    /// Scroll to the next occurrence of `query` after the current hit, or to the one
-    /// before it. When it has not been found from where the search began on, there may
-    /// still be one before that place. Returns false, leaving the position unchanged,
-    /// when there is none up to that end of the file.
-    pub fn find_another(
-        &mut self,
-        query: &str,
-        forward: bool,
-        viewport: usize,
-        cols: usize,
-    ) -> bool {
-        if query.is_empty() || self.exhausted == Some(forward) {
-            return false;
-        }
-        let hit = self.match_hit.filter(|_| self.hit_query == query);
-        let found = match (hit, forward) {
-            (Some(hit), true) => self.first_match(query, (hit.line, hit.start + 1)),
-            (Some(hit), false) => self.last_match(query, (hit.line, hit.start)),
-            (None, true) => None, // `find` has looked there
-            (None, false) => self.last_match(query, self.origin),
-        };
-        if let Some(place) = found {
-            self.origin = place;
-            self.missing = None; // it was so for another origin
-            self.exhausted = None;
-            self.show_hit(query, place, viewport, cols);
-        } else {
-            self.exhausted = Some(forward);
-        }
-        found.is_some()
-    }
-
-    /// The first occurrence of `query` not before `from`, as a line and a `char` in it.
-    /// Scans further into the file on demand.
-    fn first_match(&mut self, query: &str, from: (usize, usize)) -> Option<(usize, usize)> {
-        let (mut line, mut from) = from;
-        loop {
-            self.lines.scan(line + 1); // the match may run on into the next piece
-            let length = self.lines.get(line)?.length;
-            let found = self.occurrences_in(line, query);
-            if let Some(start) = found.into_iter().find(|&start| start >= from) {
-                return Some((line, start));
-            }
-            line += 1;
-            // Not 0 if the line was cut right after the place to start from.
-            from = from.saturating_sub(length);
-        }
-    }
-
-    /// The last occurrence of `query` before `until`. All of that is scanned already.
-    fn last_match(&mut self, query: &str, until: (usize, usize)) -> Option<(usize, usize)> {
-        (0..=until.0).rev().find_map(|line| {
-            let places = self.occurrences_in(line, query).into_iter();
-            places
-                .map(|start| (line, start))
-                .rfind(|&place| place < until)
-        })
-    }
-
     /// Where `query` starts in the line at `index`, as `char` offsets, including the
     /// matches that end in the next piece of a cut line.
     fn occurrences_in(&mut self, index: usize, query: &str) -> Vec<usize> {
@@ -483,7 +406,8 @@ impl FileViewer {
     /// on screen: its line at the top, and sideways (or
     /// down through a line that wraps past the whole viewport) as needed so
     /// the matched text itself is visible, not just its line.
-    fn show_hit(&mut self, query: &str, place: (usize, usize), viewport: usize, cols: usize) {
+    fn show_hit(&mut self, query: &str, place: (usize, usize)) {
+        let (viewport, cols) = self.screen;
         let (line, start) = place;
         let hit = Match {
             line,

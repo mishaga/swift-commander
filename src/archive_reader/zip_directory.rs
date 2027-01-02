@@ -32,7 +32,11 @@ const TYPE_MASK: u32 = 0o170000;
 const SYMLINK: u32 = 0o120000;
 
 /// The central directory as it is in the file.
-pub struct ZipDirectory(Vec<u8>);
+pub struct ZipDirectory {
+    bytes: Vec<u8>,
+    /// Where the header of each member starts, by its name.
+    places: HashMap<Vec<u8>, usize>,
+}
 
 /// What it has about one member.
 pub struct Member<'a> {
@@ -66,37 +70,59 @@ impl ZipDirectory {
         file.seek(SeekFrom::Start(start)).ok()?;
         let mut directory = Vec::new();
         file.take(size).read_to_end(&mut directory).ok()?;
-        Some(ZipDirectory(directory))
+        Some(ZipDirectory::new(directory))
+    }
+
+    fn new(bytes: Vec<u8>) -> ZipDirectory {
+        let places = members_of(&bytes).map(|(at, member)| (member.name.to_vec(), at));
+        ZipDirectory {
+            places: places.collect(),
+            bytes,
+        }
     }
 
     pub fn members(&self) -> impl Iterator<Item = Member<'_>> {
-        let mut rest = &self.0[..];
-        std::iter::from_fn(move || {
-            if !rest.starts_with(b"PK\x01\x02") {
-                return None;
-            }
-            let name_end = HEADER_LENGTH + number(rest, 28, 2)?;
-            let extra_end = name_end + number(rest, 30, 2)?;
-            let member = Member {
-                header: rest.get(..HEADER_LENGTH)?,
-                name: rest.get(HEADER_LENGTH..name_end)?,
-                extra: rest.get(name_end..extra_end)?,
-            };
-            rest = rest.get(extra_end + number(rest, 32, 2)?..)?;
-            Some(member)
-        })
+        members_of(&self.bytes).map(|(_, member)| member)
     }
 
     /// Complete what a tool has listed. A member is found by its name, which fails
     /// only for one the tool had to convert; it keeps what the listing says.
     pub fn describe(&self, entries: &mut [Entry]) {
-        let members: HashMap<&[u8], Member> = self.members().map(|m| (m.name, m)).collect();
         for entry in entries {
-            if let Some(member) = members.get(entry.stored.as_encoded_bytes()) {
+            let place = self.places.get(entry.stored.as_encoded_bytes());
+            if let Some((member, _)) = place.and_then(|&at| member_at(&self.bytes, at)) {
                 member.describe(&mut entry.details);
             }
         }
     }
+}
+
+/// The members in the directory `bytes`, each with the place of its header.
+fn members_of(bytes: &[u8]) -> impl Iterator<Item = (usize, Member<'_>)> {
+    let mut next = 0;
+    std::iter::from_fn(move || {
+        let at = next;
+        let (member, end) = member_at(bytes, at)?;
+        next = end;
+        Some((at, member))
+    })
+}
+
+/// The member whose header starts at `at`, and where the next one does.
+fn member_at(bytes: &[u8], at: usize) -> Option<(Member<'_>, usize)> {
+    let header = bytes.get(at..)?;
+    if !header.starts_with(b"PK\x01\x02") {
+        return None;
+    }
+    let name_end = HEADER_LENGTH + number(header, 28, 2)?;
+    let extra_end = name_end + number(header, 30, 2)?;
+    let end = extra_end + number(header, 32, 2)?;
+    let member = Member {
+        name: header.get(HEADER_LENGTH..name_end)?,
+        extra: header.get(name_end..extra_end)?,
+        header: header.get(..HEADER_LENGTH)?,
+    };
+    (end <= header.len()).then_some((member, at + end))
 }
 
 impl Member<'_> {

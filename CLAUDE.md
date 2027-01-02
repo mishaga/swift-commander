@@ -60,17 +60,25 @@ threads. Each iteration: consume any pending resize → if a `Task` is in flight
 it for up to 50 ms (keeps the UI responsive and the task cancellable) → otherwise block on
 `term.read_key()` → `handle(key)` → `render()`.
 
-A `Task` is a copy, a deletion, an extraction or the unpacking of a file to view; each implements `Job`
+A `Task` is a copy, a deletion, an extraction, the opening of an archive, the unpacking of a file to
+view, or the viewer looking for the end of its file or a match; each implements `Job`
 ([src/dialogs/job.rs](src/dialogs/job.rs)). `App::start` gives a new one its first slice at
 once, so that a short operation never flashes a progress box, and `App::work` looks for a
 cancel key after every `advance()` — hence a step must stay small. Nothing that may take
-long (removing a tree, walking one, waiting for a tool) belongs outside a job.
+long (removing a tree, walking one, waiting for a tool) belongs outside a job. That includes
+cleaning up: after `cancel()` or a failure a job goes on until `is_finished()`, removing its
+leftovers bit by bit (`Removal::of_leftovers`), without a Cancel button (`Progress::can_cancel`).
+
+`Task::Seek` is different in two ways. The job is the `FileViewer` itself
+([src/file_viewer/seek.rs](src/file_viewer/seek.rs)), as it has to be drawn meanwhile. And any key
+ends it and then acts as usual (`App::next_key`), so that typing a query never waits for the
+search; only the key that began it is ignored, since it repeats while held down.
 
 SIGHUP, SIGINT, SIGQUIT and SIGTERM ([src/stop_signals.rs](src/stop_signals.rs)) only set a
 flag; the loop then cancels the task, which removes what it left unfinished, and exits with
 128+N. While the terminal is lent to a program there is nothing to clean up, so the handler
 exits at once; it also does when the loop has not responded for two seconds (`alarm`), as
-while an archive is being listed.
+while a `mkdir` of the command prompt hangs.
 
 Rendering is **full-frame every iteration**: `render_browser` rewrites every cell
 (both panels' rows, status bar), then modal overlays are drawn on top with
@@ -110,7 +118,8 @@ reference keeps those borrows disjoint.
 A `Panel` ([src/panel.rs](src/panel.rs)) browses **either** the real filesystem
 (`archive == None`) **or** the inside of an archive (`archive == Some`, with `inner_path`
 tracking the location inside it while `path` stays on the containing directory). Entering
-a recognised archive swaps the panel into archive mode; `..` at the archive root swaps it
+a recognised archive swaps the panel into archive mode (`Panel::enter` only returns the file;
+`OpenJob` opens it, and `Panel::enter_opened` shows the result); `..` at the archive root swaps it
 back.
 
 Names and paths are `OsString` / `PathBuf` throughout, since a name need not be UTF-8; they
@@ -129,7 +138,8 @@ becomes an *extract/unarchive* into the other (real) panel — see `CopyMode::Ex
 **shells out to system tools** (listing, single-member extraction to stdout, and subtree
 extraction to a temp dir) instead of taking any decompression dependency.
 
-Which tool is decided once, when the archive is opened, by `Kind::of` on the *suffix*
+Which tool is decided once, when the archive is opened (`Opening`, which reads the output of the
+tool as it comes and adds each entry to the tree at once), by `Kind::of` on the *suffix*
 (sniffing content would mean opening every file the cursor lands on) and then by probing:
 the first candidate program that is installed **and** whose listing succeeds wins. `unzip`
 handles `.zip` and the Java formats, with `bsdtar` taking over when the listing has garbled names (the `unzip`
@@ -137,8 +147,8 @@ of macOS destroys non-ASCII ones); `tar` handles the tar family; `.rar`, `.7z`, 
 which is what macOS ships as `tar` and Linux usually installs as `bsdtar` — hence the
 candidate lists in `Kind::backends`, and `Kind::required` for the "install X" notice when
 nothing can read the file. Failing to open reports through `OpenFailure`, which
-`Panel::enter` turns into a status-bar message (`NotArchive` stays silent — Enter on an
-ordinary file is not an open-the-archive gesture). `Kind::of` also decides what is coloured
+`OpenJob` turns into a status-bar message (there is no job for an ordinary file: Enter on one is
+not an open-the-archive gesture). `Kind::of` also decides what is coloured
 as an archive, so the two cannot disagree.
 
 A single compressed file (`Kind::Filter`: `.gz`, `.xz`, …) is an archive with one member of

@@ -96,8 +96,9 @@ The binaries are ad-hoc signed, not notarized with an Apple Developer ID.
   name, or, after `Ctrl+O`, by extension, size or date, in either direction; each
   panel has its own order. Numbers in names go by their value: `file2` comes before
   `file10`.
-- Copying, moving to another disk, deleting, extracting and unpacking a file to view
-  it show their progress when they take long, and `Esc` cancels them. So does closing
+- Copying, moving to another disk, deleting, opening an archive, extracting from it and
+  unpacking a file to view it show their progress when they take long, and `Esc` cancels
+  them. So does closing
   the window: nothing half-done is left behind.
 - A panel whose directory is deleted moves to the nearest one above it.
 - File names may be in any script, and need not even be valid UTF-8.
@@ -234,6 +235,9 @@ number only on the first. Bytes that are not valid UTF-8 are shown as Latin-1.
 The search looks from the top of the screen to the end of the file; `↑` also finds what is
 above. It ignores case, and its label turns red when there is no match. `Enter` or `Esc`
 closes it and leaves the match on the screen.
+
+Going to the end of a huge file, or searching it, shows the progress. `Esc` cancels that, and
+any other key ends it too and does what it always does, so you can go on typing.
 
 | Key             | Action                                              |
 |-----------------|-----------------------------------------------------|

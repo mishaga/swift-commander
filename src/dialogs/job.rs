@@ -21,6 +21,8 @@ pub struct Progress {
     pub fraction: Option<f64>,
     /// How much is done, in words.
     pub detail: String,
+    /// False while it is cleaning up after itself, which has to be done in any case.
+    pub can_cancel: bool,
 }
 
 impl Progress {
@@ -38,6 +40,18 @@ impl Progress {
                 Some(total) => format!("{done} of {}", byte_size::human(total)),
                 None => done,
             },
+            can_cancel: true,
+        }
+    }
+
+    /// Progress of removing what was left unfinished, `removed` entries so far.
+    pub fn of_cleanup(title: &'static str, name: String, removed: usize) -> Self {
+        Progress {
+            title,
+            name,
+            fraction: None,
+            detail: format!("Cleaning up: {removed} removed"),
+            can_cancel: false,
         }
     }
 }
@@ -45,7 +59,9 @@ impl Progress {
 pub trait Job {
     /// Do a small piece of the work: a fraction of what fits between two frames.
     fn advance(&mut self) -> Pace;
-    /// Stop, leaving nothing half-written. The job is finished then.
+    /// Stop, leaving nothing half-written. Removing that may take long too, so the job
+    /// is not always finished then, and has to be advanced until it is. A second call
+    /// changes nothing.
     fn cancel(&mut self);
     fn is_finished(&self) -> bool;
     fn progress(&self) -> Progress;

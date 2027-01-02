@@ -9,11 +9,16 @@ use crate::dialogs::job::{Job, Pace};
 use crate::dialogs::view_job::ViewJob;
 use crate::file_viewer::ByteSource;
 use crate::sorting::Sorting;
-use crate::test_support::{TempDir, tool};
-use crate::utils::date_format;
+use crate::test_support::{TempDir, open_archive, tool};
+use crate::utils::{date_format, fs_util};
 
 fn open(path: &str) -> Rc<ArchiveReader> {
-    Rc::new(ArchiveReader::open(path).unwrap_or_else(|_| panic!("cannot open {path}")))
+    let opened = open_archive(path).unwrap();
+    Rc::new(opened.unwrap_or_else(|_| panic!("cannot open {path}")))
+}
+
+fn failure(path: &str) -> OpenFailure {
+    open_archive(path).unwrap().err().unwrap()
 }
 
 /// Extract `inner` as the app does it; the result is the problem, if any.
@@ -211,12 +216,10 @@ fn links_inside_a_tar() {
 #[test]
 fn files_that_cannot_be_opened() {
     let dir = TempDir::new();
-    for (name, not_archive) in [("x.txt", true), ("x.zip", false), ("x.tar", false)] {
-        let failure = ArchiveReader::open(dir.file(name, "garbage"))
-            .err()
-            .unwrap();
-        assert_eq!(matches!(failure, OpenFailure::NotArchive), not_archive);
-        assert_eq!(matches!(failure, OpenFailure::Unreadable), !not_archive);
+    assert!(open_archive(dir.file("x.txt", "garbage")).is_none());
+    for name in ["x.zip", "x.tar"] {
+        let failure = failure(&dir.file(name, "garbage"));
+        assert!(matches!(failure, OpenFailure::Unreadable));
     }
 }
 
@@ -327,7 +330,9 @@ fn metadata_and_escaping_members_are_hidden() {
         entry("good", None),
         entry("dangling", Some("outside")),
     ];
-    let reader = ArchiveReader::new(Path::new(""), Backend::Unzip(None), &entries);
+    let mut builder = opening::Builder::new(Path::new(""), Backend::Unzip(None));
+    entries.into_iter().for_each(|entry| builder.add(entry));
+    let reader = builder.finish();
     assert_eq!(names(&reader, ""), ["..", "dangling", "good"]);
     assert!(reader.links.is_empty());
 }
@@ -459,7 +464,7 @@ fn directory_brings_the_targets_of_its_hard_links() {
 fn pipe_called_like_an_archive_is_not_opened() {
     let dir = TempDir::new();
     tool(&dir.path(), "mkfifo", &["x.tar"]);
-    let failure = ArchiveReader::open(dir.join("x.tar")).err().unwrap();
+    let failure = failure(&dir.join("x.tar"));
     assert!(matches!(failure, OpenFailure::Unreadable));
 }
 
@@ -524,7 +529,7 @@ fn compressed_file_may_be_empty_but_not_damaged() {
     );
 
     dir.file("bad.gz", "garbage");
-    let failure = ArchiveReader::open(dir.join("bad.gz")).err().unwrap();
+    let failure = failure(&dir.join("bad.gz"));
     assert!(matches!(failure, OpenFailure::Unreadable));
 
     // Cut short: it opens, as only the start is looked at.
@@ -550,7 +555,7 @@ fn zip_made_by_russian_windows_is_read() {
         b"\xaf\xe0\xa8\xa2\xa5\xe2 \xac\xa8\xe0.txt",
     ];
     let path = dir.file("old.zip", zip_names::test_zip(&names_in_zip, 0, b"data"));
-    let directory = ZipDirectory::read(Path::new(&path)).unwrap();
+    let directory = zip_directory::ZipDirectory::read(Path::new(&path)).unwrap();
     assert!(zip_names::are_cp866(&directory));
     let has_tool = Backend::Tar("bsdtar", None).available();
     if !has_tool {

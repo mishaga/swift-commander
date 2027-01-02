@@ -2,13 +2,13 @@
 
 use super::*;
 use crate::file_viewer::ByteSource;
-use crate::test_support::{TempDir, tool};
+use crate::test_support::{TempDir, open_archive, tool};
 
 fn reader(dir: &TempDir) -> ArchiveReader {
     dir.file("a", "data");
     dir.symlink("/etc/passwd", "link");
     tool(&dir.path(), "tar", &["-cf", "x.tar", "a", "link"]);
-    ArchiveReader::open(dir.join("x.tar")).ok().unwrap()
+    open_archive(dir.join("x.tar")).unwrap().unwrap()
 }
 
 fn run(job: &mut ViewJob) {
