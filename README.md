@@ -179,6 +179,10 @@ through as an escape sequence, but `Ctrl+3` keeps its legacy byte `0x1B` — the
 exact byte the `Esc` key sends, leaving the two impossible to tell apart. Level
 2 reports modified keys as escape sequences even when a legacy code exists.
 
+`Ctrl` + letter also works in a layout without Latin letters (`Ctrl+Ы` is `Ctrl+S`
+in the Russian one) in terminals with the kitty protocol, which tells `sc` where
+the key is on a US keyboard. Latin layouts such as Dvorak keep their own letters.
+
 ### Dialogs and text fields
 
 | Key                   | Action                                      |

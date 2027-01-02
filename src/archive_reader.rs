@@ -701,11 +701,17 @@ impl Backend {
         Some(entries)
     }
 
-    /// Parse `tar -tvf` output into entries.
+    /// Parse `tar -tvf` output into entries. The owner and the group are asked for as
+    /// numbers: a name may contain spaces (`domain users`), which would shift the fields
+    /// after it.
     fn tar_listing(&self, archive: &Path) -> Option<Vec<Entry>> {
         let mut command = self.command();
         speak_english(&mut command);
-        let output = command.arg("-tvf").arg(archive).output().ok()?;
+        let output = command
+            .args(["--numeric-owner", "-tvf"])
+            .arg(archive)
+            .output()
+            .ok()?;
         if !self.succeeded(output.status.code()) {
             return None;
         }
@@ -788,8 +794,8 @@ fn is_libarchive(program: &str) -> bool {
 /// Parse one verbose tar listing line. Two layouts exist and both are matched:
 ///
 /// ```text
-/// -rw-r--r--  0 mishaga wheel     6 12 Aug 16:31 t/a.txt        (libarchive)
-/// -rw-r--r-- mishaga/wheel        6 2026-08-12 16:31 t/a.txt    (GNU tar)
+/// -rw-r--r--  0 501    0          6 12 Aug 16:31 t/a.txt        (libarchive)
+/// -rw-r--r-- 501/0                6 2026-08-12 16:31 t/a.txt    (GNU tar)
 /// ```
 ///
 /// They differ in how many fields precede the name (8 against 5) and where the

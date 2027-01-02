@@ -117,6 +117,18 @@ fn marks_are_shown_and_limit_single_entry_commands() {
 }
 
 #[test]
+fn shortcuts_work_in_a_russian_layout() {
+    let world = World::new(&["alpha", "beta"]);
+    let mut sc = world.start();
+    // Without flag 4 (of 1 + 4) kitty does not tell the key's place in the US layout.
+    sc.wait_for_output(0, "\x1b[>5u");
+    sc.press("\x1b[1099::115;5u"); // Ctrl+ы, on the key of S
+    sc.expect_left("Search:");
+    sc.type_text("be");
+    sc.expect_selected("beta");
+}
+
+#[test]
 fn incremental_search_jumps_to_a_prefix() {
     let world = World::new(&["alpha", "beta", "bravo"]);
     let mut sc = world.start();

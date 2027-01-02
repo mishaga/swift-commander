@@ -186,7 +186,8 @@ Three things about tar shape the code and are easy to regress:
 - **Two verbose listing layouts.** GNU tar prints `mode owner/group size date time name`,
   libarchive prints `mode nlink owner group size d m t name`. `parse_tar_line` tells them
   apart by the `/` in field 1 and takes the name as the *rest of the line* so spaces
-  survive. Directory-ness comes from the mode character as well as a trailing `/`, because
+  survive. Owner and group are listed as numbers (`--numeric-owner`), since a space in
+  `domain users` would shift the fields. Directory-ness comes from the mode character as well as a trailing `/`, because
   libarchive lists a directory inside a `.rar` without one.
 - **Members must be named exactly as stored.** GNU tar matches extraction patterns
   literally, so `sub/b.txt` finds nothing in an archive that stores `./sub/b.txt`. The
@@ -423,6 +424,10 @@ when a legacy code exists, so `Ctrl`+letter and `Ctrl+2/4/5/6` arrive as
 route through the escape format at this level. Every binding has to work in all three
 encodings — escape-sequence, kitty CSI-u, and legacy control byte. kitty also reports Caps
 Lock and Num Lock as modifiers, so compare modifiers only after `without_locks`.
+
+**Shortcuts in non-Latin layouts.** The kitty flags are 1 + 4: "report alternate keys" adds the
+key's place in the US layout (`CSI 1099::115;5u` is Ctrl+ы). `map_csi_u` uses it only for a
+key with a modifier whose own code is not ASCII, so typed text and Dvorak keep their letters.
 
 **OS error wording.** Error notices that come from the OS show the `strerror` text
 ("Permission denied"), not a localized message. This affects the `Create failed` /

@@ -240,8 +240,9 @@ impl Terminal {
     }
 
     /// Ask the terminal to report key combos that have no classic byte encoding
-    /// (Ctrl+1, Ctrl+3, …): the kitty keyboard protocol ("disambiguate escape
-    /// codes", flag 1) and xterm's modifyOtherKeys. Each terminal honours the
+    /// (Ctrl+1, Ctrl+3, …): the kitty keyboard protocol (flag 1, "disambiguate
+    /// escape codes", and flag 4, "report alternate keys", without which Ctrl+S in a
+    /// Russian layout is only Ctrl+ы) and xterm's modifyOtherKeys. Each terminal honours the
     /// scheme it knows and ignores the other; `read_key()` decodes both
     /// resulting formats (`CSI code;mods u` and `CSI 27;mods;code ~`). Terminals
     /// that support neither (e.g. macOS Terminal.app) still deliver the classic
@@ -257,7 +258,7 @@ impl Terminal {
     /// arrive as sequences rather than control bytes; `read_key()` handles both,
     /// so nothing else changes.
     pub fn enable_enhanced_keys(&self) {
-        write_out("\x1b[>1u\x1b[>4;2m");
+        write_out("\x1b[>5u\x1b[>4;2m");
     }
 
     /// Undo `enable_enhanced_keys()` (pop the kitty flags, reset
@@ -577,7 +578,7 @@ impl Terminal {
 
 /// Numbers in a CSI parameter string: "27;5;49" → [27, 5, 49]. Kitty may attach
 /// sub-parameters with ':' (e.g. shifted key, event type) — only the leading
-/// number of each field matters here.
+/// number of each field is taken here; see also `base_layout_code`.
 fn csi_numbers(params: &str) -> Vec<i32> {
     params
         .split(';')
@@ -632,7 +633,22 @@ fn map_csi_u(params: &str) -> Key {
         return Key::Unknown;
     };
     let mods = if nums.len() > 1 { nums[1] } else { 1 };
+    // Without a modifier the key is typed text, which has to stay as it is.
+    if without_locks(mods) != 1
+        && code > 0x7F
+        && let Some(base) = base_layout_code(params)
+    {
+        return modified_key(base, mods);
+    }
     modified_key(code, mods)
+}
+
+/// What the key pressed stands for in the US layout, which kitty reports third in
+/// the first field (`CSI 1099::115;5u` is Ctrl+ы, on the key of S). Meant for
+/// layouts without Latin letters only: in Dvorak or AZERTY a shortcut is the letter
+/// the user sees, not the one in its place on a US keyboard.
+fn base_layout_code(params: &str) -> Option<i32> {
+    params.split(';').next()?.split(':').nth(2)?.parse().ok()
 }
 
 /// `mods` without Caps Lock (64) and Num Lock (128), which the kitty protocol

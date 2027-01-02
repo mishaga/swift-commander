@@ -174,6 +174,19 @@ fn tar_archive_with_dot_prefixed_names() {
 }
 
 #[test]
+fn tar_with_spaces_in_the_names_of_the_owner_and_the_group() {
+    let dir = TempDir::new();
+    let owner = if is_libarchive("tar") {
+        ["--uname=john doe", "--gname=domain users"]
+    } else {
+        ["--owner=john doe:1000", "--group=domain users:1000"]
+    };
+    let input = sample(&dir);
+    tool(&input, "tar", &[owner[0], owner[1], "-cf", "../x.tar", "."]);
+    check_sample(&dir, &dir.join("x.tar"));
+}
+
+#[test]
 fn links_inside_a_tar() {
     let dir = TempDir::new();
     dir.file("in/a", "data");

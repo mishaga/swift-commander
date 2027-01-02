@@ -101,6 +101,15 @@ fn escape_sequences() {
         ("\x1b[27u", Key::Escape),
         ("\x1b[115;5u", Key::Ctrl('s')),
         ("\x1b[115:83;5:1u", Key::Ctrl('s')),
+        // … in a layout without Latin letters: the key's place in the US one counts
+        ("\x1b[1099::115;5u", Key::Ctrl('s')),
+        ("\x1b[1099:1067:115;5:1u", Key::Ctrl('s')),
+        ("\x1b[1099::115;69u", Key::Ctrl('s')), // Caps Lock
+        ("\x1b[1099::115;3u", Key::Unknown),    // Alt
+        ("\x1b[1099::115;1u", Key::Char('ы')),
+        ("\x1b[1099;5u", Key::Unknown), // the terminal did not tell
+        ("\x1b[1099::;5u", Key::Unknown),
+        ("\x1b[111::115;5u", Key::Ctrl('o')), // Dvorak
         ("\x1b[9;2u", Key::ShiftTab),
         ("\x1b[9;5u", Key::Unknown), // Ctrl+Tab
         ("\x1b[u", Key::Unknown),
