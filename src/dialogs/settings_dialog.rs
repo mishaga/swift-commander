@@ -22,12 +22,14 @@ pub enum SettingsFocus {
     /// An optional column, by its place in `ColumnSettings::switches`.
     Column(usize),
     WrapLines,
+    /// Only where there is a Trash (`trash::IS_AVAILABLE`).
+    UseTrash,
     Cancel,
     Save,
 }
 
 /// The rows from top to bottom, then the two buttons, which share one.
-const ORDER: [SettingsFocus; 13] = [
+const ORDER: &[SettingsFocus] = &[
     SettingsFocus::SortBy,
     SettingsFocus::Editor,
     SettingsFocus::ShowHidden,
@@ -39,6 +41,8 @@ const ORDER: [SettingsFocus; 13] = [
     SettingsFocus::Column(4),
     SettingsFocus::Column(5),
     SettingsFocus::WrapLines,
+    #[cfg(target_os = "macos")]
+    SettingsFocus::UseTrash,
     SettingsFocus::Cancel,
     SettingsFocus::Save,
 ];
@@ -67,8 +71,8 @@ impl SettingsFocus {
     /// button after an edit.
     fn below(self) -> SettingsFocus {
         match self {
-            SettingsFocus::WrapLines => SettingsFocus::Save,
             SettingsFocus::Cancel | SettingsFocus::Save => self,
+            _ if self.index() == LAST_SETTING => SettingsFocus::Save,
             _ => self.next(),
         }
     }
@@ -148,6 +152,7 @@ impl SettingsDialog {
             SettingsFocus::ShowHidden => settings.panels.show_hidden = !settings.panels.show_hidden,
             SettingsFocus::HumanSizes => settings.panels.human_sizes = !settings.panels.human_sizes,
             SettingsFocus::WrapLines => settings.viewer.wrap_lines = !settings.viewer.wrap_lines,
+            SettingsFocus::UseTrash => settings.deletion.use_trash = !settings.deletion.use_trash,
             SettingsFocus::Column(index) => settings.panels.columns.toggle(index),
             SettingsFocus::Editor => self.open_editors(),
             SettingsFocus::SortBy => {

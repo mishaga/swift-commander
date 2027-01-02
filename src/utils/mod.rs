@@ -12,3 +12,4 @@ pub mod removal;
 pub mod style;
 pub mod system_accounts;
 pub mod text;
+pub mod trash;

@@ -54,8 +54,10 @@ fn dialogs_are_rectangular_at_any_size() {
         }
         for (count, is_dir) in [(1, true), (1, false), (2, true), (2, false)] {
             let targets = vec![(name.into(), name.into()); count];
-            let d = DeleteDialog::new(targets, is_dir);
-            assert_fits(&render_delete_dialog(&d, rows, cols), rows, cols);
+            for to_trash in [false, true] {
+                let d = DeleteDialog::new(targets.clone(), is_dir, to_trash);
+                assert_fits(&render_delete_dialog(&d, rows, cols), rows, cols);
+            }
         }
         let d = MkdirDialog::new(dir.path());
         assert_fits(&render_mkdir_dialog(&d, rows, cols), rows, cols);

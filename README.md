@@ -162,6 +162,7 @@ sc --version
 | `F6`                | Move / rename to the other panel              |
 | `F7`                | Create a directory                            |
 | `F8`                | Delete (asks for confirmation)                |
+| `Shift+F8`          | Delete for good, even if `F8` uses the Trash (macOS) |
 | `F9`                | Settings (see below)                          |
 | `F10`               | Quit                                          |
 | any text            | Start typing a shell command (see below)      |
@@ -268,6 +269,9 @@ any other key ends it too and does what it always does, so you can go on typing.
   flip them for the session.
 - **Wrap long lines in the file viewer** — how files open; `W` still flips it for
   the file being viewed.
+- **F8 moves to the Trash** (macOS only) — instead of deleting; Finder can put the
+  entries back. `Shift+F8` still deletes them for good. What cannot go to the Trash, as
+  on a disk that has none, stays where it is, and `sc` says why.
 
 They are stored in `$XDG_CONFIG_HOME/swift-commander/config.toml`, or
 `~/.config/swift-commander/config.toml` when that variable is not set. The file
@@ -293,12 +297,15 @@ default_editor = ""
 
 [viewer]
 wrap_lines = false
+
+[deletion]
+use_trash = false
 ```
 
 `sort_by` is `name`, `extension`, `size`, `modified` or `created`. Names go from A to
 Z, sizes and dates from the largest and the newest, unless `sort_reversed` is set.
 `default_editor` is the editor's command: `vim`, `nano`, `nvim`, `micro`,
-`emacs`, `hx`, `mcedit`, `vi`, `joe` or `kak`. Keys left out keep their defaults.
+`emacs`, `hx`, `mcedit`, `vi`, `joe` or `kak`. `use_trash` means nothing on Linux. Keys left out keep their defaults.
 If the file cannot be read or parsed, `sc` says so in the status bar and starts
 with the defaults; saving from the dialog then replaces it. Saving rewrites the
 whole file, so comments and unknown keys are not kept.

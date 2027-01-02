@@ -178,6 +178,22 @@ fn tilde_sequences() {
 }
 
 #[test]
+fn shift_matters_with_f8_only() {
+    for (params, key) in [
+        ("19;2", Key::ShiftF8),
+        ("19;66", Key::ShiftF8), // with Caps Lock
+        ("19;1", Key::Function(8)),
+        ("19;65", Key::Function(8)),
+        ("19;5", Key::Function(8)), // Ctrl
+        ("18;2", Key::Function(7)),
+    ] {
+        assert_eq!(map_csi_tilde(params), key, "{params}");
+    }
+    let from_terminal_app = map_csi_tilde("29");
+    assert_eq!(from_terminal_app == Key::ShiftF8, cfg!(target_os = "macos"));
+}
+
+#[test]
 fn only_plain_ctrl_combinations_mean_anything() {
     assert_eq!(modified_key('a' as i32, 5), Key::Ctrl('a'));
     assert_eq!(modified_key('a' as i32, 3), Key::Unknown); // Alt

@@ -44,6 +44,7 @@ use crate::dialogs::mkdir_dialog::{MkdirDialog, MkdirFocus, MkdirOutcome};
 use crate::dialogs::open_job::OpenJob;
 use crate::dialogs::settings_dialog::{SettingsDialog, SettingsOutcome};
 use crate::dialogs::text_field::TextField;
+use crate::dialogs::trash_job::TrashJob;
 use crate::dialogs::view_job::ViewJob;
 use crate::file_item::FileItem;
 use crate::file_viewer::{FileByteSource, FileViewer, Target};
@@ -53,7 +54,7 @@ use crate::sorting::Sorting;
 use crate::stop_signals;
 use crate::terminal::{self, Key, Terminal};
 use crate::utils::executable::{self, Output};
-use crate::utils::{fs_util, paths, system_accounts, text};
+use crate::utils::{fs_util, paths, system_accounts, text, trash};
 
 /// Severity of a status-bar notice; picks the bar's colour (green / amber / red)
 /// so the message reads as a confirmation, a refusal, or a failure.
@@ -76,6 +77,7 @@ const TASK_WAIT_MS: i32 = 10;
 enum Task {
     Copy(Box<CopyJob>),
     Delete(DeleteJob),
+    Trash(Box<TrashJob>),
     Extract(Box<ExtractJob>),
     /// Opens an archive for the active panel.
     Open(Box<OpenJob>),
@@ -93,6 +95,7 @@ impl Task {
         Some(match self {
             Task::Copy(job) => job.as_ref(),
             Task::Delete(job) => job,
+            Task::Trash(job) => job.as_ref(),
             Task::Extract(job) => job.as_ref(),
             Task::Open(job) => job.as_ref(),
             Task::View(job) => job.as_ref(),
@@ -104,6 +107,7 @@ impl Task {
         Some(match self {
             Task::Copy(job) => job.as_mut(),
             Task::Delete(job) => job,
+            Task::Trash(job) => job.as_mut(),
             Task::Extract(job) => job.as_mut(),
             Task::Open(job) => job.as_mut(),
             Task::View(job) => job.as_mut(),
@@ -455,6 +459,14 @@ impl App {
                 job.root_count,
                 job.name.clone(),
             ),
+            Task::Trash(job) => (
+                "Move to the Trash",
+                "Moved",
+                &job.error,
+                job.was_cancelled,
+                job.root_count,
+                job.name.clone(),
+            ),
             Task::Extract(job) => (
                 "Extract",
                 "Extracted",
@@ -474,6 +486,8 @@ impl App {
             self.active_mut().marked.clear();
             let shown_name = fs_util::to_string(&name);
             let message = match &task {
+                Task::Trash(_) if count == 1 => format!("{done} {shown_name} to the Trash"),
+                Task::Trash(_) => format!("{done} {count} items to the Trash"),
                 _ if count != 1 => format!("{done} {count} items"),
                 Task::Delete(_) => format!("{done} {shown_name}"),
                 _ => format!("{done} to {shown_name}"),
@@ -481,7 +495,7 @@ impl App {
             (message, NoticeKind::Success)
         });
         let succeeded = error.is_none() && !was_cancelled;
-        if succeeded && count == 1 && !matches!(task, Task::Delete(_)) {
+        if succeeded && count == 1 && !matches!(task, Task::Delete(_) | Task::Trash(_)) {
             self.other_mut().reload_selecting(&name);
         } else {
             self.other_mut().reload();
@@ -725,8 +739,8 @@ impl App {
     // MARK: - Delete
 
     /// Open the delete confirmation for the marked entries (or the one under
-    /// the cursor). Real filesystem only.
-    fn start_delete_dialog(&mut self) {
+    /// the cursor), `for_good` or the way the settings say. Real filesystem only.
+    fn start_delete_dialog(&mut self, for_good: bool) {
         if self.active().archive.is_some() {
             self.notice = Some((
                 "Cannot delete inside an archive".to_string(),
@@ -744,12 +758,13 @@ impl App {
             .iter()
             .map(|item| (item.name.clone(), dir.join(&item.name)))
             .collect();
-        self.delete_dialog = Some(DeleteDialog::new(targets, any_dir));
+        let to_trash = trash::IS_AVAILABLE && self.settings.deletion.use_trash && !for_good;
+        self.delete_dialog = Some(DeleteDialog::new(targets, any_dir, to_trash));
     }
 
     fn handle_delete_dialog(&mut self, key: Key) {
-        let outcome = match self.delete_dialog.as_mut() {
-            Some(dialog) => dialog.handle(key),
+        let (outcome, to_trash) = match self.delete_dialog.as_mut() {
+            Some(dialog) => (dialog.handle(key), dialog.to_trash),
             None => return,
         };
         match outcome {
@@ -757,7 +772,11 @@ impl App {
             DeleteOutcome::Cancel => self.delete_dialog = None,
             DeleteOutcome::Confirm(paths) => {
                 self.delete_dialog = None;
-                self.start(Task::Delete(DeleteJob::new(paths)));
+                self.start(if to_trash {
+                    Task::Trash(Box::new(TrashJob::new(paths)))
+                } else {
+                    Task::Delete(DeleteJob::new(paths))
+                });
             }
         }
     }
@@ -1549,7 +1568,8 @@ impl App {
             Key::Function(5) => self.start_copy_dialog(),
             Key::Function(6) => self.start_move_dialog(),
             Key::Function(7) => self.start_mkdir_dialog(),
-            Key::Function(8) => self.start_delete_dialog(),
+            Key::Function(8) => self.start_delete_dialog(false),
+            Key::ShiftF8 => self.start_delete_dialog(true),
             Key::Function(9) => self.start_settings_dialog(),
             Key::Function(10) => self.running = false,
             // Typing goes straight into the command prompt, pre-filled with the

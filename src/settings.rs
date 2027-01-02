@@ -24,6 +24,7 @@ pub struct Settings {
     pub panels: PanelSettings,
     pub editor: EditorSettings,
     pub viewer: ViewerSettings,
+    pub deletion: DeletionSettings,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -104,6 +105,15 @@ impl Default for PanelSettings {
             columns: ColumnSettings::default(),
         }
     }
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct DeletionSettings {
+    /// Whether F8 moves entries to the Trash; Shift+F8 deletes them in any case.
+    /// Means nothing where there is no Trash (`trash::IS_AVAILABLE`), but is kept
+    /// there, as the file may be shared between computers.
+    pub use_trash: bool,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]

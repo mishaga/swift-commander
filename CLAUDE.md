@@ -60,7 +60,7 @@ threads. Each iteration: consume any pending resize → if a `Task` is in flight
 it for up to 50 ms (keeps the UI responsive and the task cancellable) → otherwise block on
 `term.read_key()` → `handle(key)` → `render()`.
 
-A `Task` is a copy, a deletion, an extraction, the opening of an archive, the unpacking of a file to
+A `Task` is a copy, a deletion, a move to the Trash, an extraction, the opening of an archive, the unpacking of a file to
 view, or the viewer looking for the end of its file or a match; each implements `Job`
 ([src/dialogs/job.rs](src/dialogs/job.rs)). `App::start` gives a new one its first slice at
 once, so that a short operation never flashes a progress box, and `App::work` looks for a
@@ -248,6 +248,12 @@ of them (or `text::printable`).
   created exclusively. Paths inside it are `PathBuf`s, as names need not be UTF-8.
   Directory modes and timestamps are applied last (`Op::StampDir`). A move flushes every
   copy, and fails if that does, before the first source is removed.
+- `TrashJob` ([src/dialogs/trash_job.rs](src/dialogs/trash_job.rs)) is F8 with the setting
+  `use_trash`, on macOS only (`trash::IS_AVAILABLE`); Shift+F8 always deletes. It runs
+  `/usr/bin/trash` by its full path, as `-s` tells another program of that name to empty the
+  Trash, and never falls back to deleting. That tool reports success for an entry that is in the
+  Trash already, so the job checks that the entries are gone. It ignores `$HOME`: a test that
+  lets it succeed must work on a disk image (`tests/e2e/trash.rs`), or it fills the real Trash.
 - `Removal` ([src/utils/removal.rs](src/utils/removal.rs)) deletes a tree entry by entry,
   relative to open directories, so that a directory swapped for a symlink meanwhile is not
   followed.
@@ -294,7 +300,7 @@ F9 (`SettingsDialog`) and stored in `~/.config/swift-commander/config.toml`
 viewer's `W` change the session state (`App::human_sizes`, the order of each `Panel`,
 `App::columns`, `FileViewer::wrap`), which
 merely *starts* from the setting. The struct mirrors the file through serde derive: one
-nested struct per section (`PanelSettings`, `EditorSettings`, `ViewerSettings`), one field
+nested struct per section (`PanelSettings`, `EditorSettings`, `ViewerSettings`, `DeletionSettings`), one field
 per key, so renaming a field renames the key in users' files. `#[serde(default)]` covers
 missing keys; unknown ones are ignored on load, and a save rewrites the whole file, so
 they and any comments are dropped. Hidden entries are filtered in `Panel::reload`, so archives obey the

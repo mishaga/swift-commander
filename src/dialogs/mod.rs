@@ -19,4 +19,5 @@ pub mod mkdir_dialog;
 pub mod open_job;
 pub mod settings_dialog;
 pub mod text_field;
+pub mod trash_job;
 pub mod view_job;

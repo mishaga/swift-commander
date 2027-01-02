@@ -158,7 +158,7 @@ fn paste_goes_only_where_text_is_typed() {
     assert_eq!(app.paste_target(), PasteTarget::Nothing);
     app.settings_dialog = None;
 
-    app.delete_dialog = Some(DeleteDialog::new(Vec::new(), false));
+    app.delete_dialog = Some(DeleteDialog::new(Vec::new(), false, false));
     app.paste("x\n");
     assert!(app.delete_dialog.is_some() && app.command_dialog.is_none());
     app.delete_dialog = None;

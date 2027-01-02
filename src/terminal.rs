@@ -38,6 +38,8 @@ pub enum Key {
     Insert,
     /// F1…F12.
     Function(u8),
+    /// Shift+F8. Shift with any other function key is that key alone.
+    ShiftF8,
     /// A typed character (ASCII or full Unicode).
     Char(char),
     /// Ctrl+letter or Ctrl+digit, e.g. `Ctrl('s')`, `Ctrl('1')`.
@@ -640,11 +642,15 @@ fn map_csi_tilde(params: &str) -> Key {
         Some(15) => Key::Function(5),
         Some(17) => Key::Function(6),
         Some(18) => Key::Function(7),
+        Some(19) if nums.get(1).is_some_and(|&mods| without_locks(mods) == 2) => Key::ShiftF8,
         Some(19) => Key::Function(8),
         Some(20) => Key::Function(9),
         Some(21) => Key::Function(10),
         Some(23) => Key::Function(11),
         Some(24) => Key::Function(12),
+        // What macOS Terminal.app sends for Shift+F8. In other terminals it is F16, or
+        // even Shift+F6 (rxvt).
+        Some(29) if cfg!(target_os = "macos") => Key::ShiftF8,
         _ => Key::Unknown,
     }
 }

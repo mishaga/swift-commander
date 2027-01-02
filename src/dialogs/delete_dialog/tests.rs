@@ -2,7 +2,7 @@ use super::*;
 
 fn dialog() -> DeleteDialog {
     let targets = ["a", "b"].map(|n| (n.into(), format!("/x/{n}").into()));
-    DeleteDialog::new(targets.to_vec(), false)
+    DeleteDialog::new(targets.to_vec(), false, false)
 }
 
 #[test]

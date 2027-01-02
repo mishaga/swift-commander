@@ -18,7 +18,7 @@ use crate::dialogs::list_picker::ListPicker;
 use crate::dialogs::make_file_dialog::{MakeFileDialog, MakeFileFocus};
 use crate::dialogs::mkdir_dialog::{MkdirDialog, MkdirFocus};
 use crate::dialogs::settings_dialog::{SettingsDialog, SettingsFocus};
-use crate::utils::{byte_size, date_format, fs_util, style, text};
+use crate::utils::{byte_size, date_format, fs_util, style, text, trash};
 
 pub(super) fn render_copy_dialog(d: &CopyDialog, rows: usize, cols: usize) -> String {
     let width = dialog_width(cols, 6, 44, 64);
@@ -142,16 +142,21 @@ pub(super) fn render_delete_dialog(d: &DeleteDialog, rows: usize, cols: usize) -
     let width = dialog_width(cols, 6, 44, 64);
     let inner_w = width - 2;
     let multi = d.targets.len() > 1;
+    let (title, verb, place) = if d.to_trash {
+        ("Move to the Trash", "Move", " to the Trash")
+    } else {
+        ("Delete", "Delete", "")
+    };
 
     let mut body: Vec<String> = Vec::new();
     if multi {
         body.push(text::fit(
-            &format!(" Delete {} items", d.targets.len()),
+            &format!(" {verb} {} items{place}", d.targets.len()),
             inner_w,
         ));
     } else {
         let what = if d.is_directory { "directory" } else { "file" };
-        body.push(text::fit(&format!(" Delete {what}:"), inner_w));
+        body.push(text::fit(&format!(" {verb} {what}{place}:"), inner_w));
         body.push(text::fit_tail(
             &format!("   {}", fs_util::to_string(&d.targets[0].0)),
             inner_w,
@@ -159,6 +164,7 @@ pub(super) fn render_delete_dialog(d: &DeleteDialog, rows: usize, cols: usize) -
     }
     body.push(text::spaces(inner_w));
     let warning = match (multi, d.is_directory) {
+        _ if d.to_trash => " Finder can put back what is in the Trash.",
         (true, true) => " This removes them and all their contents.",
         (false, true) => " This removes it and all its contents.",
         (_, false) => " This cannot be undone.",
@@ -166,9 +172,9 @@ pub(super) fn render_delete_dialog(d: &DeleteDialog, rows: usize, cols: usize) -
     body.push(text::fit(warning, inner_w));
     body.push(text::spaces(inner_w));
     let focused = if d.focus == DeleteFocus::Cancel { 0 } else { 1 };
-    body.push(button_row(&["Cancel", "Delete"], focused, inner_w));
+    body.push(button_row(&["Cancel", verb], focused, inner_w));
 
-    box_overlay("Delete", &body, width, rows, cols)
+    box_overlay(title, &body, width, rows, cols)
 }
 
 pub(super) fn render_info_dialog(d: &InfoDialog, rows: usize, cols: usize) -> String {
@@ -323,12 +329,12 @@ pub(super) fn render_link_dialog(d: &LinkDialog, rows: usize, cols: usize) -> St
         d.field.render(field_w, d.focus == LinkFocus::Name)
     ));
 
-    // Link type — a radio pair; the chosen option is reversed while the row
+    // Link type — a radio pair drawn as checkboxes; the chosen option is reversed while the row
     // has focus. Styling wraps already-sized text, so the line is padded by
     // hand to `inner_w` visible columns.
     let options = [LinkKind::Symlink, LinkKind::Hard].map(|kind| {
-        let mark = if kind == d.kind { '•' } else { ' ' };
-        (kind, format!("({mark}) {}", kind.label()))
+        let mark = if kind == d.kind { 'x' } else { ' ' };
+        (kind, format!("[{mark}] {}", kind.label()))
     });
     let options_w: usize = options.iter().map(|(_, option)| text::width(option)).sum();
     let (mut type_prefix, mut gap) = (label("Type"), 3);
@@ -446,17 +452,27 @@ pub(super) fn render_settings_dialog(d: &SettingsDialog, rows: usize, cols: usiz
             "Wrap long lines in the file viewer",
         ),
     )];
+    let deletion_rows = trash::IS_AVAILABLE.then(|| {
+        (
+            SettingsFocus::UseTrash,
+            checkbox(settings.deletion.use_trash, "F8 moves to the Trash"),
+        )
+    });
 
     let mut body: Vec<String> = vec![text::spaces(inner_w)];
     for (focus, row) in settings_rows
         .into_iter()
         .chain(column_rows)
         .chain(viewer_rows)
+        .chain(deletion_rows)
     {
         // A blank line sets each group of settings apart from the one above.
         if matches!(
             focus,
-            SettingsFocus::ShowHidden | SettingsFocus::Column(0) | SettingsFocus::WrapLines
+            SettingsFocus::ShowHidden
+                | SettingsFocus::Column(0)
+                | SettingsFocus::WrapLines
+                | SettingsFocus::UseTrash
         ) {
             body.push(text::spaces(inner_w));
         }

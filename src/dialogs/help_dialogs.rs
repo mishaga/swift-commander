@@ -40,6 +40,8 @@ pub const MAIN_ENTRIES: &[(&str, &str)] = &[
     ("F6", "Move / rename to the other panel"),
     ("F7", "Create directory"),
     ("F8", "Delete"),
+    #[cfg(target_os = "macos")]
+    ("Shift+F8", "Delete for good, even if F8 uses the Trash"),
     ("F9", "Settings"),
     ("F10", "Quit"),
 ];
