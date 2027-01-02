@@ -292,7 +292,7 @@ keep them when touching this function.
 ## PR checks (GitHub Actions)
 
 [.github/workflows/check.yml](.github/workflows/check.yml) runs on every pull request, and before every release:
-`fmt`, `clippy` (warnings are errors), `test-linux` and `test-macos`. Its Rust version is
+`lint` (`cargo fmt` and `clippy`, warnings are errors), `test-linux` and `test-macos`. Its Rust version is
 pinned to the one release.yml builds with, and `rust-version` in `Cargo.toml` names the same
 one, as no older compiler is tested; bump all three together.
 
