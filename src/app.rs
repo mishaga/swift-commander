@@ -969,8 +969,9 @@ impl App {
 
     // MARK: - Edit in external editor
 
-    /// F4: edit the selected entry in the default editor, or ask which one to
-    /// use when none is set or the chosen one is not available. Files inside an
+    /// F4: edit the selected entry in the default editor, else in the one of
+    /// `$VISUAL` or `$EDITOR`, or ask which one to use when none is set or the
+    /// chosen one is not available. Files inside an
     /// archive have no path on disk to edit, and directories can't be opened in
     /// a text editor — both are refused with a notice.
     fn start_edit(&mut self) {
@@ -1010,6 +1011,15 @@ impl App {
                 format!("{}: {problem}", command.escape_debug()),
                 NoticeKind::Error,
             ));
+        } else if let Some((variable, command)) = editor_dialog::from_environment() {
+            let Some(problem) = self.open_environment_editor(&command) else {
+                return;
+            };
+            let shown = command.to_string_lossy();
+            self.notice = Some((
+                format!("${variable}: {}: {problem}", shown.escape_debug()),
+                NoticeKind::Error,
+            ));
         }
         self.editor_dialog = Some(EditorDialog::new(item.display_name()));
     }
@@ -1032,13 +1042,9 @@ impl App {
         }
     }
 
-    /// Launch the chosen editor on the selected file, suspending the TUI while
-    /// it runs. A missing editor is reported without disturbing the screen; on
-    /// return both panels refresh in case the file's size / mtime changed.
+    /// Launch the chosen editor on the selected file. A missing editor is reported
+    /// without disturbing the screen.
     fn open_editor(&mut self, index: usize) {
-        let Some(path) = self.active().selected_path() else {
-            return;
-        };
         let editor = &editor_dialog::EDITORS[index];
         let Some(program) = executable::find(editor.command) else {
             self.notice = Some((
@@ -1047,28 +1053,51 @@ impl App {
             ));
             return;
         };
-        let name = paths::last_component(&path);
-        let mut arguments: Vec<&OsStr> = editor.args.iter().map(OsStr::new).collect();
-        arguments.push(path.as_os_str());
-        if !self.run_external(&program, &arguments) {
+        let arguments: Vec<&OsStr> = editor.args.iter().map(OsStr::new).collect();
+        if self.edit_selected(&program, &arguments).is_none() {
             self.notice = Some((
                 format!("Could not launch {}", editor.command),
                 NoticeKind::Error,
             ));
         }
-        self.active_mut().reload_selecting(&name);
-        self.other_mut().reload();
     }
 
-    /// Run an external program attached to the real terminal, returning once it
-    /// exits. The TUI is suspended for the duration (and restored afterwards) so
-    /// the program drives the screen and keyboard directly. Returns false if the
-    /// program could not be launched.
-    fn run_external(&mut self, program: &Path, arguments: &[&OsStr]) -> bool {
+    /// Launch the editor of `$VISUAL` or `$EDITOR` on the selected file; returns
+    /// what went wrong, if anything. The shell takes the command apart, as git does
+    /// it: there may be arguments, quotes and `~` in it. The file is an argument of
+    /// the shell, so nothing in its name is expanded.
+    fn open_environment_editor(&mut self, command: &OsStr) -> Option<&'static str> {
+        let mut script = command.to_os_string();
+        script.push(" \"$@\"");
+        let arguments = [OsStr::new("-c"), &script, OsStr::new("sh")];
+        // Only the shell knows which program it is, so it has to be the one to tell
+        // that there is none.
+        match self.edit_selected(Path::new("/bin/sh"), &arguments) {
+            Some(127) => Some("editor not found"),
+            Some(126) | None => Some("could not launch"),
+            Some(_) => None,
+        }
+    }
+
+    /// Run `program` with `arguments` and the selected file, attached to the real
+    /// terminal and in the panel's directory, so that relative names and commands
+    /// typed in the editor mean what the panel shows. The TUI is suspended while it
+    /// runs; on return both panels refresh in case the file's size / mtime changed.
+    /// Returns the exit status, or `None` if the program could not be launched.
+    fn edit_selected(&mut self, program: &Path, arguments: &[&OsStr]) -> Option<i32> {
+        let path = self.active().selected_path()?;
+        let directory = self.active().path.clone();
+        // A relative directory in PATH is relative to ours, not to the panel's.
+        let program = std::path::absolute(program).unwrap_or_else(|_| program.to_path_buf());
+        let mut arguments = arguments.to_vec();
+        arguments.push(path.as_os_str());
         self.term.suspend();
-        let launched = executable::run(program, arguments, None);
+        let status = executable::run(program, &arguments, Some(&directory));
         self.term.resume();
-        launched
+        self.active_mut()
+            .reload_selecting(paths::last_component(&path));
+        self.other_mut().reload();
+        status
     }
 
     // MARK: - Settings
@@ -1262,7 +1291,7 @@ impl App {
         self.term.suspend();
         self.term.write(&format!("\x1b[1msc$\x1b[0m {command}\n\n"));
         let directory = self.active().path.clone();
-        let launched = executable::run("/bin/sh", &["-c", command], Some(&directory));
+        let launched = executable::run("/bin/sh", &["-c", command], Some(&directory)).is_some();
         let footer = if launched {
             "\n\x1b[7m Press Enter to return to sc \x1b[0m"
         } else {

@@ -248,8 +248,10 @@ number only on the first. Bytes that are not valid UTF-8 are shown as Latin-1.
 
 - **Sort entries by** — the order both panels start in; `Ctrl+O` picks another for one
   panel and the current session.
-- **Default editor** — what `F4` opens files in. With `Not set`, `F4` asks each
-  time; it also asks when the chosen editor is not installed.
+- **Default editor** — what `F4` opens files in. With `Not set`, it is the editor of
+  `$VISUAL` or else `$EDITOR`, which may be any command, with arguments too
+  (`code --wait`); if neither is set, `F4` asks each time. It also asks when the
+  editor is not installed. The editor runs in the directory of the panel.
 - **Show hidden files and directories** — entries whose name starts with a dot.
 - **Human-readable file sizes** — otherwise in bytes, unless that takes more than 12
   digits; `Ctrl+H` still flips this, for the current session only.

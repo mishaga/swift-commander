@@ -16,12 +16,13 @@ fn find_checks_a_path_in_place() {
 }
 
 #[test]
-fn run_reports_only_whether_the_program_started() {
+fn run_returns_the_status_of_a_program_that_started() {
     let dir = TempDir::new();
     let args = ["-c", "touch made; exit 3"];
-    assert!(run("/bin/sh", &args, Some(Path::new(&dir.path()))));
+    assert_eq!(run("/bin/sh", &args, Some(Path::new(&dir.path()))), Some(3));
     assert!(fs_util::entry_exists(dir.join("made")));
-    assert!(!run("/no/such/program", &args, None));
+    assert_eq!(run("/bin/sh", &["-c", "kill -9 $$"], None), Some(-1));
+    assert_eq!(run("/no/such/program", &args, None), None);
 }
 
 #[test]

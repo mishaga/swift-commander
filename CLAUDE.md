@@ -257,7 +257,8 @@ blocking `read()` (`read_key()` then returns `Key::Resize` and the frame repaint
 instead of being deferred to the next keypress.
 
 ESC followed by anything but a sequence is Alt with a key and decodes to `Key::Unknown`, never
-to `Key::Escape`, which would close a dialog with what is typed in it.
+to `Key::Escape`, which would close a dialog with what is typed in it. The exception is
+`ESC CR`, which is `Key::Enter`: macOS Terminal.app sends it for Shift+Enter.
 
 **Bracketed paste** is on: the terminal wraps pasted text in `CSI 200 ~` … `CSI 201 ~`,
 which `read_key()` returns as one `Key::Paste` (the text itself comes from `take_paste`, as

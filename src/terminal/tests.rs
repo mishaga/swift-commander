@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 
 use super::*;
@@ -65,7 +65,6 @@ fn escape_sequences() {
         // Alt
         ("\x1bx", Key::Unknown),
         ("\x1bя", Key::Unknown),
-        ("\x1b\r", Key::Unknown),
         ("\x1b\x7f", Key::Unknown),
         ("\x1b\x1b[A", Key::Up),
         // SS3
@@ -112,6 +111,14 @@ fn escape_sequences() {
         ("\x1b[111::115;5u", Key::Ctrl('o')), // Dvorak
         ("\x1b[9;2u", Key::ShiftTab),
         ("\x1b[9;5u", Key::Unknown), // Ctrl+Tab
+        ("\x1b[13;2u", Key::Enter),
+        ("\x1b[27;2u", Key::Escape),
+        ("\x1b[32;2u", Key::Char(' ')),
+        ("\x1b[127;2u", Key::Backspace),
+        ("\x1b[57414;2u", Key::Enter),
+        ("\x1b[127;66u", Key::Backspace), // Caps Lock
+        ("\x1b[127;4u", Key::Unknown),    // Shift+Alt
+        ("\x1b[97;2u", Key::Unknown),     // the letter without its Shift
         ("\x1b[u", Key::Unknown),
         ("\x1b[57414u", Key::Enter),   // on the keypad
         ("\x1b[57430u", Key::Unknown), // a media key
@@ -130,6 +137,14 @@ fn escape_sequences() {
         ("\x1b[27;5;83~", Key::Ctrl('s')),
         ("\x1b[27;1;27~", Key::Escape),
         ("\x1b[27;2;9~", Key::ShiftTab),
+        ("\x1b[27;2;13~", Key::Enter),
+        ("\x1b[27;2;27~", Key::Escape),
+        ("\x1b[27;2;32~", Key::Char(' ')),
+        ("\x1b[27;2;127~", Key::Backspace),
+        // the keypad's Enter
+        ("\x1bOM", Key::Enter),
+        // Shift+Enter in macOS Terminal.app
+        ("\x1b\r", Key::Enter),
     ] {
         assert_eq!(decode(bytes.as_bytes()), [key], "{bytes:?}");
     }
@@ -227,6 +242,30 @@ fn input_left_non_blocking_is_waited_for() {
     assert_eq!(term.read_key(), Key::Unknown); // returns once there is input
     assert_eq!(term.read_key(), Key::Char('x'));
     drop(typing.join().unwrap());
+}
+
+#[test]
+fn output_left_non_blocking_is_waited_for() {
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    let frame: Vec<u8> = (0..1_000_000).map(|i| (i % 251) as u8).collect(); // no pipe holds it
+    let reading = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut shown = Vec::new();
+        reader.read_to_end(&mut shown).unwrap();
+        shown
+    });
+    write_to(writer.as_raw_fd(), &frame, -1);
+    drop(writer);
+    assert!(reading.join().unwrap() == frame);
+}
+
+#[test]
+fn stuck_output_is_given_up_when_patience_runs_out() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    write_to(writer.as_raw_fd(), &[0; 1_000_000], 1); // returns, though nobody reads
+    drop(reader);
 }
 
 #[test]

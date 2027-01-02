@@ -309,7 +309,10 @@ fn app_starts_at_the_root_when_its_directory_is_gone() {
     let gone = world.dir.dir("gone");
     let mut command = Command::new("/bin/sh");
     for (key, value) in world.command().get_envs() {
-        command.env(key, value.unwrap());
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
     }
     command
         .current_dir(&gone)

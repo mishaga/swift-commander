@@ -85,10 +85,15 @@ pub fn emergency_restore() {
     if !TAKEN.swap(false, Ordering::SeqCst) {
         return;
     }
-    write_out(DISABLE_BRACKETED_PASTE);
-    write_out(DISABLE_ENHANCED_KEYS);
-    write_out(SHOW_CURSOR);
-    write_out(LEAVE_ALT_SCREEN);
+    for sequence in [
+        DISABLE_BRACKETED_PASTE,
+        DISABLE_ENHANCED_KEYS,
+        SHOW_CURSOR,
+        LEAVE_ALT_SCREEN,
+    ] {
+        // Not for as long as it takes: a stuck terminal must not keep us from dying.
+        write_to(libc::STDOUT_FILENO, sequence.as_bytes(), 100);
+    }
     if let Some(original) = ORIGINAL.get() {
         // Not TCSAFLUSH: it waits for the output to drain, possibly forever.
         unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, original) };
@@ -110,26 +115,40 @@ pub fn move_cursor(row: usize, col: usize) -> String {
 /// Write a string straight to the terminal, bypassing any buffering, so a frame
 /// reaches the screen as one uninterrupted burst.
 fn write_out(s: &str) {
-    let bytes = s.as_bytes();
-    let mut written = 0;
-    while written < bytes.len() {
-        // SAFETY: writing `len - written` bytes from a valid slice offset.
-        let n = unsafe {
-            libc::write(
-                libc::STDOUT_FILENO,
-                bytes[written..].as_ptr() as *const libc::c_void,
-                bytes.len() - written,
-            )
-        };
-        if n <= 0 {
-            // EINTR (a signal landed mid-write) is worth retrying; anything else
-            // means the terminal is gone and there is nothing useful to do.
-            if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            break;
+    write_to(libc::STDOUT_FILENO, s.as_bytes(), -1);
+}
+
+/// Write all of `bytes`, giving up only if the terminal is gone or, when it is
+/// non-blocking, takes nothing for `patience_ms` (-1 = wait for as long as it takes).
+/// Async-signal-safe, as `emergency_restore` needs it.
+fn write_to(output: libc::c_int, bytes: &[u8], patience_ms: libc::c_int) {
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        // SAFETY: the pointer and the length are those of a valid slice.
+        let n = unsafe { libc::write(output, rest.as_ptr().cast(), rest.len()) };
+        if n > 0 {
+            rest = &rest[n as usize..];
+            continue;
         }
-        written += n as usize;
+        match std::io::Error::last_os_error().raw_os_error() {
+            // A signal landed mid-write.
+            Some(libc::EINTR) if n < 0 => {}
+            // A program we ran left the terminal non-blocking, and it is not keeping up.
+            // Dropping the rest would leave a part of the frame on the screen.
+            Some(libc::EAGAIN) if n < 0 => {
+                let mut pfd = libc::pollfd {
+                    fd: output,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                // SAFETY: one valid pollfd. An interrupted wait (-1) just starts again.
+                if unsafe { libc::poll(&mut pfd, 1, patience_ms) } == 0 {
+                    return;
+                }
+            }
+            // The terminal is gone and there is nothing useful to do.
+            _ => return,
+        }
     }
 }
 
@@ -522,9 +541,15 @@ impl Terminal {
                 0x44 => Key::Left,
                 0x48 => Key::Home,
                 0x46 => Key::End,
+                0x4D => Key::Enter, // the keypad's
                 0x50..=0x53 => Key::Function(b2 - 0x4F),
                 _ => Key::Unknown,
             };
+        }
+        if b1 == 0x0D {
+            // Shift+Enter in macOS Terminal.app. Elsewhere it is Alt+Enter, which
+            // cannot be told from it and may as well be Enter.
+            return Key::Enter;
         }
         if b1 != 0x5B {
             // Not CSI but Alt with a key, which means nothing to us. Taking it for
@@ -660,14 +685,22 @@ fn without_locks(mods: i32) -> i32 {
 
 /// A key `code` (Unicode codepoint) reported with a modifier bitmask
 /// (`mods` = 1 + Shift 1 / Alt 2 / Ctrl 4): only plain Ctrl combos on printable
-/// ASCII and Shift+Tab are meaningful to us; everything else is ignored.
+/// ASCII, Shift+Tab and the keys Shift does not change are meaningful to us;
+/// everything else is ignored.
 fn modified_key(code: i32, mods: i32) -> Key {
     let mods = without_locks(mods);
     if mods == 1 {
         return plain_key(code);
     }
-    if mods == 2 && code == 9 {
-        return Key::ShiftTab;
+    if mods == 2 {
+        return match code {
+            9 => Key::ShiftTab,
+            // Enter (the keypad's too), Esc, Space and Backspace: Shift is often still
+            // held from the letter before. Not the letters themselves: kitty reports
+            // their code without Shift, so Shift+A would type a small one.
+            13 | 27 | 32 | 127 | 57414 => plain_key(code),
+            _ => Key::Unknown,
+        };
     }
     if mods != 5 || !(0x20..=0x7E).contains(&code) {
         return Key::Unknown;

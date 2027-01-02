@@ -73,6 +73,8 @@ impl World {
             .current_dir(self.dir.join("left"))
             .env("HOME", self.dir.join("home"))
             .env("XDG_CONFIG_HOME", self.dir.join("config"))
+            .env_remove("VISUAL")
+            .env_remove("EDITOR")
             .env("TMPDIR", self.dir.join("tmp"))
             .env("PATH", format!("{}:/usr/bin:/bin", self.dir.join("bin")));
         command
