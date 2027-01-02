@@ -1,27 +1,28 @@
-//! Extraction of one entry of an archive, running alongside the app.
+//! Unpacking of entries of an archive, running alongside the app.
 
-use std::collections::HashSet;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::{Command, Stdio};
 
+use super::tool::Tool;
 use super::{ArchiveReader, Backend, failure};
-use crate::utils::fs_util;
+use crate::utils::removal::Removal;
+use crate::utils::{fs_util, paths};
 
 /// A tool at work, unpacking into a directory of our own. Dropping it stops the
 /// tool and removes the directory with everything in it, so that a failed or
-/// cancelled extraction leaves nothing behind.
+/// cancelled extraction leaves nothing behind. Where that may be a lot, use `stop`.
 pub struct Extraction {
-    child: Child,
-    running: bool,
+    /// `None` once it has ended.
+    tool: Option<Tool>,
     backend: Backend,
+    /// Empty once somebody else has to remove it.
     scratch: PathBuf,
-    /// What was asked for, for the messages.
-    inner: PathBuf,
-    /// Where the entry appears inside `scratch`.
-    extracted: PathBuf,
-    /// A directory the archive has nothing in.
-    is_empty_directory: bool,
+    /// What is being done, for the messages.
+    verb: &'static str,
+    /// What was asked for, and where each of it appears inside `scratch`. Two hard
+    /// links to one file appear at the same place.
+    entries: Vec<(PathBuf, PathBuf)>,
 
     /// Files the tool is going to write, in this order, and how many of them it
     /// is known to be done with.
@@ -31,98 +32,164 @@ pub struct Extraction {
 }
 
 impl Extraction {
-    /// Start extracting the entry at `inner` (a single file, or a directory and
-    /// its whole subtree).
+    /// Start extracting `entries`, each an inner path and whether that is a directory
+    /// (which comes with its whole subtree), all in one run of the tool: it reads most
+    /// archives from the start every time. The directory of our own is made in
+    /// `place`, which the entries can then be renamed out of.
     pub fn start(
         reader: &ArchiveReader,
-        inner: &Path,
-        is_directory: bool,
+        entries: &[(PathBuf, bool)],
+        place: &Path,
     ) -> Result<Extraction, String> {
-        let scratch = fs_util::create_temp_dir("sc-extract-")
-            .map_err(|_| "cannot create a temporary directory")?;
-        let started = Extraction::start_in(&scratch, reader, inner, is_directory);
-        if started.is_none() {
-            fs_util::discard(&scratch);
-        }
-        started.ok_or_else(|| failure("extract", inner, b""))
-    }
-
-    fn start_in(
-        scratch: &Path,
-        reader: &ArchiveReader,
-        inner: &Path,
-        is_directory: bool,
-    ) -> Option<Extraction> {
+        // Hidden, as the user may be looking at that directory.
+        let scratch = fs_util::create_temp_dir(place, ".sc-extract-")
+            .map_err(|e| format!("cannot write into {}", fs_util::explain(place, &e)))?;
         let root = scratch.join("files");
-        fs::create_dir(&root).ok()?;
-        // The tools recreate the member's full inner path, so the result lands
-        // at the path of the member actually pulled — which is the hard link's
-        // target when `inner` names one, since that is where the bytes are.
-        let source = reader.resolve(inner);
-        let extracted = root.join(&source);
-
-        let patterns = reader.patterns(&source, is_directory);
-        let mut command = match reader.backend.extract_into(&reader.path, &patterns, &root) {
-            Some(mut command) => {
-                command.stdout(Stdio::null());
-                command
-            }
-            None => {
-                let mut command = reader.backend.read(&reader.path, &patterns[0])?;
-                command.stdout(File::create(&extracted).ok()?);
-                command
-            }
-        };
-        // Into a file: nobody reads a pipe while the tool is running, and it
-        // would wait forever once that is full.
-        command.stderr(File::create(complaint_file(scratch)).ok()?);
-
-        let expected = reader.files_under(&source);
-        let mut expected: Vec<_> = expected
+        // The tools recreate the full inner path of a member, so the result lands at
+        // the path of the one actually pulled, which for a hard link is its target:
+        // that is where the bytes are.
+        let places = entries
+            .iter()
+            .map(|(inner, _)| (inner.clone(), root.join(reader.resolve(inner))))
+            .collect();
+        let expected = reader
+            .files_of(entries.iter().map(|(inner, _)| inner.as_path()))
             .into_iter()
             .map(|(file, size)| (root.join(file), size))
             .collect();
-        expected.dedup();
-        Some(Extraction {
-            child: command.spawn().ok()?,
-            running: true,
+        let mut extraction = Extraction::new(reader, scratch, "extract", places, expected);
+        let started = extraction.extract(reader, entries, &root);
+        started.ok_or_else(|| extraction.failure(b""))?;
+        Ok(extraction)
+    }
+
+    /// Start writing the content of the file at `inner` into a temporary file. Unlike
+    /// with `start` that is always a regular one: a symbolic link in an archive must
+    /// not lead to a file outside it.
+    pub fn read(reader: &ArchiveReader, inner: &Path) -> Result<Extraction, String> {
+        let place = std::env::temp_dir();
+        let scratch = fs::create_dir_all(&place)
+            .and_then(|()| fs_util::create_temp_dir(&place, "sc-view-"))
+            .map_err(|_| "cannot create a temporary directory")?;
+        let content = scratch.join("content");
+        let size = reader.sizes.get(&reader.resolve(inner)).copied();
+        let places = vec![(inner.to_path_buf(), content.clone())];
+        let expected = vec![(content.clone(), size)];
+        let mut extraction = Extraction::new(reader, scratch, "read", places, expected);
+        let started = extraction.write_content(reader, inner, &content);
+        started.ok_or_else(|| extraction.failure(b""))?;
+        Ok(extraction)
+    }
+
+    fn new(
+        reader: &ArchiveReader,
+        scratch: PathBuf,
+        verb: &'static str,
+        entries: Vec<(PathBuf, PathBuf)>,
+        expected: Vec<(PathBuf, Option<u64>)>,
+    ) -> Extraction {
+        Extraction {
+            tool: None,
             backend: reader.backend,
-            scratch: scratch.to_path_buf(),
-            inner: inner.to_path_buf(),
-            extracted,
-            is_empty_directory: is_directory
-                && reader.children.get(inner).is_none_or(Vec::is_empty),
+            scratch,
+            verb,
+            entries,
             expected,
             complete: 0,
             complete_bytes: 0,
+        }
+    }
+
+    fn extract(
+        &mut self,
+        reader: &ArchiveReader,
+        entries: &[(PathBuf, bool)],
+        root: &Path,
+    ) -> Option<()> {
+        fs::create_dir(root).ok()?;
+        // A directory the archive has nothing at all about cannot be asked for.
+        let (unknown, known): (Vec<_>, Vec<_>) =
+            entries.iter().cloned().partition(|(inner, is_directory)| {
+                *is_directory && reader.is_empty(inner) && !reader.stored.contains_key(inner)
+            });
+        for (inner, _) in &unknown {
+            fs::create_dir_all(root.join(inner)).ok()?;
+        }
+        let patterns = reader.patterns(&known);
+        if patterns.is_empty() {
+            return Some(()); // without any the tool would extract everything
+        }
+        match reader.backend.extract_into(&reader.path, &patterns, root) {
+            Some(mut command) => {
+                command.stdout(Stdio::null());
+                self.spawn(command)
+            }
+            // There is only one member then, and it has no directories.
+            None => self.write_content(reader, &known[0].0, &root.join(&known[0].0)),
+        }
+    }
+
+    fn write_content(&mut self, reader: &ArchiveReader, inner: &Path, file: &Path) -> Option<()> {
+        let pattern = reader.pattern(&reader.resolve(inner));
+        let mut command = reader.backend.read(&reader.path, &pattern)?;
+        command.stdout(File::create(file).ok()?);
+        self.spawn(command)
+    }
+
+    fn spawn(&mut self, mut command: Command) -> Option<()> {
+        // Into a file: nobody reads a pipe while the tool is running, and it
+        // would wait forever once that is full.
+        command.stderr(File::create(self.complaint_file()).ok()?);
+        self.tool = Some(Tool::start(&mut command)?);
+        Some(())
+    }
+
+    /// `None` while the tool is running; then where the entries are, in the order they
+    /// were asked for, to be taken away before this is dropped, or a human-readable
+    /// error. A damaged file must not pass for a good one, so the tool's verdict
+    /// counts as well.
+    pub fn poll(&mut self) -> Option<Result<Vec<PathBuf>, String>> {
+        let succeeded = match self.tool.as_mut().map(Tool::try_wait) {
+            Some(Ok(None)) => return None,
+            Some(Ok(Some(status))) => self.backend.succeeded(status.code()),
+            Some(Err(_)) => false,
+            None => true, // there was nothing to do for a tool
+        };
+        self.tool = None;
+        Some(if succeeded && self.missing().is_none() {
+            Ok(self.entries.iter().map(|(_, file)| file.clone()).collect())
+        } else {
+            let complaint = fs::read(self.complaint_file()).unwrap_or_default();
+            Err(self.failure(&complaint))
         })
     }
 
-    /// `None` while the tool is running; then where the entry is, to be moved
-    /// away before this is dropped, or a human-readable error. A damaged file
-    /// must not pass for a good one, so the tool's verdict counts as well.
-    pub fn poll(&mut self) -> Option<Result<PathBuf, String>> {
-        let status = match self.child.try_wait() {
-            Ok(None) => return None,
-            Ok(Some(status)) => Some(status),
-            Err(_) => None,
-        };
-        self.running = false;
+    /// The first entry that is not there.
+    fn missing(&self) -> Option<&Path> {
         // Not `Path::exists`: a member that is a symbolic link usually points
         // at something that was not extracted alongside it, and following the
         // link here would read that as "nothing came out".
-        let came_out = fs_util::entry_exists(&self.extracted);
-        let succeeded = status.is_some_and(|s| self.backend.succeeded(s.code()));
-        // unzip matches no files in an empty directory and calls that a failure,
-        // so it is recreated here.
-        let recreated =
-            self.is_empty_directory && !came_out && fs::create_dir_all(&self.extracted).is_ok();
-        Some(if recreated || came_out && succeeded {
-            Ok(self.extracted.clone())
-        } else {
-            let complaint = fs::read(complaint_file(&self.scratch)).unwrap_or_default();
-            Err(failure("extract", &self.inner, &complaint))
-        })
+        let mut entries = self.entries.iter();
+        let (inner, _) = entries.find(|(_, file)| !fs_util::entry_exists(file))?;
+        Some(inner)
+    }
+
+    fn failure(&self, complaint: &[u8]) -> String {
+        let culprit = match &self.entries[..] {
+            [(inner, _)] => Some(inner.as_path()),
+            _ => self.missing(),
+        };
+        let name = match culprit {
+            Some(inner) => fs_util::to_string(paths::last_component(inner)),
+            None => format!("one of {} items", self.entries.len()),
+        };
+        failure(self.verb, &name, complaint)
+    }
+
+    /// Stop the tool, and leave it to the caller to remove the directory bit by bit.
+    pub fn stop(mut self) -> Removal {
+        self.tool = None;
+        Removal::of_leftovers(std::mem::take(&mut self.scratch))
     }
 
     /// Bytes written so far, judging by the files that have appeared.
@@ -140,40 +207,25 @@ impl Extraction {
         self.complete_bytes
     }
 
-    /// The file being written.
-    pub fn current(&self) -> &Path {
-        self.expected
-            .get(self.complete)
-            .or(self.expected.last())
-            .map_or(&self.inner, |(file, _)| file)
+    /// Name of the file being written.
+    pub fn current(&self) -> String {
+        let file = self.expected.get(self.complete).or(self.expected.last());
+        fs_util::to_string(
+            file.map_or_else(Default::default, |(file, _)| paths::last_component(file)),
+        )
+    }
+
+    fn complaint_file(&self) -> PathBuf {
+        self.scratch.join("complaint")
     }
 }
 
 impl Drop for Extraction {
     fn drop(&mut self) {
-        if self.running {
-            // The whole group: GNU tar has a decompressor working for it.
-            // SAFETY: the child is not waited for yet, so the id is still its own.
-            unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL) };
-            let _ = self.child.wait();
+        self.tool = None; // or it would go on writing there
+        if !self.scratch.as_os_str().is_empty() {
+            let mut leftovers = Removal::of_leftovers(std::mem::take(&mut self.scratch));
+            while leftovers.clean() {}
         }
-        fs_util::discard(&self.scratch);
-    }
-}
-
-fn complaint_file(scratch: &Path) -> PathBuf {
-    scratch.join("complaint")
-}
-
-impl ArchiveReader {
-    /// Bytes extracting all of `entries` will write, or `None` if the archive
-    /// does not tell.
-    pub fn size_of<'a>(&self, entries: impl Iterator<Item = &'a Path>) -> Option<u64> {
-        let roots: HashSet<PathBuf> = entries.map(|inner| self.resolve(inner)).collect();
-        self.files
-            .iter()
-            .filter(|file| file.ancestors().any(|path| roots.contains(path)))
-            .map(|file| self.sizes.get(file).copied())
-            .sum()
     }
 }

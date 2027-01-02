@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 
 use super::*;
 use crate::test_support::{TempDir, is_root};
@@ -70,4 +71,25 @@ fn unreadable_directory_goes_only_if_it_is_empty() {
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     dir.chmod("tree/full", 0o700);
     assert!(fs::metadata(dir.join("tree/full/a")).is_ok());
+}
+
+#[test]
+fn write_protected_leftovers_are_removed() {
+    let dir = TempDir::new();
+    let kept = dir.file("outside/file", "");
+    dir.chmod("outside", 0o555);
+    dir.file("tree/locked/closed/file", "");
+    dir.symlink("../../outside", "tree/locked/link");
+    dir.chmod("tree/locked/closed", 0);
+    dir.chmod("tree/locked", 0o555);
+    let mut r = Removal::of_leftovers(dir.join("tree").into());
+    while r.clean() {}
+    assert!(!fs_util::entry_exists(dir.join("tree")));
+    assert!(fs_util::entry_exists(&kept)); // neither removed nor unlocked
+    let mode = fs::metadata(dir.join("outside"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o555);
+    dir.chmod("outside", 0o755);
 }

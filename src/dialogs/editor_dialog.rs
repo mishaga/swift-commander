@@ -1,10 +1,12 @@
-//! Modal shown by F4 when no default editor is set (or it is not available):
-//! pick a console editor to open the selected file in.
+//! Modal shown by F4 when neither the settings nor the environment name an editor
+//! (or it is not available): pick a console editor to open the selected file in.
 //! ↑ / ↓ move through the list; `[ Cancel ]` (also Esc) closes without acting
 //! and `[ Edit ]` (also Enter) launches the chosen editor. The list is static —
 //! whether a given editor is actually installed is checked by `App` when it is
 //! chosen, and a missing one is reported as an error notice. Rendering lives in
 //! `app`; this type owns the state and keyboard behaviour.
+
+use std::ffi::OsString;
 
 use crate::terminal::Key;
 
@@ -75,6 +77,17 @@ pub const EDITORS: &[Editor] = &[
 /// Index into `EDITORS` of the editor launched by `command`.
 pub fn index_of(command: &str) -> Option<usize> {
     EDITORS.iter().position(|editor| editor.command == command)
+}
+
+/// The editor the user has chosen for all programs: the variable that names it and
+/// its value, a shell command which may have arguments (`code --wait`). `$VISUAL`
+/// goes first, as it is the one meant for full-screen editors.
+pub fn from_environment() -> Option<(&'static str, OsString)> {
+    ["VISUAL", "EDITOR"].into_iter().find_map(|variable| {
+        let command = std::env::var_os(variable)?;
+        let blank = command.as_encoded_bytes().trim_ascii().is_empty();
+        (!blank).then_some((variable, command))
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

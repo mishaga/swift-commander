@@ -74,6 +74,8 @@ enum Stage {
     Copying,
     /// Removing the sources of a move.
     Removing(Removal),
+    /// Removing what was partially written, after a failure or a cancel.
+    Cleaning(Removal),
 }
 
 /// Progress of the walk over the source trees.
@@ -241,6 +243,10 @@ impl CopyJob {
                     self.remove_source();
                     continue;
                 }
+                Stage::Cleaning(leftovers) => {
+                    self.is_finished = !leftovers.clean();
+                    return;
+                }
                 Stage::Copying => {}
             }
 
@@ -372,16 +378,16 @@ impl CopyJob {
         }
     }
 
-    /// Abort the copy and remove whatever was partially written; destinations
-    /// already fully copied are left in place.
+    /// Abort the copy and go on to remove whatever was partially written;
+    /// destinations already fully copied are left in place.
     pub fn cancel(&mut self) {
-        if let Stage::Removing(_) = self.stage {
-            self.error = Some(source_not_removed("cancelled"));
+        match self.stage {
+            Stage::Cleaning(_) => return,
+            Stage::Removing(_) => self.error = Some(source_not_removed("cancelled")),
+            _ => {}
         }
         self.was_cancelled = true;
-        self.close_streams();
-        self.remove_partial();
-        self.is_finished = true;
+        self.stop();
     }
 
     // MARK: - Helpers
@@ -433,15 +439,16 @@ impl CopyJob {
 
     fn fail(&mut self, message: &str) {
         self.error = Some(message.to_string());
-        self.close_streams();
-        self.remove_partial();
-        self.is_finished = true;
+        self.stop();
     }
 
-    /// Remove the destination being written, if the job got as far as creating it.
-    fn remove_partial(&mut self) {
-        if let Some(dest) = self.partial.take() {
-            let _ = fs_util::remove_item(&dest);
+    /// Write nothing more. What is left to do is to remove the destination being
+    /// written, if the job got as far as creating it.
+    fn stop(&mut self) {
+        self.close_streams();
+        match self.partial.take() {
+            Some(dest) => self.stage = Stage::Cleaning(Removal::of_leftovers(dest)),
+            None => self.is_finished = true,
         }
     }
 
@@ -468,6 +475,7 @@ impl Job for CopyJob {
     }
 
     fn progress(&self) -> Progress {
+        let title = if self.is_move { "Moving" } else { "Copying" };
         let (fraction, detail) = match &self.stage {
             Stage::Scanning(_) => (None, format!("Scanning: {} found", self.ops.len())),
             Stage::Copying => (
@@ -479,12 +487,16 @@ impl Job for CopyJob {
                 ),
             ),
             Stage::Removing(removal) => (None, format!("Removing the source: {}", removal.removed)),
+            Stage::Cleaning(leftovers) => {
+                return Progress::of_cleanup(title, self.current_name.clone(), leftovers.removed);
+            }
         };
         Progress {
-            title: if self.is_move { "Moving" } else { "Copying" },
+            title,
             name: self.current_name.clone(),
             fraction,
             detail,
+            can_cancel: true,
         }
     }
 }

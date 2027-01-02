@@ -71,7 +71,8 @@ The binaries are ad-hoc signed, not notarized with an Apple Developer ID.
   - **permissions** — Unix style, e.g. `drwxr-xr-x`
   - **owner** / **group** — the file owner's and group's account names
   - **size** — in bytes (or human-readable)
-  - **created** / **modified** — timestamps (hidden by default)
+  - **created** / **modified** — timestamps (hidden by default); where Linux does not
+    know when a file was created, the time of its last change is shown
   - **filename**
 - A `..` entry for stepping up one directory (the current `.` is hidden).
 - Archives browse like directories: press `Enter` on a `.zip` (or `.jar`, `.war`,
@@ -81,7 +82,9 @@ The binaries are ad-hoc signed, not notarized with an Apple Developer ID.
   (`.gz`, `.bz2`, `.xz`, `.zst`, `.lz4`, `.lz`, `.lzma`, `.Z`) opens as an archive
   with one file in it, whose size is not known until it is unpacked. `F3`
   views a file within, `F5` extracts an entry to the other panel, and `..` at the
-  archive root steps back out. Archives are read-only.
+  archive root steps back out. Archives are read-only. Permissions and modification
+  dates are those the archive has; of files older than half a year `bsdtar` (the `tar`
+  of macOS) tells only the day.
   Reading is delegated to system tools rather than to a bundled decompressor:
   `unzip` for ZIP, `tar` for most others, and `gzip`, `xz` and so on for a single
   compressed file. `.rar`, `.7z` and the rest outside the tar family need a
@@ -93,8 +96,10 @@ The binaries are ad-hoc signed, not notarized with an Apple Developer ID.
   name, or, after `Ctrl+O`, by extension, size or date, in either direction; each
   panel has its own order. Numbers in names go by their value: `file2` comes before
   `file10`.
-- Copying, moving to another disk, deleting and extracting show their progress when
-  they take long, and `Esc` cancels them.
+- Copying, moving to another disk, deleting, opening an archive, extracting from it and
+  unpacking a file to view it show their progress when they take long, and `Esc` cancels
+  them. So does closing
+  the window: nothing half-done is left behind.
 - A panel whose directory is deleted moves to the nearest one above it.
 - File names may be in any script, and need not even be valid UTF-8.
 - Multi-selection: `Space` (or `Insert`, or `Shift+↓`) marks the entry under
@@ -141,7 +146,7 @@ sc --version
 | `Space` / `Insert`  | Select / deselect the entry (shown yellow)    |
 | `Shift+↑` / `Shift+↓` | Select / deselect and move up / down        |
 | `*`                 | Invert the selection (select all when none)   |
-| `Ctrl+S`            | Search: type to jump to an entry              |
+| `/`, `Ctrl+S`       | Search by name; `↑` / `↓`: previous / next match |
 | `Ctrl+R`            | Refresh / reload both panels                  |
 | `Ctrl+C`            | Open an empty command prompt (see below)      |
 | `Ctrl+H`            | Toggle human-readable file sizes              |
@@ -175,6 +180,10 @@ through as an escape sequence, but `Ctrl+3` keeps its legacy byte `0x1B` — the
 exact byte the `Esc` key sends, leaving the two impossible to tell apart. Level
 2 reports modified keys as escape sequences even when a legacy code exists.
 
+`Ctrl` + letter also works in a layout without Latin letters (`Ctrl+Ы` is `Ctrl+S`
+in the Russian one) in terminals with the kitty protocol, which tells `sc` where
+the key is on a US keyboard. Latin layouts such as Dvorak keep their own letters.
+
 ### Dialogs and text fields
 
 | Key                   | Action                                      |
@@ -191,9 +200,10 @@ The editing keys work in the command prompt and the search bar too.
 
 ### Run command
 
-Typing any printable character (except `Space` and `*`, which select) opens a
-small prompt (pre-filled with that character) to run a shell command in the
-active panel's directory; `Ctrl+C` opens the same prompt empty. Press Enter to run it. The command is given the
+Typing any printable character (except `Space` and `*`, which select, and `/`,
+which searches) opens a small prompt (pre-filled with that character) to run a
+shell command in the active panel's directory; `Ctrl+C` opens the same prompt
+empty, which is the way to type a command starting with `/`. Press Enter to run it. The command is given the
 whole terminal, so it can read input and draw freely — this handles anything
 that prompts, such as `sudo apt upgrade` or `docker system prune`, as well as
 full-screen tools. `sc` suspends while the command runs and waits for Enter
@@ -222,6 +232,13 @@ binary files don't corrupt the display. Long lines are cut at the right edge
 instead. A line longer than 16 KB is shown in pieces, one under another, with the
 number only on the first. Bytes that are not valid UTF-8 are shown as Latin-1.
 
+The search looks from the top of the screen to the end of the file; `↑` also finds what is
+above. It ignores case, and its label turns red when there is no match. `Enter` or `Esc`
+closes it and leaves the match on the screen.
+
+Going to the end of a huge file, or searching it, shows the progress. `Esc` cancels that, and
+any other key ends it too and does what it always does, so you can go on typing.
+
 | Key             | Action                                              |
 |-----------------|-----------------------------------------------------|
 | `↑` / `↓`       | Scroll one line                                     |
@@ -229,7 +246,7 @@ number only on the first. Bytes that are not valid UTF-8 are shown as Latin-1.
 | `Home` / `End`  | Jump to the start / end of the file                 |
 | `←` / `→`       | Scroll sideways through long lines (when not wrapped) |
 | `W`             | Toggle line wrapping                                |
-| `F7`            | Search — repeat to jump to the next / previous match |
+| `/`, `F7`, `Ctrl+S` | Search as you type; `↑` / `↓`: previous / next match |
 | `F1`            | Show the file-viewer help                           |
 | `F10` / `Esc`   | Close the viewer and return to the panels           |
 
@@ -240,8 +257,10 @@ number only on the first. Bytes that are not valid UTF-8 are shown as Latin-1.
 
 - **Sort entries by** — the order both panels start in; `Ctrl+O` picks another for one
   panel and the current session.
-- **Default editor** — what `F4` opens files in. With `Not set`, `F4` asks each
-  time; it also asks when the chosen editor is not installed.
+- **Default editor** — what `F4` opens files in. With `Not set`, it is the editor of
+  `$VISUAL` or else `$EDITOR`, which may be any command, with arguments too
+  (`code --wait`); if neither is set, `F4` asks each time. It also asks when the
+  editor is not installed. The editor runs in the directory of the panel.
 - **Show hidden files and directories** — entries whose name starts with a dot.
 - **Human-readable file sizes** — otherwise in bytes, unless that takes more than 12
   digits; `Ctrl+H` still flips this, for the current session only.

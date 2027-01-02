@@ -117,6 +117,18 @@ fn marks_are_shown_and_limit_single_entry_commands() {
 }
 
 #[test]
+fn shortcuts_work_in_a_russian_layout() {
+    let world = World::new(&["alpha", "beta"]);
+    let mut sc = world.start();
+    // Without flag 4 (of 1 + 4) kitty does not tell the key's place in the US layout.
+    sc.wait_for_output(0, "\x1b[>5u");
+    sc.press("\x1b[1099::115;5u"); // Ctrl+ы, on the key of S
+    sc.expect_left("Search:");
+    sc.type_text("be");
+    sc.expect_selected("beta");
+}
+
+#[test]
 fn incremental_search_jumps_to_a_prefix() {
     let world = World::new(&["alpha", "beta", "bravo"]);
     let mut sc = world.start();
@@ -132,15 +144,59 @@ fn incremental_search_jumps_to_a_prefix() {
     sc.press(ESC);
     sc.expect_gone("Search:");
 
-    // Moving through the list ends the search and acts at once.
+    // Moving through the list ends the search and acts at once. The arrows do so
+    // only while there is nothing to look for.
     sc.press(&ctrl('s'));
-    sc.press_all(&["a", DOWN]);
+    sc.press_all(&["a", PAGE_DOWN]);
+    sc.expect_gone("Search:");
+    sc.expect_selected("bravo");
+    sc.press(&ctrl('s'));
+    sc.press(UP);
     sc.expect_gone("Search:");
     sc.expect_selected("beta");
 
     sc.press(TAB);
     sc.press(&ctrl('s'));
     sc.expect_right("Search:");
+}
+
+#[test]
+fn slash_opens_the_search_but_is_text_in_a_prompt() {
+    let world = World::new(&["alpha", "beta"]);
+    let mut sc = world.start();
+    sc.press("/");
+    sc.expect_left("Search:");
+    sc.expect_gone("Command:");
+    sc.type_text("be");
+    sc.expect_selected("beta");
+    sc.press("/");
+    sc.expect_left("Search: be/");
+    sc.press(ESC);
+
+    sc.press_all(&[&ctrl('c'), "/"]);
+    sc.expect_left("Command: /");
+    sc.press(ESC);
+    sc.press("\x1b[200~/bin/ls\x1b[201~");
+    sc.expect_left("Command: /bin/ls");
+}
+
+#[test]
+fn arrows_go_to_the_other_matches() {
+    let world = World::new(&["alpha", "my-note", "note", "other-note"]);
+    let mut sc = world.start();
+    sc.press(&ctrl('s'));
+    sc.type_text("note");
+    sc.expect_selected("note");
+    for (key, expected) in [
+        (DOWN, "other-note"),
+        (DOWN, "my-note"),
+        (UP, "other-note"),
+        (UP, "note"),
+    ] {
+        sc.press(key);
+        sc.expect_selected(expected);
+    }
+    sc.expect_left("Search:");
 }
 
 #[test]
@@ -249,7 +305,7 @@ fn dialogs_fit_a_narrow_terminal() {
             sc.press(ESC);
         }
         sc.press_all(&[F3, F7]);
-        sc.expect("[ Close ]");
+        sc.expect("Search:");
         sc.press(ESC);
     }
 }

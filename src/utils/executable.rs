@@ -24,7 +24,8 @@ pub fn find(name: impl AsRef<Path>) -> Option<PathBuf> {
 
 /// Run `path` with `arguments`, inheriting this process's standard streams and
 /// environment, and block until it exits. When `directory` is given the program
-/// runs there. Returns false if it could not be launched.
+/// runs there. Returns the exit status (-1 if a signal ended it), or `None` if it
+/// could not be launched.
 ///
 /// The child deliberately stays in *our* process group, which is the terminal's
 /// foreground group, so a full-screen editor can drive the terminal directly
@@ -36,7 +37,7 @@ pub fn run(
     path: impl AsRef<OsStr>,
     arguments: &[impl AsRef<OsStr>],
     directory: Option<&Path>,
-) -> bool {
+) -> Option<i32> {
     let mut command = Command::new(path);
     command.args(arguments);
     if let Some(directory) = directory {
@@ -48,7 +49,8 @@ pub fn run(
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    command.status().is_ok()
+    let status = command.status().ok()?;
+    Some(status.code().unwrap_or(-1))
 }
 
 /// What a program run by `capture` has left.

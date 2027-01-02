@@ -60,11 +60,25 @@ threads. Each iteration: consume any pending resize → if a `Task` is in flight
 it for up to 50 ms (keeps the UI responsive and the task cancellable) → otherwise block on
 `term.read_key()` → `handle(key)` → `render()`.
 
-A `Task` is a copy, a deletion or an extraction; each implements `Job`
+A `Task` is a copy, a deletion, an extraction, the opening of an archive, the unpacking of a file to
+view, or the viewer looking for the end of its file or a match; each implements `Job`
 ([src/dialogs/job.rs](src/dialogs/job.rs)). `App::start` gives a new one its first slice at
 once, so that a short operation never flashes a progress box, and `App::work` looks for a
 cancel key after every `advance()` — hence a step must stay small. Nothing that may take
-long (removing a tree, walking one, waiting for a tool) belongs outside a job.
+long (removing a tree, walking one, waiting for a tool) belongs outside a job. That includes
+cleaning up: after `cancel()` or a failure a job goes on until `is_finished()`, removing its
+leftovers bit by bit (`Removal::of_leftovers`), without a Cancel button (`Progress::can_cancel`).
+
+`Task::Seek` is different in two ways. The job is the `FileViewer` itself
+([src/file_viewer/seek.rs](src/file_viewer/seek.rs)), as it has to be drawn meanwhile. And any key
+ends it and then acts as usual (`App::next_key`), so that typing a query never waits for the
+search; only the key that began it is ignored, since it repeats while held down.
+
+SIGHUP, SIGINT, SIGQUIT and SIGTERM ([src/stop_signals.rs](src/stop_signals.rs)) only set a
+flag; the loop then cancels the task, which removes what it left unfinished, and exits with
+128+N. While the terminal is lent to a program there is nothing to clean up, so the handler
+exits at once; it also does when the loop has not responded for two seconds (`alarm`), as
+while a `mkdir` of the command prompt hangs.
 
 Rendering is **full-frame every iteration**: `render_browser` rewrites every cell
 (both panels' rows, status bar), then modal overlays are drawn on top with
@@ -104,7 +118,8 @@ reference keeps those borrows disjoint.
 A `Panel` ([src/panel.rs](src/panel.rs)) browses **either** the real filesystem
 (`archive == None`) **or** the inside of an archive (`archive == Some`, with `inner_path`
 tracking the location inside it while `path` stays on the containing directory). Entering
-a recognised archive swaps the panel into archive mode; `..` at the archive root swaps it
+a recognised archive swaps the panel into archive mode (`Panel::enter` only returns the file;
+`OpenJob` opens it, and `Panel::enter_opened` shows the result); `..` at the archive root swaps it
 back.
 
 Names and paths are `OsString` / `PathBuf` throughout, since a name need not be UTF-8; they
@@ -123,7 +138,8 @@ becomes an *extract/unarchive* into the other (real) panel — see `CopyMode::Ex
 **shells out to system tools** (listing, single-member extraction to stdout, and subtree
 extraction to a temp dir) instead of taking any decompression dependency.
 
-Which tool is decided once, when the archive is opened, by `Kind::of` on the *suffix*
+Which tool is decided once, when the archive is opened (`Opening`, which reads the output of the
+tool as it comes and adds each entry to the tree at once), by `Kind::of` on the *suffix*
 (sniffing content would mean opening every file the cursor lands on) and then by probing:
 the first candidate program that is installed **and** whose listing succeeds wins. `unzip`
 handles `.zip` and the Java formats, with `bsdtar` taking over when the listing has garbled names (the `unzip`
@@ -131,21 +147,32 @@ of macOS destroys non-ASCII ones); `tar` handles the tar family; `.rar`, `.7z`, 
 which is what macOS ships as `tar` and Linux usually installs as `bsdtar` — hence the
 candidate lists in `Kind::backends`, and `Kind::required` for the "install X" notice when
 nothing can read the file. Failing to open reports through `OpenFailure`, which
-`Panel::enter` turns into a status-bar message (`NotArchive` stays silent — Enter on an
-ordinary file is not an open-the-archive gesture). `Kind::of` also decides what is coloured
+`OpenJob` turns into a status-bar message (there is no job for an ordinary file: Enter on one is
+not an open-the-archive gesture). `Kind::of` also decides what is coloured
 as an archive, so the two cannot disagree.
 
 A single compressed file (`Kind::Filter`: `.gz`, `.xz`, …) is an archive with one member of
 unknown size (`FileItem::size` is `None`), read by its own tool from standard input.
 `bsdcat` stands in only when that tool is missing: it passes garbage through as it is.
 
-ZIP names in CP866 (old Russian Windows) are recognised by `zip_names`, which reads the
-central directory itself, because the tools have to be told the character set. They then get
+ZIP names in CP866 (old Russian Windows) are recognised by `zip_names` from the raw
+names in the central directory, because the tools have to be told the character set. They then get
 `--options hdrcharset=CP866` (or `unzip -O`, where supported) and a UTF-8 `LC_ALL`, without
 which bsdtar on Linux fails.
 
+Permissions, dates and link targets (`Details`) come from the verbose listing of tar, whose
+dates `tar_dates` reads (hence `speak_english`: month names follow the locale), and for a ZIP
+from its central directory (`zip_directory`), as `unzip -l` prints no permissions. libarchive
+leaves out the time of day of old files: `FileItem::modified_day_only`.
+
 `Extraction` runs the tool alongside the app, into a directory of its own, and guesses the
-progress from the files that have appeared. Dropping it kills the whole process group (GNU
+progress from the files that have appeared. For F5 it is a hidden one (`.sc-extract-*`) in the
+destination, so that the result only has to be renamed, and all marked entries are unpacked in
+one run, as tar reads the archive from the start every time. `ArchiveReader::patterns` must not
+let two patterns match one member: GNU tar fails then. Hard links to one file share its
+unpacked copy, so all but the last taker copy it. F3 unpacks into `$TMPDIR` (`ViewJob`), always
+from the tool's standard output, so that a symlink in an archive shows no file outside it; the
+file is removed as soon as it is open. Dropping it kills the whole process group (GNU
 tar has a decompressor working for it) and removes the directory.
 
 Archives are untrusted input, and four rules keep the tools in check:
@@ -169,7 +196,8 @@ Three things about tar shape the code and are easy to regress:
 - **Two verbose listing layouts.** GNU tar prints `mode owner/group size date time name`,
   libarchive prints `mode nlink owner group size d m t name`. `parse_tar_line` tells them
   apart by the `/` in field 1 and takes the name as the *rest of the line* so spaces
-  survive. Directory-ness comes from the mode character as well as a trailing `/`, because
+  survive. Owner and group are listed as numbers (`--numeric-owner`), since a space in
+  `domain users` would shift the fields. Directory-ness comes from the mode character as well as a trailing `/`, because
   libarchive lists a directory inside a `.rar` without one.
 - **Members must be named exactly as stored.** GNU tar matches extraction patterns
   literally, so `sub/b.txt` finds nothing in an archive that stores `./sub/b.txt`. The
@@ -203,10 +231,13 @@ of them (or `text::printable`).
 ### Lazy file handling
 
 - `FileViewer` ([src/file_viewer.rs](src/file_viewer.rs)) reads through a `ByteSource`
-  (`FileByteSource` = lazy file handle, never fully loaded; `DataByteSource` = in-memory
-  bytes extracted from an archive) and scans lines on demand, only as far as the current
-  viewport needs. A line over `MAX_LINE` bytes is cut into several cached `Line`s, so that a
-  file without line breaks is not read whole: an index into the cache is not a line number
+  (`FileByteSource` = lazy file handle, never fully loaded; the tests have others) and scans lines on demand, only as far as the current
+  viewport needs. `Lines` ([src/file_viewer/lines.rs](src/file_viewer/lines.rs)) remembers only
+  where each block of about 64 KB starts, and reads the text again when it is needed, keeping the
+  last `KEPT_BLOCKS` decoded; so memory does not grow with the file, and a block must come out
+  with the lines it was scanned with even if the file has changed. Scanning and decoding find the
+  lines with the same `Splitter`. A line over `MAX_LINE` bytes is cut into several `Line`s, so that a
+  file without line breaks is not read whole: an index into `Lines` is not a line number
   (`Line::number` is). Bytes that are not UTF-8 are shown as Latin-1 one by one.
 - `CopyJob` ([src/dialogs/copy_job.rs](src/dialogs/copy_job.rs)) first scans the source
   tree into a flat op list (so total bytes are known), then copies, then, for a move, removes
@@ -239,6 +270,10 @@ SIGWINCH is installed **without `SA_RESTART`** on purpose so a resize interrupts
 blocking `read()` (`read_key()` then returns `Key::Resize` and the frame repaints)
 instead of being deferred to the next keypress.
 
+ESC followed by anything but a sequence is Alt with a key and decodes to `Key::Unknown`, never
+to `Key::Escape`, which would close a dialog with what is typed in it. The exception is
+`ESC CR`, which is `Key::Enter`: macOS Terminal.app sends it for Shift+Enter.
+
 **Bracketed paste** is on: the terminal wraps pasted text in `CSI 200 ~` … `CSI 201 ~`,
 which `read_key()` returns as one `Key::Paste` (the text itself comes from `take_paste`, as
 `Key` is `Copy`). `App::paste` types it into the focused field, or into a command prompt
@@ -248,8 +283,8 @@ it opens, and never lets it act as keys: otherwise each line break would run a c
 process group — the terminal's foreground group — so a full-screen editor can drive
 the terminal directly. (Do not add `process_group()`: the child would be stopped by
 SIGTTIN/SIGTTOU the instant it touched the terminal, and we would hang in the wait.)
-Sharing the group means Ctrl+C in the child signals us too, so `Terminal::suspend` installs
-an empty SIGINT/SIGQUIT handler — not `SIG_IGN`, which the child would inherit.
+Sharing the group means Ctrl+C in the child signals us too, so until `resume`
+`Terminal::suspend` installs an empty SIGINT/SIGQUIT handler — not `SIG_IGN`, which the child would inherit.
 
 ### Settings
 
@@ -404,6 +439,10 @@ when a legacy code exists, so `Ctrl`+letter and `Ctrl+2/4/5/6` arrive as
 route through the escape format at this level. Every binding has to work in all three
 encodings — escape-sequence, kitty CSI-u, and legacy control byte. kitty also reports Caps
 Lock and Num Lock as modifiers, so compare modifiers only after `without_locks`.
+
+**Shortcuts in non-Latin layouts.** The kitty flags are 1 + 4: "report alternate keys" adds the
+key's place in the US layout (`CSI 1099::115;5u` is Ctrl+ы). `map_csi_u` uses it only for a
+key with a modifier whose own code is not ASCII, so typed text and Dvorak keep their letters.
 
 **OS error wording.** Error notices that come from the OS show the `strerror` text
 ("Permission denied"), not a localized message. This affects the `Create failed` /

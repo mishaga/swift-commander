@@ -9,6 +9,8 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::stop_signals;
+
 /// A key event read from the terminal in raw mode.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Key {
@@ -65,6 +67,11 @@ static ORIGINAL: OnceLock<libc::termios> = OnceLock::new();
 /// Whether the terminal is ours now — not given back, nor lent to a program.
 static TAKEN: AtomicBool = AtomicBool::new(false);
 
+/// Safe to call from a signal handler.
+pub fn is_taken() -> bool {
+    TAKEN.load(Ordering::SeqCst)
+}
+
 const DISABLE_ENHANCED_KEYS: &str = "\x1b[<u\x1b[>4;0m";
 const DISABLE_BRACKETED_PASTE: &str = "\x1b[?2004l";
 /// What the terminal sends after pasted text, which starts with `CSI 200 ~`.
@@ -78,10 +85,15 @@ pub fn emergency_restore() {
     if !TAKEN.swap(false, Ordering::SeqCst) {
         return;
     }
-    write_out(DISABLE_BRACKETED_PASTE);
-    write_out(DISABLE_ENHANCED_KEYS);
-    write_out(SHOW_CURSOR);
-    write_out(LEAVE_ALT_SCREEN);
+    for sequence in [
+        DISABLE_BRACKETED_PASTE,
+        DISABLE_ENHANCED_KEYS,
+        SHOW_CURSOR,
+        LEAVE_ALT_SCREEN,
+    ] {
+        // Not for as long as it takes: a stuck terminal must not keep us from dying.
+        write_to(libc::STDOUT_FILENO, sequence.as_bytes(), 100);
+    }
     if let Some(original) = ORIGINAL.get() {
         // Not TCSAFLUSH: it waits for the output to drain, possibly forever.
         unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, original) };
@@ -103,26 +115,40 @@ pub fn move_cursor(row: usize, col: usize) -> String {
 /// Write a string straight to the terminal, bypassing any buffering, so a frame
 /// reaches the screen as one uninterrupted burst.
 fn write_out(s: &str) {
-    let bytes = s.as_bytes();
-    let mut written = 0;
-    while written < bytes.len() {
-        // SAFETY: writing `len - written` bytes from a valid slice offset.
-        let n = unsafe {
-            libc::write(
-                libc::STDOUT_FILENO,
-                bytes[written..].as_ptr() as *const libc::c_void,
-                bytes.len() - written,
-            )
-        };
-        if n <= 0 {
-            // EINTR (a signal landed mid-write) is worth retrying; anything else
-            // means the terminal is gone and there is nothing useful to do.
-            if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            break;
+    write_to(libc::STDOUT_FILENO, s.as_bytes(), -1);
+}
+
+/// Write all of `bytes`, giving up only if the terminal is gone or, when it is
+/// non-blocking, takes nothing for `patience_ms` (-1 = wait for as long as it takes).
+/// Async-signal-safe, as `emergency_restore` needs it.
+fn write_to(output: libc::c_int, bytes: &[u8], patience_ms: libc::c_int) {
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        // SAFETY: the pointer and the length are those of a valid slice.
+        let n = unsafe { libc::write(output, rest.as_ptr().cast(), rest.len()) };
+        if n > 0 {
+            rest = &rest[n as usize..];
+            continue;
         }
-        written += n as usize;
+        match std::io::Error::last_os_error().raw_os_error() {
+            // A signal landed mid-write.
+            Some(libc::EINTR) if n < 0 => {}
+            // A program we ran left the terminal non-blocking, and it is not keeping up.
+            // Dropping the rest would leave a part of the frame on the screen.
+            Some(libc::EAGAIN) if n < 0 => {
+                let mut pfd = libc::pollfd {
+                    fd: output,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                // SAFETY: one valid pollfd. An interrupted wait (-1) just starts again.
+                if unsafe { libc::poll(&mut pfd, 1, patience_ms) } == 0 {
+                    return;
+                }
+            }
+            // The terminal is gone and there is nothing useful to do.
+            _ => return,
+        }
     }
 }
 
@@ -233,8 +259,9 @@ impl Terminal {
     }
 
     /// Ask the terminal to report key combos that have no classic byte encoding
-    /// (Ctrl+1, Ctrl+3, …): the kitty keyboard protocol ("disambiguate escape
-    /// codes", flag 1) and xterm's modifyOtherKeys. Each terminal honours the
+    /// (Ctrl+1, Ctrl+3, …): the kitty keyboard protocol (flag 1, "disambiguate
+    /// escape codes", and flag 4, "report alternate keys", without which Ctrl+S in a
+    /// Russian layout is only Ctrl+ы) and xterm's modifyOtherKeys. Each terminal honours the
     /// scheme it knows and ignores the other; `read_key()` decodes both
     /// resulting formats (`CSI code;mods u` and `CSI 27;mods;code ~`). Terminals
     /// that support neither (e.g. macOS Terminal.app) still deliver the classic
@@ -250,7 +277,7 @@ impl Terminal {
     /// arrive as sequences rather than control bytes; `read_key()` handles both,
     /// so nothing else changes.
     pub fn enable_enhanced_keys(&self) {
-        write_out("\x1b[>1u\x1b[>4;2m");
+        write_out("\x1b[>5u\x1b[>4;2m");
     }
 
     /// Undo `enable_enhanced_keys()` (pop the kitty flags, reset
@@ -309,11 +336,7 @@ impl Terminal {
     }
 
     fn stop_ignoring_interrupts(&self) {
-        unsafe {
-            for signal in [libc::SIGINT, libc::SIGQUIT] {
-                libc::signal(signal, libc::SIG_DFL);
-            }
-        }
+        stop_signals::observe();
     }
 
     pub fn update_size(&mut self) {
@@ -469,7 +492,7 @@ impl Terminal {
             }
             match std::io::Error::last_os_error().raw_os_error() {
                 // A resize; its flag stays set for the run loop.
-                Some(libc::EINTR) if n < 0 => {}
+                Some(libc::EINTR) if n < 0 && !stop_signals::is_pending() => {}
                 Some(libc::EAGAIN) if n < 0 => {
                     self.input_ready(-1);
                 }
@@ -488,19 +511,28 @@ impl Terminal {
     }
 
     fn read_escape_sequence(&self) -> Key {
-        // A lone ESC with nothing following.
-        if !self.input_ready(30) {
-            return Key::Escape;
-        }
-        let Some(b1) = self.read_byte() else {
-            return Key::Escape;
+        // Some terminals put an ESC of its own in front of a sequence for Alt, which
+        // is ignored with these keys; a repeated Esc looks the same.
+        let b1 = loop {
+            // A lone ESC with nothing following.
+            if !self.input_ready(30) {
+                return Key::Escape;
+            }
+            match self.read_byte() {
+                None => return Key::Escape,
+                Some(0x1B) => {}
+                Some(byte) => break byte,
+            }
         };
 
         if b1 == 0x4F {
             // SS3: many terminals (incl. macOS Terminal, iTerm2, xterm) send
             // F1-F4 as ESC O P/Q/R/S rather than CSI.
-            let Some(b2) = self.read_byte() else {
-                return Key::Escape;
+            // With nothing after it this is Alt+Shift+O. Waiting for more would eat
+            // the next key, and hold up a task that only looks for a cancel key.
+            let next = self.input_ready(30).then(|| self.read_byte()).flatten();
+            let Some(b2) = next else {
+                return Key::Unknown;
             };
             return match b2 {
                 0x41 => Key::Up,
@@ -509,12 +541,22 @@ impl Terminal {
                 0x44 => Key::Left,
                 0x48 => Key::Home,
                 0x46 => Key::End,
+                0x4D => Key::Enter, // the keypad's
                 0x50..=0x53 => Key::Function(b2 - 0x4F),
                 _ => Key::Unknown,
             };
         }
+        if b1 == 0x0D {
+            // Shift+Enter in macOS Terminal.app. Elsewhere it is Alt+Enter, which
+            // cannot be told from it and may as well be Enter.
+            return Key::Enter;
+        }
         if b1 != 0x5B {
-            return Key::Escape; // not CSI: treat as a lone ESC
+            // Not CSI but Alt with a key, which means nothing to us. Taking it for
+            // Esc would close a dialog with all that is typed in it. The character
+            // may have more bytes.
+            self.decode_text(b1);
+            return Key::Unknown;
         }
 
         // CSI: parameter bytes (digits, ';', ':', …) followed by one final byte.
@@ -561,7 +603,7 @@ impl Terminal {
 
 /// Numbers in a CSI parameter string: "27;5;49" → [27, 5, 49]. Kitty may attach
 /// sub-parameters with ':' (e.g. shifted key, event type) — only the leading
-/// number of each field matters here.
+/// number of each field is taken here; see also `base_layout_code`.
 fn csi_numbers(params: &str) -> Vec<i32> {
     params
         .split(';')
@@ -616,7 +658,22 @@ fn map_csi_u(params: &str) -> Key {
         return Key::Unknown;
     };
     let mods = if nums.len() > 1 { nums[1] } else { 1 };
+    // Without a modifier the key is typed text, which has to stay as it is.
+    if without_locks(mods) != 1
+        && code > 0x7F
+        && let Some(base) = base_layout_code(params)
+    {
+        return modified_key(base, mods);
+    }
     modified_key(code, mods)
+}
+
+/// What the key pressed stands for in the US layout, which kitty reports third in
+/// the first field (`CSI 1099::115;5u` is Ctrl+ы, on the key of S). Meant for
+/// layouts without Latin letters only: in Dvorak or AZERTY a shortcut is the letter
+/// the user sees, not the one in its place on a US keyboard.
+fn base_layout_code(params: &str) -> Option<i32> {
+    params.split(';').next()?.split(':').nth(2)?.parse().ok()
 }
 
 /// `mods` without Caps Lock (64) and Num Lock (128), which the kitty protocol
@@ -628,14 +685,22 @@ fn without_locks(mods: i32) -> i32 {
 
 /// A key `code` (Unicode codepoint) reported with a modifier bitmask
 /// (`mods` = 1 + Shift 1 / Alt 2 / Ctrl 4): only plain Ctrl combos on printable
-/// ASCII and Shift+Tab are meaningful to us; everything else is ignored.
+/// ASCII, Shift+Tab and the keys Shift does not change are meaningful to us;
+/// everything else is ignored.
 fn modified_key(code: i32, mods: i32) -> Key {
     let mods = without_locks(mods);
     if mods == 1 {
         return plain_key(code);
     }
-    if mods == 2 && code == 9 {
-        return Key::ShiftTab;
+    if mods == 2 {
+        return match code {
+            9 => Key::ShiftTab,
+            // Enter (the keypad's too), Esc, Space and Backspace: Shift is often still
+            // held from the letter before. Not the letters themselves: kitty reports
+            // their code without Shift, so Shift+A would type a small one.
+            13 | 27 | 32 | 127 | 57414 => plain_key(code),
+            _ => Key::Unknown,
+        };
     }
     if mods != 5 || !(0x20..=0x7E).contains(&code) {
         return Key::Unknown;

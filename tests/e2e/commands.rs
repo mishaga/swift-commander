@@ -217,6 +217,82 @@ fn unavailable_editors_are_reported() {
 }
 
 #[test]
+fn editor_runs_in_the_directory_of_the_panel() {
+    for default_editor in ["nano", ""] {
+        let world = World::new(&["dir/", "dir/text"]);
+        world.config(&format!(
+            "[editor]\ndefault_editor = \"{default_editor}\"\n"
+        ));
+        world.program("nano", "touch beside");
+        let mut command = world.command();
+        // Found from where the app was started, not from the panel's directory.
+        command.env("PATH", "../bin:/usr/bin:/bin");
+        command.env("EDITOR", world.dir.join("bin/nano"));
+        let mut sc = Session::start(command, ROWS, COLS);
+        sc.select("dir");
+        sc.press(ENTER);
+        sc.select("text");
+        sc.press(F4);
+        sc.expect_left("beside");
+        sc.expect_selected("text");
+        assert!(world.exists("left/dir/beside"));
+    }
+}
+
+#[test]
+fn editor_of_the_environment_opens_without_asking() {
+    for (default_editor, visual, editor, opened_by) in [
+        ("", "mine --wait 'a b'", "other", "mine --wait a b"),
+        ("", " ", "other", "other"),
+        ("nano", "mine", "other", "nano"), // the setting wins
+    ] {
+        let name = "a $(touch oops) 'b";
+        let world = World::new(&[name]);
+        world.config(&format!(
+            "[editor]\ndefault_editor = \"{default_editor}\"\n"
+        ));
+        for program in ["mine", "other", "nano"] {
+            world.program(
+                program,
+                &format!("for file; do :; done; echo {program} \"$@\" > \"$file\""),
+            );
+        }
+        let mut command = world.command();
+        command.env("VISUAL", visual).env("EDITOR", editor);
+        let mut sc = Session::start(command, ROWS, COLS);
+        sc.press(DOWN); // the only file
+        sc.press(F4);
+        sc.expect_gone("Open in editor:");
+        let file = format!("left/{name}");
+        let written = world.read(&file);
+        assert!(written.starts_with(&format!("{opened_by} /")), "{written}");
+        assert!(written.trim_end().ends_with(name), "{written}");
+        assert!(!world.exists("left/oops"));
+    }
+}
+
+#[test]
+fn unavailable_editor_of_the_environment_is_reported() {
+    for (editor, problem) in [
+        ("nope -x", "$EDITOR: nope -x: editor not found"),
+        ("./text", "$EDITOR: ./text: could not launch"), // not executable
+    ] {
+        let world = World::new(&["text"]);
+        world.program("vim", "echo edited > \"$1\"");
+        let mut command = world.command();
+        command.env("EDITOR", editor);
+        let mut sc = Session::start(command, ROWS, COLS);
+        sc.select("text");
+        sc.press(F4);
+        sc.expect_status(problem, RED);
+        sc.expect("Open in editor:"); // pick another one
+        sc.press(ENTER);
+        sc.expect_gone("Open in editor:");
+        assert_eq!(world.read("left/text"), "edited\n");
+    }
+}
+
+#[test]
 fn directories_are_not_edited() {
     let world = World::new(&["dir/"]);
     let mut sc = world.start();
@@ -318,4 +394,17 @@ fn pasted_text_is_not_taken_for_keys() {
     sc.press(ENTER);
     sc.expect_selected("new");
     assert!(world.exists("left/new dir"));
+}
+
+#[test]
+fn alt_with_a_letter_keeps_what_is_typed() {
+    let world = World::new(&[]);
+    let mut sc = world.start();
+    sc.type_text("echo");
+    for key in ["\x1bx", "\x1bя", "\x1b\x7f"] {
+        sc.press(key);
+        sc.expect_left("Command: echo");
+    }
+    sc.press(ESC);
+    sc.expect_gone("Command:");
 }

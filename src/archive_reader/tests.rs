@@ -6,11 +6,19 @@ use super::*;
 use crate::dialogs::copy_dialog::CopyRequest;
 use crate::dialogs::extract_job::ExtractJob;
 use crate::dialogs::job::{Job, Pace};
+use crate::dialogs::view_job::ViewJob;
+use crate::file_viewer::ByteSource;
 use crate::sorting::Sorting;
-use crate::test_support::{TempDir, tool};
+use crate::test_support::{TempDir, open_archive, tool};
+use crate::utils::{date_format, fs_util};
 
 fn open(path: &str) -> Rc<ArchiveReader> {
-    Rc::new(ArchiveReader::open(path).unwrap_or_else(|_| panic!("cannot open {path}")))
+    let opened = open_archive(path).unwrap();
+    Rc::new(opened.unwrap_or_else(|_| panic!("cannot open {path}")))
+}
+
+fn failure(path: &str) -> OpenFailure {
+    open_archive(path).unwrap().err().unwrap()
 }
 
 /// Extract `inner` as the app does it; the result is the problem, if any.
@@ -26,12 +34,46 @@ fn extract(
         is_dir,
     };
     let mut job = ExtractJob::new(Rc::clone(reader), vec![request]);
+    finish(&mut job);
+    job.error
+}
+
+/// Extract all of `inner`, which are at the top, at once under their own names into `dest`.
+fn extract_together(reader: &Rc<ArchiveReader>, inner: &[&str], dest: &str) -> Option<String> {
+    let top = reader.list("");
+    let request = |inner: &&str| CopyRequest {
+        source: inner.into(),
+        dest: Path::new(dest).join(paths::last_component(inner)),
+        is_dir: top.iter().any(|item| item.name == *inner && item.is_dir),
+    };
+    let mut job = ExtractJob::new(Rc::clone(reader), inner.iter().map(request).collect());
+    finish(&mut job);
+    job.error
+}
+
+fn finish(job: &mut impl Job) {
     while !job.is_finished() {
         if job.advance() == Pace::Waiting {
             std::thread::yield_now();
         }
     }
-    job.error
+}
+
+/// Content of the file `inner`, as the viewer gets it.
+fn read(reader: &ArchiveReader, inner: &str) -> Result<Vec<u8>, String> {
+    let mut job = ViewJob::new(reader, Path::new(inner));
+    finish(&mut job);
+    let mut content = Vec::new();
+    if let Some(source) = &mut job.source {
+        loop {
+            let chunk = source.read(content.len() as u64, 1 << 20).unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            content.extend(chunk);
+        }
+    }
+    job.error.map_or(Ok(content), Err)
 }
 
 /// What a panel would show.
@@ -39,6 +81,10 @@ fn items(reader: &ArchiveReader, inner: &str) -> Vec<FileItem> {
     let mut items = reader.list(inner);
     Sorting::default().sort(&mut items);
     items
+}
+
+fn now() -> SystemTime {
+    date_format::from_local((2026, 9, 1), (0, 0, 0)).unwrap()
 }
 
 fn names(reader: &ArchiveReader, inner: &str) -> Vec<String> {
@@ -67,9 +113,9 @@ fn check_sample(dir: &TempDir, path: &str) {
     assert_eq!(names(&reader, "no such"), [".."]);
     assert_eq!(items(&reader, "")[3].size, Some(3));
     assert_eq!(items(&reader, "sub")[1].size, Some(1));
-    assert_eq!(reader.read("with space.txt").as_deref(), Ok(&b"S"[..]));
+    assert_eq!(read(&reader, "with space.txt").as_deref(), Ok(&b"S"[..]));
     assert_eq!(
-        reader.read("no such"),
+        read(&reader, "no such"),
         Err("could not read no such".to_string())
     );
 
@@ -89,11 +135,11 @@ fn check_sample(dir: &TempDir, path: &str) {
     );
     assert_eq!(
         extract(&reader, "a.txt", out.join("no/dir"), false).as_deref(),
-        Some("cannot write dir: No such file or directory")
+        Some("cannot write into no: No such file or directory")
     );
     assert_eq!(
         extract(&reader, "no such", out.join("no/dir"), true).as_deref(),
-        Some("cannot write dir: No such file or directory")
+        Some("cannot write into no: No such file or directory")
     );
     assert!(reader.path.starts_with(dir.path()));
 }
@@ -133,6 +179,19 @@ fn tar_archive_with_dot_prefixed_names() {
 }
 
 #[test]
+fn tar_with_spaces_in_the_names_of_the_owner_and_the_group() {
+    let dir = TempDir::new();
+    let owner = if is_libarchive("tar") {
+        ["--uname=john doe", "--gname=domain users"]
+    } else {
+        ["--owner=john doe:1000", "--group=domain users:1000"]
+    };
+    let input = sample(&dir);
+    tool(&input, "tar", &[owner[0], owner[1], "-cf", "../x.tar", "."]);
+    check_sample(&dir, &dir.join("x.tar"));
+}
+
+#[test]
 fn links_inside_a_tar() {
     let dir = TempDir::new();
     dir.file("in/a", "data");
@@ -147,7 +206,7 @@ fn links_inside_a_tar() {
 
     assert_eq!(names(&reader, ""), ["..", "a", "hard", "soft"]);
     assert_eq!(items(&reader, "")[2].size, Some(4));
-    assert_eq!(reader.read("hard").as_deref(), Ok(&b"data"[..]));
+    assert_eq!(read(&reader, "hard").as_deref(), Ok(&b"data"[..]));
     assert_eq!(extract(&reader, "hard", dir.join("out"), false), None);
     assert_eq!(fs::read_to_string(dir.join("out")).unwrap(), "data");
     assert_eq!(extract(&reader, "soft", dir.join("link"), false), None);
@@ -157,12 +216,10 @@ fn links_inside_a_tar() {
 #[test]
 fn files_that_cannot_be_opened() {
     let dir = TempDir::new();
-    for (name, not_archive) in [("x.txt", true), ("x.zip", false), ("x.tar", false)] {
-        let failure = ArchiveReader::open(dir.file(name, "garbage"))
-            .err()
-            .unwrap();
-        assert_eq!(matches!(failure, OpenFailure::NotArchive), not_archive);
-        assert_eq!(matches!(failure, OpenFailure::Unreadable), !not_archive);
+    assert!(open_archive(dir.file("x.txt", "garbage")).is_none());
+    for name in ["x.zip", "x.tar"] {
+        let failure = failure(&dir.file(name, "garbage"));
+        assert!(matches!(failure, OpenFailure::Unreadable));
     }
 }
 
@@ -196,31 +253,36 @@ fn both_tar_layouts_are_parsed() {
         "-rw-r--r--  0 me wheel     6 12 Aug 16:31 t/a b.txt",
         "-rw-r--r-- me/wheel        6 2026-08-12 16:31 t/a b.txt",
     ] {
-        let entry = parse_tar_line(line.as_bytes()).unwrap();
+        let entry = parse_tar_line(line.as_bytes(), now()).unwrap();
         assert_eq!(
             (entry.inner.to_str(), entry.size),
             (Some("t/a b.txt"), Some(6))
         );
         assert!(!entry.is_dir && entry.link_to.is_none());
+        let time = date_format::from_local((2026, 8, 12), (16, 31, 0));
+        assert_eq!(entry.details.modified, time);
+        assert_eq!(entry.details.perm, Some(0o644));
     }
 }
 
 #[test]
 fn special_tar_members() {
-    let dir = parse_tar_line(b"drwxr-xr-x me/wheel 0 2026-08-12 16:31 ./t/").unwrap();
+    let dir = parse_tar_line(b"drwxr-xr-x me/wheel 0 2026-08-12 16:31 ./t/", now()).unwrap();
     assert_eq!(
         (dir.inner.to_str(), dir.stored.to_str()),
         (Some("t"), Some("./t/"))
     );
     assert!(dir.is_dir);
 
-    let link = parse_tar_line(b"lrwxr-xr-x me/wheel 0 2026-08-12 16:31 l -> a").unwrap();
+    let link = parse_tar_line(b"lrwxr-xr-x me/wheel 0 2026-08-12 16:31 l -> a", now()).unwrap();
     assert_eq!(link.inner, Path::new("l"));
+    assert!(link.details.is_symlink && link.link_to.is_none());
+    assert_eq!(link.details.link_target.as_deref(), Some(Path::new("a")));
 
     for target in ["./a", "'./a'"] {
         let line = format!("hrw-r--r-- me/wheel 0 2026-08-12 16:31 h link to {target}");
         assert_eq!(
-            parse_tar_line(line.as_bytes()).unwrap().link_to,
+            parse_tar_line(line.as_bytes(), now()).unwrap().link_to,
             Some("a".into())
         );
     }
@@ -229,7 +291,7 @@ fn special_tar_members() {
         "crw-r--r--  0 me wheel  1, 3 12 Aug 16:31 dev/null",
         "crw-r--r--  0 me wheel  1,3 12 Aug 16:31 dev/null",
     ] {
-        let device = parse_tar_line(line.as_bytes()).unwrap();
+        let device = parse_tar_line(line.as_bytes(), now()).unwrap();
         assert_eq!(
             (device.inner.to_str(), device.size),
             (Some("dev/null"), Some(0))
@@ -245,7 +307,7 @@ fn tar_chatter_is_skipped() {
         "?rw-r--r-- me/wheel 0 2026-08-12 16:31 x",
         "-rw-r--r--  0 me wheel 6 12 Aug", // no name
     ] {
-        assert!(parse_tar_line(line.as_bytes()).is_none(), "{line}");
+        assert!(parse_tar_line(line.as_bytes(), now()).is_none(), "{line}");
     }
 }
 
@@ -257,6 +319,7 @@ fn metadata_and_escaping_members_are_hidden() {
         size: Some(1),
         is_dir: false,
         link_to: link_to.map(PathBuf::from),
+        details: Details::default(),
     };
     let entries = [
         entry("pax_global_header", None),
@@ -267,7 +330,9 @@ fn metadata_and_escaping_members_are_hidden() {
         entry("good", None),
         entry("dangling", Some("outside")),
     ];
-    let reader = ArchiveReader::new(Path::new(""), Backend::Unzip(None), &entries);
+    let mut builder = opening::Builder::new(Path::new(""), Backend::Unzip(None));
+    entries.into_iter().for_each(|entry| builder.add(entry));
+    let reader = builder.finish();
     assert_eq!(names(&reader, ""), ["..", "dangling", "good"]);
     assert!(reader.links.is_empty());
 }
@@ -281,7 +346,7 @@ fn check_awkward(path: &str) {
     let out = TempDir::new();
     for (i, name) in AWKWARD.into_iter().enumerate() {
         let content = Ok(name.as_bytes());
-        assert_eq!(reader.read(name).as_deref(), content, "{path}");
+        assert_eq!(read(&reader, name).as_deref(), content, "{path}");
         let dest = out.join(&i.to_string());
         assert_eq!(extract(&reader, name, &dest, false), None, "{path}: {name}");
         assert_eq!(fs::read_to_string(dest).unwrap(), name);
@@ -314,7 +379,7 @@ fn archive_whose_own_name_is_a_pattern_is_opened() {
     tool(&dir.join("in"), "zip", &["-q", "../x1.zip", "wrong"]);
     let reader = open(&dir.join("x[1].zip"));
     assert_eq!(names(&reader, ""), ["..", "right"]);
-    assert_eq!(reader.read("right"), Ok(Vec::new()));
+    assert_eq!(read(&reader, "right"), Ok(Vec::new()));
     assert_eq!(extract(&reader, "right", dir.join("out"), false), None);
 }
 
@@ -329,7 +394,7 @@ fn member_called_like_an_option_runs_nothing() {
         let input = dir.join("in");
         tool(&input, "tar", &["-cf", "../x.tar", "--", &name]);
         let reader = open(&dir.join("x.tar"));
-        assert_eq!(reader.read(&name).as_deref(), Ok(&b"data"[..]));
+        assert_eq!(read(&reader, &name).as_deref(), Ok(&b"data"[..]));
         let dest = dir.join(option);
         assert_eq!(extract(&reader, &name, &dest, false), None);
         assert_eq!(fs::read_to_string(dest).unwrap(), "data");
@@ -344,7 +409,7 @@ fn password_is_not_waited_for() {
     tool(&dir.join("in"), "zip", &["-q", "-P", "pw", "../x.zip", "a"]);
     let reader = open(&dir.join("x.zip"));
     let problem = "a is password-protected";
-    assert_eq!(reader.read("a"), Err(problem.to_string()));
+    assert_eq!(read(&reader, "a"), Err(problem.to_string()));
     let dest = dir.join("out");
     assert_eq!(
         extract(&reader, "a", &dest, false).as_deref(),
@@ -378,7 +443,7 @@ fn zip_with_something_in_front_is_read() {
     let mut bytes = b"#!/bin/sh\n".to_vec();
     bytes.extend(fs::read(dir.join("x.zip")).unwrap());
     let reader = open(&dir.file("x.zip", bytes));
-    assert_eq!(reader.read("a").as_deref(), Ok(&b"data"[..]));
+    assert_eq!(read(&reader, "a").as_deref(), Ok(&b"data"[..]));
     assert_eq!(extract(&reader, "a", dir.join("out"), false), None);
 }
 
@@ -399,7 +464,7 @@ fn directory_brings_the_targets_of_its_hard_links() {
 fn pipe_called_like_an_archive_is_not_opened() {
     let dir = TempDir::new();
     tool(&dir.path(), "mkfifo", &["x.tar"]);
-    let failure = ArchiveReader::open(dir.join("x.tar")).err().unwrap();
+    let failure = failure(&dir.join("x.tar"));
     assert!(matches!(failure, OpenFailure::Unreadable));
 }
 
@@ -447,7 +512,7 @@ fn compressed_file_is_an_archive_with_one_member() {
         let reader = open(&dir.join(name));
         assert_eq!(names(&reader, ""), ["..", "a b.txt"], "{name}");
         assert_eq!(items(&reader, "")[1].size, None);
-        assert_eq!(reader.read("a b.txt").as_deref(), Ok(&b"data"[..]));
+        assert_eq!(read(&reader, "a b.txt").as_deref(), Ok(&b"data"[..]));
         let dest = dir.join(program);
         assert_eq!(extract(&reader, "a b.txt", &dest, false), None);
         assert_eq!(fs::read_to_string(dest).unwrap(), "data");
@@ -459,12 +524,12 @@ fn compressed_file_may_be_empty_but_not_damaged() {
     let dir = TempDir::new();
     compress(&dir, "empty.gz", "gzip", "");
     assert_eq!(
-        open(&dir.join("empty.gz")).read("empty").as_deref(),
+        read(&open(&dir.join("empty.gz")), "empty").as_deref(),
         Ok(&b""[..])
     );
 
     dir.file("bad.gz", "garbage");
-    let failure = ArchiveReader::open(dir.join("bad.gz")).err().unwrap();
+    let failure = failure(&dir.join("bad.gz"));
     assert!(matches!(failure, OpenFailure::Unreadable));
 
     // Cut short: it opens, as only the start is looked at.
@@ -472,7 +537,7 @@ fn compressed_file_may_be_empty_but_not_damaged() {
     compress(&dir, "cut.gz", "gzip", &content);
     let bytes = fs::read(dir.join("cut.gz")).unwrap();
     let reader = open(&dir.file("cut.gz", &bytes[..bytes.len() / 2]));
-    assert_eq!(reader.read("cut"), Err("could not read cut".to_string()));
+    assert_eq!(read(&reader, "cut"), Err("could not read cut".to_string()));
     let dest = dir.join("out");
     assert_eq!(
         extract(&reader, "cut", &dest, false).as_deref(),
@@ -490,14 +555,15 @@ fn zip_made_by_russian_windows_is_read() {
         b"\xaf\xe0\xa8\xa2\xa5\xe2 \xac\xa8\xe0.txt",
     ];
     let path = dir.file("old.zip", zip_names::test_zip(&names_in_zip, 0, b"data"));
-    assert!(zip_names::are_cp866(Path::new(&path)));
+    let directory = zip_directory::ZipDirectory::read(Path::new(&path)).unwrap();
+    assert!(zip_names::are_cp866(&directory));
     let has_tool = Backend::Tar("bsdtar", None).available();
     if !has_tool {
         return; // and unzip knows other encodings only on some systems
     }
     let reader = open(&path);
     assert_eq!(names(&reader, ""), ["..", "Папка", "привет мир.txt"]);
-    assert_eq!(reader.read("привет мир.txt").as_deref(), Ok(&b"data"[..]));
+    assert_eq!(read(&reader, "привет мир.txt").as_deref(), Ok(&b"data"[..]));
     assert_eq!(extract(&reader, "Папка", dir.join("out"), true), None);
     let inside = FileItem::list(dir.join("out"));
     assert_eq!(inside.len(), 2);
@@ -529,4 +595,193 @@ fn write_protected_directories_are_extracted() {
     }
     dir.chmod("in/ro", 0o755);
     dir.chmod("in/ro/deep", 0o755);
+}
+
+#[test]
+fn modes_are_parsed() {
+    for (mode, perm) in [
+        ("-rwxr-x--x", Some(0o751)),
+        ("-rwsr-Sr-t", Some(0o7745)),
+        ("drwxrwxrwT+", Some(0o1776)),
+        ("-rw-", None),
+    ] {
+        assert_eq!(parse_mode(mode.as_bytes()), perm, "{mode}");
+    }
+}
+
+#[test]
+fn zip_lines_are_split_at_the_name() {
+    let name = |line: &str| {
+        let (_, name) = split_zip_line(line.as_bytes(), 30)?;
+        Some(String::from_utf8(name.to_vec()).unwrap())
+    };
+    for (line, expected) in [
+        ("        5  2026-08-12 16:31   a.txt", Some("a.txt")),
+        ("        5  2026-08-12 16:31     a b ", Some("  a b ")),
+        ("1234567890  2026-08-12 16:31   a.txt", Some("a.txt")),
+        ("1234567890  2026-08-12 16:31    a.txt", Some(" a.txt")),
+        ("        5  2026-08-12 16:31   ", None),
+        ("short", None),
+    ] {
+        assert_eq!(name(line).as_deref(), expected, "{line:?}");
+    }
+}
+
+/// An archive of every kind there is a tool for, with all that is in `in`.
+fn archives(dir: &TempDir) -> Vec<String> {
+    let input = dir.join("in");
+    tool(&input, "sh", &["-c", "zip -qry ../x.zip ./*"]);
+    tool(&input, "sh", &["-c", "tar -cf ../x.tar -- *"]);
+    let mut archives = vec![dir.join("x.zip"), dir.join("x.tar")];
+    if executable::find("bsdtar").is_some() {
+        tool(
+            &input,
+            "sh",
+            &["-c", "bsdtar -cf ../x.cpio --format cpio -- *"],
+        );
+        archives.push(dir.join("x.cpio"));
+    }
+    archives
+}
+
+#[test]
+fn spaces_around_a_name_are_kept() {
+    let dir = TempDir::new();
+    let inside = [" lead.txt", "  two  ", "trail "];
+    for name in inside {
+        dir.file(&format!("in/{name}"), name);
+    }
+    for path in archives(&dir) {
+        let reader = open(&path);
+        let out = TempDir::new();
+        for name in inside {
+            assert!(
+                names(&reader, "").iter().any(|n| n == name),
+                "{path}: {name:?}"
+            );
+            assert_eq!(
+                read(&reader, name).as_deref(),
+                Ok(name.as_bytes()),
+                "{path}"
+            );
+        }
+        assert_eq!(extract_together(&reader, &inside, &out.path()), None);
+        assert_eq!(fs::read_to_string(out.join("  two  ")).unwrap(), "  two  ");
+    }
+}
+
+#[test]
+fn permissions_and_dates_are_shown() {
+    let dir = TempDir::new();
+    dir.file("in/new", "");
+    dir.file("in/old", "");
+    dir.dir("in/sub");
+    dir.symlink("new", "in/soft");
+    dir.chmod("in/new", 0o750);
+    dir.chmod("in/old", 0o600);
+    dir.chmod("in/sub", 0o700);
+    tool(
+        &dir.join("in"),
+        "touch",
+        &["-t", "201908121631", "old", "sub"],
+    );
+    let old = date_format::from_local((2019, 8, 12), (16, 31, 0));
+    for path in archives(&dir) {
+        let items = items(&open(&path), "");
+        let of = |name: &str| items.iter().find(|item| item.name == name).unwrap();
+        assert_eq!(of("new").permissions(), "-rwxr-x---", "{path}");
+        assert_eq!(of("old").permissions(), "-rw-------", "{path}");
+        assert_eq!(of("sub").permissions(), "drwx------", "{path}");
+        assert!(of("soft").permissions().starts_with("lrwx"), "{path}");
+
+        for name in ["old", "sub"] {
+            let item = of(name);
+            let (expected, shown) = (date_format::day(old), date_format::day(item.modified));
+            assert_eq!(shown, expected, "{path}: {name}");
+            assert!(
+                item.modified_day_only || item.modified == old,
+                "{path}: {name}"
+            );
+        }
+        let age = SystemTime::now().duration_since(of("new").modified.unwrap());
+        assert!(!of("new").modified_day_only);
+        assert!(age.unwrap().as_secs() < 1000, "{path}");
+        assert_eq!(of("..").modified, None);
+    }
+}
+
+#[test]
+fn zip64_is_described_too() {
+    let dir = TempDir::new();
+    dir.file("in/a", "");
+    dir.chmod("in/a", 0o750);
+    tool(&dir.join("in"), "zip", &["-q", "-fz", "../x.zip", "a"]);
+    assert_eq!(items(&open(&dir.join("x.zip")), "")[1].perm, 0o750);
+}
+
+#[test]
+fn entries_are_extracted_in_one_run() {
+    let dir = TempDir::new();
+    dir.file("in/a", "data");
+    dir.file("in/dir/b", "B");
+    dir.dir("in/empty");
+    dir.symlink("nowhere", "in/soft");
+    for path in archives(&dir) {
+        let reader = open(&path);
+        let all = ["empty", "dir", "a", "soft"];
+        let out = TempDir::new();
+        assert_eq!(extract_together(&reader, &all, &out.path()), None, "{path}");
+        assert_eq!(fs::read_to_string(out.join("a")).unwrap(), "data");
+        assert_eq!(fs::read_to_string(out.join("dir/b")).unwrap(), "B");
+        assert!(fs_util::is_directory(out.join("empty")));
+        assert!(fs::symlink_metadata(out.join("soft")).unwrap().is_symlink());
+        assert_eq!(fs_util::children(Path::new(&out.path())).unwrap().len(), 4);
+
+        let out = TempDir::new();
+        let problem = extract_together(&reader, &["a", "none"], &out.path());
+        assert_eq!(problem.as_deref(), Some("could not extract none"), "{path}");
+        assert!(
+            fs_util::children(Path::new(&out.path()))
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn hard_links_are_extracted_together_with_their_target() {
+    let dir = TempDir::new();
+    dir.file("in/dir/a", "data");
+    for link in ["one", "two", "links/three"] {
+        let link = format!("in/{link}");
+        fs::create_dir_all(Path::new(&dir.join(&link)).parent().unwrap()).unwrap();
+        fs::hard_link(dir.join("in/dir/a"), dir.join(&link)).unwrap();
+    }
+    let input = dir.join("in");
+    tool(
+        &input,
+        "tar",
+        &["-cf", "../x.tar", "dir", "one", "two", "links"],
+    );
+    let reader = open(&dir.join("x.tar"));
+    for together in [
+        &["one", "two"][..],
+        &["dir", "one"],
+        &["one", "dir", "two", "links"],
+        &["links", "two"],
+    ] {
+        let out = TempDir::new();
+        let result = extract_together(&reader, together, &out.path());
+        assert_eq!(result, None, "{together:?}");
+        for name in together {
+            let file = match *name {
+                "dir" => "dir/a",
+                "links" => "links/three",
+                name => name,
+            };
+            assert_eq!(fs::read_to_string(out.join(file)).unwrap(), "data");
+        }
+        let left = fs_util::children(Path::new(&out.path())).unwrap();
+        assert_eq!(left.len(), together.len(), "{left:?}");
+    }
 }

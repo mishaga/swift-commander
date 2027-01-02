@@ -5,8 +5,11 @@ mod temp_dir;
 
 pub use temp_dir::TempDir;
 
+use std::path::Path;
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use crate::archive_reader::{ArchiveReader, OpenFailure, Opened, Opening};
 
 /// True when the tests run as root, for whom permission bits deny nothing.
 pub fn is_root() -> bool {
@@ -36,6 +39,16 @@ pub fn visible(text: &str) -> String {
         chars.by_ref().find(|c| c.is_ascii_alphabetic());
     }
     out
+}
+
+/// Open the archive at `path`, all at once. `None` if it is not called like one.
+pub fn open_archive(path: impl AsRef<Path>) -> Option<Result<ArchiveReader, OpenFailure>> {
+    let mut opening = Opening::new(path.as_ref())?;
+    loop {
+        if let Opened::Done(result) = opening.advance() {
+            return Some(*result);
+        }
+    }
 }
 
 /// Run a system tool in `directory`, failing the test if it fails.

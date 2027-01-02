@@ -46,6 +46,12 @@ impl World {
         std::fs::symlink_metadata(self.dir.join(name)).is_ok()
     }
 
+    /// Whether there is nothing in the directory `name`.
+    pub fn is_empty(&self, name: &str) -> bool {
+        let mut entries = std::fs::read_dir(self.dir.join(name)).unwrap();
+        entries.next().is_none()
+    }
+
     pub fn read(&self, name: &str) -> String {
         std::fs::read_to_string(self.dir.join(name)).unwrap()
     }
@@ -67,6 +73,8 @@ impl World {
             .current_dir(self.dir.join("left"))
             .env("HOME", self.dir.join("home"))
             .env("XDG_CONFIG_HOME", self.dir.join("config"))
+            .env_remove("VISUAL")
+            .env_remove("EDITOR")
             .env("TMPDIR", self.dir.join("tmp"))
             .env("PATH", format!("{}:/usr/bin:/bin", self.dir.join("bin")));
         command

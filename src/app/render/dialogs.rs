@@ -18,7 +18,6 @@ use crate::dialogs::list_picker::ListPicker;
 use crate::dialogs::make_file_dialog::{MakeFileDialog, MakeFileFocus};
 use crate::dialogs::mkdir_dialog::{MkdirDialog, MkdirFocus};
 use crate::dialogs::settings_dialog::{SettingsDialog, SettingsFocus};
-use crate::dialogs::viewer_search_dialog::{SearchFocus, ViewerSearchDialog};
 use crate::utils::{byte_size, date_format, fs_util, style, text};
 
 pub(super) fn render_copy_dialog(d: &CopyDialog, rows: usize, cols: usize) -> String {
@@ -571,39 +570,14 @@ pub(super) fn render_progress(p: &Progress, rows: usize, cols: usize) -> String 
         },
         text::fit(&format!(" {}", p.detail), inner_w),
         text::spaces(inner_w),
-        button_row(&["Cancel"], 0, inner_w),
+        if p.can_cancel {
+            button_row(&["Cancel"], 0, inner_w)
+        } else {
+            text::spaces(inner_w)
+        },
     ];
 
     box_overlay(p.title, &body, width, rows, cols)
-}
-
-/// The file-viewer search modal (F7): an editable line plus `[ Prev ]`,
-/// `[ Next ]` and `[ Close ]`. Enter runs Next, Esc closes.
-pub(super) fn render_viewer_search_dialog(
-    d: &ViewerSearchDialog,
-    rows: usize,
-    cols: usize,
-) -> String {
-    let width = dialog_width(cols, 6, 44, 64);
-    let inner_w = width - 2;
-    const LABEL: &str = " Find: ";
-
-    let mut body: Vec<String> = Vec::new();
-    let field_w = inner_w.saturating_sub(text::width(LABEL) + 1).max(1);
-    body.push(format!(
-        "{LABEL}{} ",
-        d.field.render(field_w, d.focus == SearchFocus::Field)
-    ));
-    body.push(text::spaces(inner_w));
-    let focused = match d.focus {
-        SearchFocus::Prev => 0,
-        SearchFocus::Next => 1,
-        SearchFocus::Close => 2,
-        SearchFocus::Field => -1,
-    };
-    body.push(button_row(&["Prev", "Next", "Close"], focused, inner_w));
-
-    box_overlay("Search", &body, width, rows, cols)
 }
 
 #[cfg(test)]

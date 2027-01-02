@@ -110,6 +110,11 @@ pub(super) fn render_panel(
         let index = panel.scroll_offset + row;
         match panel.items.get(index) {
             Some(item) => {
+                let modified = if item.modified_day_only {
+                    date_format::day(item.modified)
+                } else {
+                    date_format::compact(item.modified)
+                };
                 let content = compose_row(
                     item.indicator(),
                     &item.permissions(),
@@ -117,7 +122,7 @@ pub(super) fn render_panel(
                     &item.group,
                     &size_text(item.size),
                     &date_format::compact(item.created),
-                    &date_format::compact(item.modified),
+                    &modified,
                     &item.display_name(),
                     &widths,
                     columns,
@@ -192,21 +197,24 @@ pub(super) fn input_border(
         // Too narrow for a field — fall back to a plain (bold) border.
         return style_border(&format!("└{}┘", "─".repeat(inner_width)), true);
     }
-    // The strip is fitted/styled by TextField (underlined cells read as the
-    // "______" input line); the label is sized first, then coloured.
-    let label_styled = format!(
-        "{}{label}{}",
-        if alert { style::RED } else { style::BOLD },
-        style::RESET
-    );
-    let strip = field.render(inner_width - label_w, true);
+    let input = input_strip(label, field, inner_width, alert);
     format!(
-        "{}└{}{label_styled}{strip}{}┘{}",
+        "{}└{}{input}{}┘{}",
         style::BOLD,
         style::RESET,
         style::BOLD,
         style::RESET
     )
+}
+
+/// `label` and the editable line after it, exactly `width` columns together, which must
+/// be more than the label takes. `alert` turns the label red.
+pub(super) fn input_strip(label: &str, field: &TextField, width: usize, alert: bool) -> String {
+    // The strip is fitted/styled by TextField (underlined cells read as the
+    // "______" input line); the label is sized first, then coloured.
+    let colour = if alert { style::RED } else { style::BOLD };
+    let strip = field.render(width - text::width(label), true);
+    format!("{colour}{label}{}{strip}", style::RESET)
 }
 
 /// Foreground colour for an entry, or "" for the terminal's default: blue for a

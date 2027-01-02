@@ -41,17 +41,17 @@ use crate::dialogs::link_dialog::{LinkDialog, LinkFocus, LinkKind, LinkOutcome};
 use crate::dialogs::list_picker::{ListPicker, PickerOutcome};
 use crate::dialogs::make_file_dialog::{MakeFileDialog, MakeFileFocus, MakeFileOutcome};
 use crate::dialogs::mkdir_dialog::{MkdirDialog, MkdirFocus, MkdirOutcome};
+use crate::dialogs::open_job::OpenJob;
 use crate::dialogs::settings_dialog::{SettingsDialog, SettingsOutcome};
 use crate::dialogs::text_field::TextField;
-use crate::dialogs::viewer_search_dialog::{
-    Direction, SearchFocus, SearchOutcome, ViewerSearchDialog,
-};
+use crate::dialogs::view_job::ViewJob;
 use crate::file_item::FileItem;
-use crate::file_viewer::FileViewer;
-use crate::panel::Panel;
+use crate::file_viewer::{FileByteSource, FileViewer, Target};
+use crate::panel::{Entered, Panel, Viewable};
 use crate::settings::{ColumnSettings, Settings};
 use crate::sorting::Sorting;
-use crate::terminal::{Key, Terminal};
+use crate::stop_signals;
+use crate::terminal::{self, Key, Terminal};
 use crate::utils::executable::{self, Output};
 use crate::utils::{fs_util, paths, system_accounts, text};
 
@@ -70,30 +70,45 @@ const TASK_SLICE: Duration = Duration::from_millis(50);
 /// unless a key is pressed.
 const TASK_WAIT_MS: i32 = 10;
 
-/// An operation in progress. It takes entries of the active panel and, except for
-/// a deletion, puts them into the other one; neither can change meanwhile, as all
-/// keys go to the task.
+/// An operation in progress. It takes entries of the active panel and, if it writes any,
+/// puts them into the other one; neither can change meanwhile, as all keys go to the
+/// task.
 enum Task {
     Copy(Box<CopyJob>),
     Delete(DeleteJob),
     Extract(Box<ExtractJob>),
+    /// Opens an archive for the active panel.
+    Open(Box<OpenJob>),
+    /// Unpacks a file for the viewer.
+    View(Box<ViewJob>),
+    /// The viewer looks for a place in its file. It does that itself, as it is on the
+    /// screen meanwhile. Any key ends it, but this one: held down, it would only
+    /// have the same begun again and again.
+    Seek(Option<Key>),
 }
 
 impl Task {
-    fn job(&self) -> &dyn Job {
-        match self {
+    /// `None` only if the viewer a `Seek` needs is not open.
+    fn job<'a>(&'a self, viewer: Option<&'a FileViewer>) -> Option<&'a dyn Job> {
+        Some(match self {
             Task::Copy(job) => job.as_ref(),
             Task::Delete(job) => job,
             Task::Extract(job) => job.as_ref(),
-        }
+            Task::Open(job) => job.as_ref(),
+            Task::View(job) => job.as_ref(),
+            Task::Seek(_) => viewer?,
+        })
     }
 
-    fn job_mut(&mut self) -> &mut dyn Job {
-        match self {
+    fn job_mut<'a>(&'a mut self, viewer: Option<&'a mut FileViewer>) -> Option<&'a mut dyn Job> {
+        Some(match self {
             Task::Copy(job) => job.as_mut(),
             Task::Delete(job) => job,
             Task::Extract(job) => job.as_mut(),
-        }
+            Task::Open(job) => job.as_mut(),
+            Task::View(job) => job.as_mut(),
+            Task::Seek(_) => viewer?,
+        })
     }
 }
 
@@ -136,10 +151,10 @@ pub struct App {
     viewer_cols: usize,
     /// `Some` while the F1 help dialog is open over the file viewer.
     viewer_help_dialog: Option<HelpDialog>,
-    /// `Some` while the F7 search dialog is open over the file viewer.
-    viewer_search_dialog: Option<ViewerSearchDialog>,
-    /// Last text searched for in the viewer, pre-filled when the dialog reopens.
-    last_viewer_search: String,
+    /// `Some` while the search bar is open above the status bar of the file viewer.
+    viewer_search_field: Option<TextField>,
+    /// Whether what is typed there has been found (tints the bar's label red if not).
+    viewer_search_matched: bool,
 
     /// `Some` while the F1 help dialog is open.
     main_help_dialog: Option<HelpDialog>,
@@ -164,6 +179,8 @@ pub struct App {
     /// `Some` while a long operation is in progress, driven cooperatively by the
     /// run loop.
     task: Option<Task>,
+    /// A key that ended a `Task::Seek` and is still to be handled.
+    next_key: Option<Key>,
     /// `Some` while the "run command" input dialog is open (opened by typing any
     /// printable character in the browser, or empty with Ctrl+C).
     command_dialog: Option<CommandDialog>,
@@ -210,8 +227,8 @@ impl App {
             viewer_rows: 1,
             viewer_cols: 1,
             viewer_help_dialog: None,
-            viewer_search_dialog: None,
-            last_viewer_search: String::new(),
+            viewer_search_field: None,
+            viewer_search_matched: true,
             main_help_dialog: None,
             mkdir_dialog: None,
             delete_dialog: None,
@@ -223,6 +240,7 @@ impl App {
             sort_picker: None,
             copy_dialog: None,
             task: None,
+            next_key: None,
             command_dialog: None,
             search_field: None,
             search_matched: true,
@@ -272,7 +290,8 @@ impl App {
 
     // MARK: - Run loop
 
-    pub fn run(&mut self) {
+    /// Returns the signal that ended the app, if it was not the user.
+    pub fn run(&mut self) -> Option<libc::c_int> {
         self.term.enable_raw_mode();
         self.term.enter_alt_screen();
         self.term.hide_cursor();
@@ -281,16 +300,27 @@ impl App {
         self.term.observe_resize();
 
         self.render();
-        while self.running {
-            // A resize that landed between reads: just redraw at the new size.
-            if self.term.consume_resize() {
+        loop {
+            // Before the rest: losing the terminal also ends the input.
+            if let Some(signal) = stop_signals::take() {
+                self.abandon_task();
+                terminal::emergency_restore();
+                return Some(signal);
+            }
+            if !self.running {
+                break;
+            }
+            // A resize that landed between reads: just redraw at the new size. A key that
+            // has been read already goes first.
+            if self.next_key.is_none() && self.term.consume_resize() {
                 self.render();
                 continue;
             }
             if self.task.is_some() {
                 self.work();
             } else {
-                let key = self.term.read_key();
+                let key = self.next_key.take();
+                let key = key.unwrap_or_else(|| self.term.read_key());
                 if key != Key::Resize {
                     self.handle(key); // Resize only triggers the redraw below
                 }
@@ -306,6 +336,7 @@ impl App {
         self.term.show_cursor();
         self.term.leave_alt_screen();
         self.term.disable_raw_mode();
+        None
     }
 
     // MARK: - Long operations
@@ -323,7 +354,13 @@ impl App {
         let Some(task) = self.task.as_mut() else {
             return;
         };
-        let job = task.job_mut();
+        if let Task::Seek(repeated) = task {
+            let repeated = *repeated;
+            return self.work_on_seek(repeated);
+        }
+        let Some(job) = task.job_mut(None) else {
+            return;
+        };
         let started = Instant::now();
         while !job.is_finished() && started.elapsed() < TASK_SLICE {
             let pace = job.advance();
@@ -345,37 +382,88 @@ impl App {
         }
     }
 
+    /// The same for what the viewer looks for. Unlike other tasks that changes nothing, so
+    /// any key may end it and then do what it always does: the next letter of a query
+    /// must not wait until the previous ones are found.
+    fn work_on_seek(&mut self, repeated: Option<Key>) {
+        let Some(viewer) = self.viewer.as_mut() else {
+            self.task = None;
+            return;
+        };
+        let started = Instant::now();
+        while !viewer.is_finished() && started.elapsed() < TASK_SLICE {
+            viewer.advance();
+        }
+        // Not before: keys typed ahead must not end what takes no time.
+        while !viewer.is_finished()
+            && let Some(key) = self.term.read_key_if_ready(0)
+        {
+            match key {
+                Key::Resize => break,
+                Key::Unknown => {}
+                _ if Some(key) == repeated => {}
+                // The keys that work even then.
+                _ if self.too_small && !matches!(key, Key::Eof | Key::Function(10)) => {}
+                Key::Escape | Key::Enter => viewer.cancel(),
+                _ => {
+                    viewer.cancel();
+                    self.next_key = Some(key);
+                }
+            }
+        }
+        if viewer.is_finished() {
+            self.finish_task();
+        }
+    }
+
+    /// Stop the task for good, and let it clean up.
+    fn abandon_task(&mut self) {
+        if let Some(mut task) = self.task.take()
+            && let Some(job) = task.job_mut(self.viewer.as_mut())
+        {
+            job.cancel();
+            while !job.is_finished() {
+                job.advance();
+            }
+        }
+    }
+
     /// Report how the task ended, and show what it did in both panels: one that
     /// stopped halfway has done something too.
     fn finish_task(&mut self) {
-        let Some(task) = self.task.take() else {
-            return;
+        let task = match self.task.take() {
+            Some(Task::View(job)) => return self.finish_unpacking(*job),
+            Some(Task::Open(job)) => return self.finish_opening(*job),
+            Some(Task::Seek(_)) => return self.finish_seek(),
+            Some(task) => task,
+            None => return,
         };
-        let (verb, done) = match &task {
-            Task::Copy(job) if job.is_move => ("Move", "Moved"),
-            Task::Copy(_) => ("Copy", "Copied"),
-            Task::Delete(_) => ("Delete", "Deleted"),
-            Task::Extract(_) => ("Extract", "Extracted"),
-        };
-        let (error, was_cancelled, count, name) = match &task {
+        let (verb, done, error, was_cancelled, count, name) = match &task {
             Task::Copy(job) => (
+                if job.is_move { "Move" } else { "Copy" },
+                if job.is_move { "Moved" } else { "Copied" },
                 &job.error,
                 job.was_cancelled,
                 job.root_count(),
                 job.dest_name(),
             ),
             Task::Delete(job) => (
+                "Delete",
+                "Deleted",
                 &job.error,
                 job.was_cancelled,
                 job.root_count,
                 job.name.clone(),
             ),
             Task::Extract(job) => (
+                "Extract",
+                "Extracted",
                 &job.error,
                 job.was_cancelled,
                 job.root_count,
                 job.dest_name.clone(),
             ),
+            Task::View(_) | Task::Open(_) | Task::Seek(_) => return, // dealt with above
         };
         self.notice = Some(if let Some(error) = error {
             (format!("{verb} failed: {error}"), NoticeKind::Error)
@@ -947,8 +1035,9 @@ impl App {
 
     // MARK: - Edit in external editor
 
-    /// F4: edit the selected entry in the default editor, or ask which one to
-    /// use when none is set or the chosen one is not available. Files inside an
+    /// F4: edit the selected entry in the default editor, else in the one of
+    /// `$VISUAL` or `$EDITOR`, or ask which one to use when none is set or the
+    /// chosen one is not available. Files inside an
     /// archive have no path on disk to edit, and directories can't be opened in
     /// a text editor — both are refused with a notice.
     fn start_edit(&mut self) {
@@ -988,6 +1077,15 @@ impl App {
                 format!("{}: {problem}", command.escape_debug()),
                 NoticeKind::Error,
             ));
+        } else if let Some((variable, command)) = editor_dialog::from_environment() {
+            let Some(problem) = self.open_environment_editor(&command) else {
+                return;
+            };
+            let shown = command.to_string_lossy();
+            self.notice = Some((
+                format!("${variable}: {}: {problem}", shown.escape_debug()),
+                NoticeKind::Error,
+            ));
         }
         self.editor_dialog = Some(EditorDialog::new(item.display_name()));
     }
@@ -1010,13 +1108,9 @@ impl App {
         }
     }
 
-    /// Launch the chosen editor on the selected file, suspending the TUI while
-    /// it runs. A missing editor is reported without disturbing the screen; on
-    /// return both panels refresh in case the file's size / mtime changed.
+    /// Launch the chosen editor on the selected file. A missing editor is reported
+    /// without disturbing the screen.
     fn open_editor(&mut self, index: usize) {
-        let Some(path) = self.active().selected_path() else {
-            return;
-        };
         let editor = &editor_dialog::EDITORS[index];
         let Some(program) = executable::find(editor.command) else {
             self.notice = Some((
@@ -1025,28 +1119,51 @@ impl App {
             ));
             return;
         };
-        let name = paths::last_component(&path);
-        let mut arguments: Vec<&OsStr> = editor.args.iter().map(OsStr::new).collect();
-        arguments.push(path.as_os_str());
-        if !self.run_external(&program, &arguments) {
+        let arguments: Vec<&OsStr> = editor.args.iter().map(OsStr::new).collect();
+        if self.edit_selected(&program, &arguments).is_none() {
             self.notice = Some((
                 format!("Could not launch {}", editor.command),
                 NoticeKind::Error,
             ));
         }
-        self.active_mut().reload_selecting(&name);
-        self.other_mut().reload();
     }
 
-    /// Run an external program attached to the real terminal, returning once it
-    /// exits. The TUI is suspended for the duration (and restored afterwards) so
-    /// the program drives the screen and keyboard directly. Returns false if the
-    /// program could not be launched.
-    fn run_external(&mut self, program: &Path, arguments: &[&OsStr]) -> bool {
+    /// Launch the editor of `$VISUAL` or `$EDITOR` on the selected file; returns
+    /// what went wrong, if anything. The shell takes the command apart, as git does
+    /// it: there may be arguments, quotes and `~` in it. The file is an argument of
+    /// the shell, so nothing in its name is expanded.
+    fn open_environment_editor(&mut self, command: &OsStr) -> Option<&'static str> {
+        let mut script = command.to_os_string();
+        script.push(" \"$@\"");
+        let arguments = [OsStr::new("-c"), &script, OsStr::new("sh")];
+        // Only the shell knows which program it is, so it has to be the one to tell
+        // that there is none.
+        match self.edit_selected(Path::new("/bin/sh"), &arguments) {
+            Some(127) => Some("editor not found"),
+            Some(126) | None => Some("could not launch"),
+            Some(_) => None,
+        }
+    }
+
+    /// Run `program` with `arguments` and the selected file, attached to the real
+    /// terminal and in the panel's directory, so that relative names and commands
+    /// typed in the editor mean what the panel shows. The TUI is suspended while it
+    /// runs; on return both panels refresh in case the file's size / mtime changed.
+    /// Returns the exit status, or `None` if the program could not be launched.
+    fn edit_selected(&mut self, program: &Path, arguments: &[&OsStr]) -> Option<i32> {
+        let path = self.active().selected_path()?;
+        let directory = self.active().path.clone();
+        // A relative directory in PATH is relative to ours, not to the panel's.
+        let program = std::path::absolute(program).unwrap_or_else(|_| program.to_path_buf());
+        let mut arguments = arguments.to_vec();
+        arguments.push(path.as_os_str());
         self.term.suspend();
-        let launched = executable::run(program, arguments, None);
+        let status = executable::run(program, &arguments, Some(&directory));
         self.term.resume();
-        launched
+        self.active_mut()
+            .reload_selecting(paths::last_component(&path));
+        self.other_mut().reload();
+        status
     }
 
     // MARK: - Settings
@@ -1240,7 +1357,7 @@ impl App {
         self.term.suspend();
         self.term.write(&format!("\x1b[1msc$\x1b[0m {command}\n\n"));
         let directory = self.active().path.clone();
-        let launched = executable::run("/bin/sh", &["-c", command], Some(&directory));
+        let launched = executable::run("/bin/sh", &["-c", command], Some(&directory)).is_some();
         let footer = if launched {
             "\n\x1b[7m Press Enter to return to sc \x1b[0m"
         } else {
@@ -1295,7 +1412,7 @@ impl App {
             self.handle_main_help_dialog(key);
         } else if self.viewer_help_dialog.is_some() {
             self.handle_viewer_help_dialog(key);
-        } else if self.viewer_search_dialog.is_some() {
+        } else if self.viewer_search_field.is_some() {
             self.handle_viewer_search(key);
         } else if self.viewer.is_some() {
             self.handle_viewer(key);
@@ -1323,11 +1440,19 @@ impl App {
             self.notice = None;
             self.start_command_dialog("");
         }
-        for ch in text.chars() {
+        let keys = text.chars().map(|ch| {
             // The shell takes several lines as they are, and Enter runs them
             // all. Names and search queries are a single line.
             let keep = target == PasteTarget::Command || !ch.is_control();
-            self.handle(Key::Char(if keep { ch } else { ' ' }));
+            Key::Char(if keep { ch } else { ' ' })
+        });
+        if self.viewer_search_field.is_some() {
+            self.notice = None;
+            self.edit_viewer_query(keys); // not one search for each letter
+            return;
+        }
+        for key in keys {
+            self.handle(key);
         }
     }
 
@@ -1353,8 +1478,8 @@ impl App {
             || self.viewer_help_dialog.is_some()
         {
             false
-        } else if let Some(d) = &self.viewer_search_dialog {
-            d.focus == SearchFocus::Field
+        } else if self.viewer_search_field.is_some() {
+            true
         } else if self.viewer.is_some() {
             false
         } else if self.command_dialog.is_none() && self.search_field.is_some() {
@@ -1393,11 +1518,7 @@ impl App {
             Key::PageDown => self.active_mut().page_down(rows),
             Key::Home => self.active_mut().move_to_top(),
             Key::End => self.active_mut().move_to_bottom(),
-            Key::Enter => {
-                if let Some(message) = self.active_mut().enter() {
-                    self.notice = Some((message, NoticeKind::Warning));
-                }
-            }
+            Key::Enter => self.enter(),
             Key::Backspace => self.active_mut().go_up(),
             // Space (and Insert, where the keyboard has one) marks entries for
             // a multi-file F5 / F6 / F8. Space therefore can't start a command
@@ -1406,10 +1527,12 @@ impl App {
             // Shift+↑ marks while moving up so a range can be swept upwards.
             Key::Insert | Key::Char(' ') | Key::ShiftDown => self.active_mut().toggle_mark(),
             Key::ShiftUp => self.active_mut().toggle_mark_up(),
-            // `*` inverts the marks (select all when nothing is marked), so it
-            // is the other printable character that never reaches the command
-            // prompt. It must stay above the Key::Char catch-all.
+            // `*` inverts the marks (select all when nothing is marked) and `/`
+            // searches, as in `less` and vim, so they do not start a command
+            // either: one with an absolute path is typed after Ctrl+C. Both must
+            // stay above the Key::Char catch-all.
             Key::Char('*') => self.active_mut().invert_marks(),
+            Key::Char('/') | Key::Ctrl('s') => self.start_search(),
             Key::Function(1) => self.main_help_dialog = Some(HelpDialog::main()),
             Key::Function(2) => self.start_info_dialog(),
             Key::Function(3) => self.open_viewer(),
@@ -1419,7 +1542,6 @@ impl App {
             // screen) keep that key for themselves, so it never reaches us.
             Key::Ctrl('l') => self.start_link_dialog(),
             Key::Ctrl('r') => self.refresh_panels(),
-            Key::Ctrl('s') => self.start_search(),
             Key::Ctrl('c') => self.start_command_dialog(""),
             Key::Ctrl('h') => self.human_sizes = !self.human_sizes,
             Key::Ctrl('o') => self.start_sort_picker(),
@@ -1437,16 +1559,41 @@ impl App {
         }
     }
 
+    /// Enter the selected entry. On a file that is not an archive that does nothing.
+    fn enter(&mut self) {
+        match self.active_mut().enter() {
+            Entered::Done => {}
+            Entered::File(path) => {
+                if let Some(job) = OpenJob::new(&path) {
+                    self.start(Task::Open(Box::new(job)));
+                }
+            }
+            Entered::Failed(problem) => self.notice = Some((problem, NoticeKind::Warning)),
+        }
+    }
+
+    /// Show the archive `enter` had to open.
+    fn finish_opening(&mut self, job: OpenJob) {
+        if job.was_cancelled {
+            self.notice = Some(("Opening cancelled".to_string(), NoticeKind::Warning));
+        } else if let Some(problem) = job.error {
+            self.notice = Some((problem, NoticeKind::Warning));
+        } else if let Some(reader) = job.reader {
+            self.active_mut().enter_opened(reader);
+        }
+    }
+
     fn handle_viewer(&mut self, key: Key) {
         if self.viewer.is_none() {
             return;
         }
-        self.notice = None; // any action clears a lingering "not found" message
+        self.notice = None; // any action clears a lingering message
         let (rows, cols) = (self.viewer_rows, self.viewer_cols);
         match key {
             Key::Function(10) | Key::Escape => self.viewer = None, // back to the panels
             Key::Function(1) => self.viewer_help_dialog = Some(HelpDialog::viewer()),
-            Key::Function(7) => self.start_viewer_search(),
+            Key::Char('/') | Key::Function(7) | Key::Ctrl('s') => self.start_viewer_search(),
+            Key::End => self.seek(Some(key), FileViewer::seek_end),
             _ => {
                 let Some(viewer) = self.viewer.as_mut() else {
                     return;
@@ -1457,7 +1604,6 @@ impl App {
                     Key::PageUp => viewer.page_up(rows, cols),
                     Key::PageDown => viewer.page_down(rows, cols),
                     Key::Home => viewer.scroll_to_top(),
-                    Key::End => viewer.scroll_to_end(rows, cols),
                     // Sideways through the overflow of long lines; a no-op
                     // while lines wrap, since nothing is hidden then.
                     Key::Left => viewer.scroll_left(),
@@ -1465,6 +1611,47 @@ impl App {
                     Key::Char('w' | 'W') => viewer.toggle_wrap(),
                     _ => {}
                 }
+            }
+        }
+    }
+
+    /// Have the viewer look for a place in its file, which `begin` tells it. Pressing
+    /// `repeated` again meanwhile asks for nothing new.
+    fn seek(&mut self, repeated: Option<Key>, begin: impl FnOnce(&mut FileViewer)) {
+        if let Some(viewer) = self.viewer.as_mut() {
+            begin(viewer);
+            self.start(Task::Seek(repeated));
+        }
+    }
+
+    /// The viewer has scrolled to what it looked for, if that is there. Tell if not.
+    fn finish_seek(&mut self) {
+        let Some(seek) = self.viewer.as_mut().and_then(|viewer| viewer.seek.take()) else {
+            return;
+        };
+        if seek.was_cancelled {
+            // Unless it just gave way to another key.
+            if self.next_key.is_none() {
+                let what = match seek.target {
+                    Target::End => "Reading",
+                    _ => "Search",
+                };
+                let notice = format!("{what} cancelled");
+                self.notice = Some((notice, NoticeKind::Warning));
+            }
+            return;
+        }
+        match seek.target {
+            Target::End => {}
+            Target::FirstMatch => self.viewer_search_matched = seek.is_found,
+            Target::NextMatch | Target::PreviousMatch if seek.is_found => {
+                self.viewer_search_matched = true;
+            }
+            Target::NextMatch | Target::PreviousMatch => {
+                let is_next = seek.target == Target::NextMatch;
+                let side = if is_next { "below" } else { "above" };
+                let notice = format!("No more matches {side}");
+                self.notice = Some((notice, NoticeKind::Warning));
             }
         }
     }
@@ -1479,78 +1666,99 @@ impl App {
 
     // MARK: - Viewer search
 
-    /// Open the F7 search dialog over the file viewer, pre-filled with the last
-    /// query so repeating a search is a single Enter away.
+    /// Open the search bar of the file viewer. It works like the one of the panels, but
+    /// stops at the ends of the file.
     fn start_viewer_search(&mut self) {
-        if self.viewer.is_none() {
-            return;
-        }
-        let query = self.last_viewer_search.clone();
-        self.viewer_search_dialog = Some(ViewerSearchDialog::new(&query));
-    }
-
-    fn handle_viewer_search(&mut self, key: Key) {
-        let outcome = match self.viewer_search_dialog.as_mut() {
-            Some(dialog) => dialog.handle(key),
-            None => return,
-        };
-        match outcome {
-            SearchOutcome::Stay => {}
-            SearchOutcome::Close => self.viewer_search_dialog = None,
-            SearchOutcome::Search { direction, query } => {
-                self.viewer_search_dialog = None;
-                self.last_viewer_search = query.clone();
-                self.perform_viewer_search(direction, &query);
-            }
-        }
-    }
-
-    /// Run the search in the requested direction, scrolling to the match. A miss
-    /// leaves the viewport where it was and warns in the status bar.
-    fn perform_viewer_search(&mut self, direction: Direction, query: &str) {
-        let (rows, cols) = (self.viewer_rows, self.viewer_cols);
         let Some(viewer) = self.viewer.as_mut() else {
             return;
         };
-        // The viewer leaves out what does not show, so it must not be looked for.
-        let query: String = query.chars().filter_map(text::printable).collect();
-        let found = if direction == Direction::Next {
-            viewer.find_forward(&query, rows, cols)
-        } else {
-            viewer.find_backward(&query, rows, cols)
+        viewer.start_search();
+        self.viewer_search_field = Some(TextField::new(""));
+        self.viewer_search_matched = true;
+    }
+
+    /// Drive the search bar of the viewer: ↑ / ↓ go to another match, Esc / Enter
+    /// close it, other scrolling keys close it and act on the viewer, and any editing
+    /// key updates the query and searches again.
+    fn handle_viewer_search(&mut self, key: Key) {
+        let (Some(_), Some(field)) = (&self.viewer, &self.viewer_search_field) else {
+            return;
         };
-        self.notice = if found {
-            None
-        } else {
-            Some((format!("Not found: {query}"), NoticeKind::Warning))
+        self.notice = None;
+        match key {
+            Key::Escape => self.viewer_search_field = None,
+            // With nothing to look for yet they just scroll, below.
+            Key::Up | Key::Down if !field.is_empty() => {
+                let query = viewer_query(field);
+                self.seek(Some(key), |viewer| {
+                    viewer.seek_another_match(&query, key == Key::Down);
+                });
+            }
+            Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Tab | Key::Enter => {
+                self.viewer_search_field = None;
+                self.handle_viewer(key);
+            }
+            _ => self.edit_viewer_query([key]),
+        }
+    }
+
+    /// Edit the query with `keys`, and search again if that has changed it.
+    fn edit_viewer_query(&mut self, keys: impl IntoIterator<Item = Key>) {
+        let Some(field) = self.viewer_search_field.as_mut() else {
+            return;
         };
+        let before = viewer_query(field);
+        for key in keys {
+            field.handle(key);
+        }
+        let query = viewer_query(field);
+        // Moving the caret is no reason to go back to the first match.
+        if query != before {
+            self.seek(None, |viewer| viewer.seek_match(&query));
+        }
     }
 
     /// Open the selected entry in the text viewer, but only if it is a file.
-    /// Real files are read lazily from disk; files inside an archive are served
-    /// from the bytes extracted from it. Directories and symlinks pointing to
+    /// Real files are read lazily from disk; files inside an archive are unpacked
+    /// into a temporary one first. Directories and symlinks pointing to
     /// directories are refused with a notice; a file that cannot be read is
     /// reported.
     fn open_viewer(&mut self) {
-        let source = match self.active().open_selected() {
-            Ok(Some(source)) => source,
-            Ok(None) => {
+        match self.active().open_selected() {
+            Ok(Viewable::File(source)) => self.show_in_viewer(source),
+            Ok(Viewable::Member(inner)) => {
+                if let Some(reader) = &self.active().archive {
+                    let job = ViewJob::new(reader, &inner);
+                    self.start(Task::View(Box::new(job)));
+                }
+            }
+            Ok(Viewable::Nothing) => {
                 self.notice = self.active().selected_item().map(|item| {
                     let name = item.display_name();
                     let problem = format!("Cannot view {name}: it is a directory");
                     (problem, NoticeKind::Warning)
                 });
-                return;
             }
-            Err(problem) => {
-                self.notice = Some((problem, NoticeKind::Error));
-                return;
-            }
-        };
-        let path = self.active().selected_display_path();
+            Err(problem) => self.notice = Some((problem, NoticeKind::Error)),
+        }
+    }
+
+    /// View what `open_viewer` had to unpack.
+    fn finish_unpacking(&mut self, job: ViewJob) {
+        if job.was_cancelled {
+            self.notice = Some(("View cancelled".to_string(), NoticeKind::Warning));
+        } else if let Some(problem) = job.error {
+            self.notice = Some((problem, NoticeKind::Error));
+        } else if let Some(source) = job.source {
+            self.show_in_viewer(source);
+        }
+    }
+
+    /// Open the viewer on the content of the selected entry.
+    fn show_in_viewer(&mut self, source: FileByteSource) {
         self.viewer = Some(FileViewer::new(
-            path,
-            source,
+            self.active().selected_display_path(),
+            Box::new(source),
             self.settings.viewer.wrap_lines,
         ));
     }
@@ -1565,21 +1773,29 @@ impl App {
     // MARK: - Incremental search
 
     /// Open the little "Search:" bar on the active panel. Typing jumps the
-    /// cursor to the first entry whose name starts with the query; Esc closes
-    /// the bar. Works on both real-filesystem and archive panels.
+    /// cursor to the first entry whose name starts with the query, or at least has
+    /// it; ↑ / ↓ go to the other ones, Esc closes the bar. Works on both
+    /// real-filesystem and archive panels.
     fn start_search(&mut self) {
         self.search_field = Some(TextField::new(""));
         self.search_matched = true;
     }
 
-    /// Drive the search bar: Esc / Enter close it, list-navigation keys close it
-    /// and act on the panel, and any editing key updates the query and re-jumps.
+    /// Drive the search bar: ↑ / ↓ go to another match, Esc / Enter close it, other
+    /// list-navigation keys close it and act on the panel, and any editing key
+    /// updates the query and re-jumps.
     fn handle_search(&mut self, key: Key) {
         if self.search_field.is_none() {
             return;
         }
         match key {
             Key::Escape => self.search_field = None,
+            // With nothing to look for yet they just move through the list, below.
+            Key::Up | Key::Down if self.search_field.as_ref().is_some_and(|f| !f.is_empty()) => {
+                let query = self.search_field.as_ref().unwrap().text();
+                let forward = key == Key::Down;
+                self.search_matched = self.active_mut().jump_to_another_match(&query, forward);
+            }
             // Moving through the list (or switching panels) ends the search.
             Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Tab | Key::Enter => {
                 self.search_field = None;
@@ -1601,6 +1817,12 @@ impl App {
             }
         }
     }
+}
+
+/// What the search of the viewer looks for. The viewer leaves out what does not show, so
+/// that must not be looked for.
+fn viewer_query(field: &TextField) -> String {
+    field.text().chars().filter_map(text::printable).collect()
 }
 
 // MARK: - Renaming and ownership

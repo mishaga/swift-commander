@@ -74,41 +74,6 @@ pub fn set_mode(path: impl AsRef<Path>, mode: u32) -> io::Result<()> {
     }
 }
 
-/// Remove a file, a symlink, or a directory and everything under it. Symlinks
-/// are removed as links — never followed into their target.
-pub fn remove_item(path: impl AsRef<Path>) -> io::Result<()> {
-    let path = path.as_ref();
-    let meta = fs::symlink_metadata(path)?;
-    if meta.is_dir() {
-        fs::remove_dir_all(path)
-    } else {
-        fs::remove_file(path)
-    }
-}
-
-/// Remove a directory of our own with everything in it, be it write-protected: an
-/// archive may contain such directories, and nothing can be removed from them.
-pub fn discard(directory: &Path) {
-    if remove_item(directory).is_err() {
-        unlock_tree(directory);
-        let _ = remove_item(directory);
-    }
-}
-
-/// Give us every right to a directory and to those inside it.
-fn unlock_tree(directory: &Path) {
-    let Ok(meta) = fs::symlink_metadata(directory) else {
-        return;
-    };
-    if !meta.is_dir() {
-        return; // a link is not followed
-    }
-    let _ = set_mode(directory, meta.permissions().mode() | 0o700);
-    for child in children(directory).unwrap_or_default() {
-        unlock_tree(&child);
-    }
-}
-
 /// `rename_new` for a directory that may be write-protected. Such a one cannot be
 /// moved elsewhere on some systems (macOS), as its `..` would change.
 pub fn rename_new_unlocked(src: &Path, dst: &Path) -> io::Result<()> {
@@ -266,15 +231,14 @@ pub fn explain(path: impl AsRef<Path>, error: &io::Error) -> String {
     format!("{name}: {}", message(error))
 }
 
-/// Create a scratch directory of our own, for archive extraction to unpack into.
+/// Create a scratch directory of our own in `base`, for an archive to be unpacked
+/// into.
 ///
 /// `/tmp` is shared on Linux, hence two precautions: nobody else may look inside,
 /// and a directory that is already there is never used, whoever made it — the
 /// next name is tried instead.
-pub fn create_temp_dir(prefix: &str) -> io::Result<PathBuf> {
+pub fn create_temp_dir(base: &Path, prefix: &str) -> io::Result<PathBuf> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let base = std::env::temp_dir();
-    fs::create_dir_all(&base)?;
     loop {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = base.join(format!("{prefix}{}-{id}", std::process::id()));

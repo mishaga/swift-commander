@@ -82,8 +82,6 @@ fn dialogs_are_rectangular_at_any_size() {
         );
         let d = SettingsDialog::new(&Settings::default());
         assert_fits(&render_settings_dialog(&d, rows, cols), rows, cols);
-        let d = ViewerSearchDialog::new("query");
-        assert_fits(&render_viewer_search_dialog(&d, rows, cols), rows, cols);
         for mut d in [HelpDialog::main(), HelpDialog::viewer()] {
             assert_fits(&render_help_dialog(&mut d, rows, cols), rows, cols);
         }

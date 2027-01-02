@@ -1,4 +1,7 @@
 use super::*;
+use crate::dialogs::job::Job;
+use crate::dialogs::open_job::OpenJob;
+use crate::file_viewer::ByteSource;
 use crate::test_support::{TempDir, is_root, tool};
 
 fn open(dir: &TempDir, show_hidden: bool) -> Panel {
@@ -29,10 +32,32 @@ fn archive_panel(dir: &TempDir) -> Panel {
     panel
 }
 
-/// What the viewer would show of the selected entry.
+/// What the viewer would show of the selected entry, or where in the archive that is.
 fn view(panel: &Panel) -> Result<Option<Vec<u8>>, String> {
-    let source = panel.open_selected()?;
-    Ok(source.map(|mut source| source.read(100).unwrap()))
+    Ok(match panel.open_selected()? {
+        Viewable::File(mut source) => Some(source.read(0, 100).unwrap()),
+        Viewable::Member(inner) => Some(inner.into_os_string().into_encoded_bytes()),
+        Viewable::Nothing => None,
+    })
+}
+
+/// Press Enter, and open the archive if it is one. Returns the problem, if any.
+fn enter(panel: &mut Panel) -> Option<String> {
+    match panel.enter() {
+        Entered::Done => {}
+        Entered::File(path) => {
+            let mut job = OpenJob::new(&path)?;
+            while !job.is_finished() {
+                job.advance();
+            }
+            if let Some(reader) = job.reader {
+                panel.enter_opened(reader);
+            }
+            return job.error;
+        }
+        Entered::Failed(problem) => return Some(problem),
+    }
+    None
 }
 
 #[test]
@@ -126,6 +151,46 @@ fn jump_finds_a_prefix_ignoring_case() {
 }
 
 #[test]
+fn jump_prefers_a_prefix_to_the_middle_of_a_name() {
+    let dir = TempDir::new();
+    for name in ["a-Report", "b-report", "c", "report"] {
+        dir.file(name, "");
+    }
+    let mut p = open(&dir, true);
+    assert!(p.jump_to_match("rep"));
+    assert_eq!(selected(&p), "report");
+    assert!(p.jump_to_match("-rep"));
+    assert_eq!(selected(&p), "a-Report");
+}
+
+#[test]
+fn other_matches_go_around_the_list() {
+    let dir = TempDir::new();
+    for name in ["a-Report", "b-report", "c", "report"] {
+        dir.file(name, "");
+    }
+    let mut p = open(&dir, true);
+    for (forward, expected) in [
+        (true, "a-Report"),
+        (true, "b-report"),
+        (true, "report"),
+        (true, "a-Report"),
+        (false, "report"),
+        (false, "b-report"),
+        (false, "a-Report"),
+    ] {
+        assert!(p.jump_to_another_match("rep", forward));
+        assert_eq!(selected(&p), expected);
+    }
+    for forward in [true, false] {
+        assert!(p.jump_to_another_match("a-r", forward)); // the only one
+        assert!(!p.jump_to_another_match("x", forward));
+        assert!(!p.jump_to_another_match("", forward));
+        assert_eq!(selected(&p), "a-Report");
+    }
+}
+
+#[test]
 fn entering_and_leaving_directories() {
     let dir = TempDir::new();
     dir.dir("other");
@@ -135,17 +200,17 @@ fn entering_and_leaving_directories() {
     let mut p = open(&dir, true);
 
     select(&mut p, "sub");
-    assert_eq!(p.enter(), None);
+    assert_eq!(enter(&mut p), None);
     assert_eq!(p.path, paths::standardizing(dir.join("sub")));
-    assert_eq!(p.enter(), None); // the cursor is on ".."
+    assert_eq!(enter(&mut p), None); // the cursor is on ".."
     assert_eq!(selected(&p), "sub");
 
     select(&mut p, "to-sub");
-    p.enter();
+    enter(&mut p);
     assert!(p.path.ends_with("to-sub"));
     p.go_up();
     select(&mut p, "file");
-    assert_eq!(p.enter(), None); // not an archive: nothing happens
+    assert_eq!(enter(&mut p), None); // not an archive: nothing happens
     assert_eq!(selected(&p), "file");
 
     p.change_directory("");
@@ -158,24 +223,24 @@ fn entering_and_leaving_directories() {
 fn archive_is_browsed_like_a_directory() {
     let dir = TempDir::new();
     let mut p = archive_panel(&dir);
-    assert_eq!(p.enter(), None);
+    assert_eq!(enter(&mut p), None);
     assert_eq!(names(&p), ["..", "sub", "a.txt"]);
     assert!(p.display_path().ends_with("/x.tar"));
 
     select(&mut p, "a.txt");
-    assert_eq!(p.enter(), None); // files are for F3
+    assert_eq!(enter(&mut p), None); // files are for F3
     assert!(p.selected_display_path().ends_with("/x.tar/a.txt"));
-    assert_eq!(view(&p), Ok(Some(b"A".to_vec())));
+    assert_eq!(view(&p), Ok(Some(b"a.txt".to_vec())));
 
     select(&mut p, "sub");
     assert_eq!(view(&p), Ok(None));
-    p.enter();
+    enter(&mut p);
     p.move_down();
-    p.enter();
+    enter(&mut p);
     assert!(p.display_path().ends_with("/x.tar/sub/deep"));
     assert_eq!(names(&p), ["..", "b.txt"]);
 
-    p.enter();
+    enter(&mut p);
     assert_eq!(selected(&p), "deep");
     p.go_up();
     assert_eq!(selected(&p), "sub");
@@ -190,7 +255,7 @@ fn archive_is_browsed_like_a_directory() {
 fn changing_directory_leaves_the_archive() {
     let dir = TempDir::new();
     let mut p = archive_panel(&dir);
-    p.enter();
+    enter(&mut p);
     p.change_directory(dir.join("in"));
     assert!(p.archive.is_none());
     assert_eq!(names(&p), ["..", "sub", "a.txt"]);
@@ -202,7 +267,7 @@ fn unreadable_archive_is_reported() {
     dir.file("bad.zip", "not a zip");
     let mut p = open(&dir, true);
     select(&mut p, "bad.zip");
-    assert_eq!(p.enter().as_deref(), Some("Cannot read bad.zip"));
+    assert_eq!(enter(&mut p).as_deref(), Some("Cannot read bad.zip"));
 }
 
 #[test]
@@ -249,7 +314,7 @@ fn unreadable_directory_is_not_entered() {
     let mut p = open(&dir, true);
     select(&mut p, "closed");
     assert_eq!(
-        p.enter().as_deref(),
+        enter(&mut p).as_deref(),
         Some("Cannot open closed: Permission denied")
     );
     assert_eq!(p.path, Path::new(&dir.path()));
@@ -266,7 +331,7 @@ fn empty_panel_has_nothing_selected() {
     );
     p.items.clear();
     assert_eq!(p.selected_path(), None);
-    assert_eq!(p.enter(), None);
+    assert_eq!(enter(&mut p), None);
     assert_eq!(p.selected_display_path(), dir.path());
 }
 
@@ -318,7 +383,7 @@ fn deleted_directory_is_left() {
 fn deleted_archive_is_left() {
     let dir = TempDir::new();
     let mut p = archive_panel(&dir);
-    p.enter();
+    enter(&mut p);
     p.reload();
     assert!(p.archive.is_some());
     fs::remove_file(dir.join("x.tar")).unwrap();
@@ -350,7 +415,7 @@ fn names_that_are_not_utf8_are_usable() {
     fs::write(root.join(name).join(name), "text").unwrap();
     let mut p = open(&dir, true);
     p.move_down();
-    assert_eq!(p.enter(), None);
+    assert_eq!(enter(&mut p), None);
     assert_eq!(p.path, root.join(name));
     p.move_down();
     assert_eq!(view(&p), Ok(Some(b"text".to_vec())));

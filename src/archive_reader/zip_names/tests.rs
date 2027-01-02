@@ -1,11 +1,12 @@
+use std::path::Path;
+
 use super::*;
-use crate::archive_reader::zip_names::test_zip;
 use crate::test_support::TempDir;
 
-fn detected(names: &[&[u8]], flags: u16) -> bool {
+fn detected(names: &[&[u8]], flags: usize) -> bool {
     let dir = TempDir::new();
-    let path = dir.file("x.zip", test_zip(names, flags, b""));
-    are_cp866(Path::new(&path))
+    let path = dir.file("x.zip", test_zip(names, flags as u16, b""));
+    are_cp866(&ZipDirectory::read(Path::new(&path)).unwrap())
 }
 
 #[test]
@@ -31,28 +32,4 @@ fn other_names_are_left_alone() {
     ] {
         assert!(!detected(names, 0), "{names:?}");
     }
-}
-
-#[test]
-fn garbage_is_survived() {
-    let dir = TempDir::new();
-    assert!(!are_cp866(Path::new(&dir.join("none"))));
-    for content in [
-        b"".to_vec(),
-        b"PK\x05\x06".to_vec(),
-        [&b"PK\x05\x06"[..], &[0xFF; 18]].concat(),
-        [&b"PK\x01\x02"[..], &[0xFF; 50]].concat(),
-    ] {
-        assert!(!are_cp866(Path::new(&dir.file("x.zip", content))));
-    }
-}
-
-#[test]
-fn unicode_name_in_the_extra_field_wins() {
-    assert!(has_field(
-        b"\x01\x00\x02\x00ab\x75\x70\x00\x00",
-        UNICODE_PATH
-    ));
-    assert!(!has_field(b"\x01\x00\x02\x00ab", UNICODE_PATH));
-    assert!(!has_field(b"\x01\x00\xff\xff", UNICODE_PATH));
 }

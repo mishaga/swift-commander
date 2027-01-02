@@ -7,11 +7,15 @@
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, OsStr};
-use std::fs::File;
+use std::fs::{File, Permissions};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+
+/// Entries `clean` removes at a time.
+const BATCH: usize = 64;
 
 /// A directory being emptied.
 struct Level {
@@ -26,6 +30,8 @@ struct Level {
 pub struct Removal {
     roots: VecDeque<PathBuf>,
     levels: Vec<Level>,
+    /// Whether directories are made writable first.
+    unlocks: bool,
     /// Entries removed so far, at any depth.
     pub removed: usize,
     /// The entry the last failure was about: a path for a root, or just a name.
@@ -37,9 +43,25 @@ impl Removal {
         Removal {
             roots: roots.into_iter().collect(),
             levels: Vec::new(),
+            unlocks: false,
             removed: 0,
             failed: PathBuf::new(),
         }
+    }
+
+    /// For what an operation of our own has left unfinished. Write-protected directories
+    /// are no obstacle there: an archive may contain some, or the original of a copy.
+    pub fn of_leftovers(path: PathBuf) -> Removal {
+        Removal {
+            unlocks: true,
+            ..Removal::new([path])
+        }
+    }
+
+    /// Go on for a moment, passing over what cannot be removed. False once there is
+    /// nothing left to do.
+    pub fn clean(&mut self) -> bool {
+        (0..BATCH).all(|_| !matches!(self.step(), Ok(false)))
     }
 
     /// Remove one entry, or look into one directory. False once there is nothing
@@ -84,8 +106,17 @@ impl Removal {
         if !is_directory(self.parent(), name)? {
             return self.unlink(name, 0);
         }
-        match open_directory(self.parent(), name) {
+        let mut opened = open_directory(self.parent(), name);
+        let denied = |e: &io::Error| e.kind() == io::ErrorKind::PermissionDenied;
+        if self.unlocks && opened.as_ref().is_err_and(denied) {
+            unlock(self.parent(), name)?;
+            opened = open_directory(self.parent(), name);
+        }
+        match opened {
             Ok(directory) => {
+                if self.unlocks {
+                    directory.set_permissions(Permissions::from_mode(0o700))?;
+                }
                 let entries = names_in(&directory)?;
                 self.levels.push(Level {
                     directory,
@@ -142,6 +173,13 @@ fn open_directory(parent: libc::c_int, name: &CStr) -> io::Result<File> {
     // SAFETY: `name` is a valid C string; the new descriptor is owned by nobody
     // else.
     unsafe { check(libc::openat(parent, name.as_ptr(), flags)).map(|fd| File::from_raw_fd(fd)) }
+}
+
+/// Give us every right to a directory that cannot even be opened.
+fn unlock(parent: libc::c_int, name: &CStr) -> io::Result<()> {
+    // SAFETY: `name` is a valid C string.
+    check(unsafe { libc::fchmodat(parent, name.as_ptr(), 0o700, libc::AT_SYMLINK_NOFOLLOW) })?;
+    Ok(())
 }
 
 fn names_in(directory: &File) -> io::Result<Vec<CString>> {

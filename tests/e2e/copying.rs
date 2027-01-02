@@ -187,8 +187,8 @@ fn entries_are_moved_and_extracted_across_filesystems() {
     sc.expect_status("Moved 2 items", GREEN);
     assert_eq!(read("b") + &read("c"), "bc");
 
-    sc.select("x.tar");
-    sc.press_all(&[ENTER, DOWN, F5, ENTER]);
+    sc.enter_archive("x.tar");
+    sc.press_all(&[DOWN, F5, ENTER]);
     sc.expect_status("Extracted to dir", GREEN);
     assert_eq!(read("dir/link"), "dir/inner");
 }

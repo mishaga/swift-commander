@@ -72,6 +72,7 @@ impl Job for DeleteJob {
             },
             fraction: None,
             detail: format!("{} removed", self.removal.removed),
+            can_cancel: true,
         }
     }
 }

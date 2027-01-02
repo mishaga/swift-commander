@@ -16,6 +16,7 @@ pub mod link_dialog;
 pub mod list_picker;
 pub mod make_file_dialog;
 pub mod mkdir_dialog;
+pub mod open_job;
 pub mod settings_dialog;
 pub mod text_field;
-pub mod viewer_search_dialog;
+pub mod view_job;

@@ -68,6 +68,18 @@ fn unfinished_scan_is_marked() {
 }
 
 #[test]
+fn file_cut_short_meanwhile_is_reported() {
+    let world = World::new(&[]);
+    world.dir.file("left/text", "x\n".repeat(400_000));
+    let mut sc = view(&world, "text");
+    world.dir.file("left/text", "x\n"); // most of what has been scanned is gone
+    sc.press(END);
+    sc.expect_status("Cannot read on: the file has become shorter", RED);
+    sc.press(HOME);
+    sc.expect(" line 1-38/");
+}
+
+#[test]
 fn huge_line_is_read_in_pieces() {
     let world = World::new(&[]);
     world.dir.file("left/text", "x".repeat(4_000_000) + "end");
@@ -81,37 +93,85 @@ fn huge_line_is_read_in_pieces() {
 }
 
 #[test]
-fn search_highlights_the_match() {
+fn search_follows_typing_and_arrows() {
     let world = World::new(&[]);
     world.dir.file("left/text", numbered(200));
     let mut sc = view(&world, "text");
     sc.press(F7);
-    sc.expect("Find:");
-    sc.type_text("LINE-150");
-    sc.press(ENTER);
-    sc.expect(" line 150-");
-    assert!(sc.screen.shown.style_of("line-150").reverse);
-
-    // The last query is offered again; with no other match it says so.
-    sc.press(F7);
-    sc.expect("LINE-150");
-    sc.press(ENTER);
-    sc.expect_status("Not found: LINE-150", YELLOW);
-
-    sc.press(F7);
-    for _ in 0..3 {
-        sc.press(BACKSPACE);
+    sc.expect("Search:");
+    sc.expect(" line 1-37/"); // the bar takes a row above the status bar
+    sc.expect("F10 Quit");
+    sc.type_text("LINE-15");
+    sc.expect(" line 15-");
+    assert!(sc.screen.shown.style_of("line-15").reverse);
+    for (key, position) in [
+        (DOWN, " line 150-"),
+        (DOWN, " line 151-"),
+        (UP, " line 150-"),
+        (UP, " line 15-"),
+        ("7", " line 157-"),
+        (LEFT, " line 157-"),
+        (RIGHT, " line 157-"),
+    ] {
+        sc.press(key);
+        sc.expect(position);
+        sc.expect("Search:");
     }
-    sc.type_text("77");
-    sc.press_all(&[TAB, ENTER]); // [ Prev ]
-    sc.expect(" line 77-");
 
-    sc.press_all(&[F7, TAB, TAB]);
-    assert!(sc.screen.shown.style_of("[ Next ]").reverse);
-    sc.press(TAB);
-    assert!(sc.screen.shown.style_of("[ Close ]").reverse);
+    // The search stops at the ends of the file.
+    sc.press(DOWN);
+    sc.expect_status("No more matches below", YELLOW);
+    sc.press(UP);
+    sc.expect_status("No more matches above", YELLOW);
+    sc.expect("Search:");
+    assert_eq!(sc.screen.shown.style_of("Search:").colour, 0);
+
+    sc.press("x");
+    assert_eq!(sc.screen.shown.style_of("Search:").colour, RED);
+    sc.expect(" line 157-");
+    sc.press(BACKSPACE);
+    assert_eq!(sc.screen.shown.style_of("Search:").colour, 0);
+
+    // The match stays when the bar is closed.
     sc.press(ENTER);
-    sc.expect_gone("Find:");
+    sc.expect_gone("Search:");
+    sc.expect(" line 157-");
+    assert!(sc.screen.shown.style_of("line-157").reverse);
+}
+
+#[test]
+fn search_bar_gives_way_to_scrolling() {
+    let world = World::new(&[]);
+    world.dir.file("left/text", numbered(200));
+    let mut sc = view(&world, "text");
+    sc.press(&ctrl('s'));
+    sc.expect("Search:");
+    sc.press(DOWN); // nothing to look for yet
+    sc.expect_gone("Search:");
+    sc.expect(" line 2-39/");
+    sc.press_all(&[F7, "5", PAGE_DOWN]);
+    sc.expect_gone("Search:");
+    sc.expect(" line 42-79/");
+    sc.press_all(&[F7, ESC]);
+    sc.expect_gone("Search:");
+    sc.expect(" View "); // Esc closes the bar only
+
+    sc.resize(6, 30);
+    sc.press_all(&[F7, "\x1b[200~line-7\n\x1b[201~"]);
+    sc.expect("Search: line-7");
+    sc.expect(" 70  line-70");
+}
+
+#[test]
+fn slash_opens_the_search_and_can_be_looked_for() {
+    let world = World::new(&[]);
+    world.dir.file("left/text", "one\ntwo/three\n");
+    let mut sc = view(&world, "text");
+    sc.press("/");
+    sc.expect("Search:");
+    sc.type_text("/th");
+    sc.expect("Search: /th");
+    assert!(sc.screen.shown.style_of("/three").reverse);
 }
 
 #[test]
@@ -162,10 +222,62 @@ fn file_inside_an_archive_is_viewed() {
         &["-cf", "x.tar", "-C", &input.path(), "dir", "note.txt"],
     );
     let mut sc = world.start();
-    sc.select("x.tar");
-    sc.press_all(&[ENTER, DOWN, F3]);
+    sc.enter_archive("x.tar");
+    sc.press_all(&[DOWN, F3]);
     sc.expect_status("Cannot view dir: it is a directory", YELLOW);
     sc.press_all(&[DOWN, F3]);
     sc.expect("/x.tar/note.txt");
     sc.expect("from the archive");
+}
+
+/// A file in which it takes a while to get anywhere. It is sparse, so it takes no room,
+/// and has lines only at its start: those without an end are slow to draw.
+fn endless(world: &World) {
+    let path = world.dir.file("left/endless", "x\n".repeat(100));
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_len(1 << 36).unwrap();
+}
+
+#[test]
+fn going_to_the_end_shows_progress_and_can_be_cancelled() {
+    let world = World::new(&[]);
+    endless(&world);
+    let mut sc = view(&world, "endless");
+    sc.press(END);
+    sc.expect(" Reading ");
+    sc.press(END); // asks for the same
+    sc.expect(" of 64.0 GB");
+    sc.press(ESC);
+    sc.expect_status("Reading cancelled", YELLOW);
+    sc.expect(" View ");
+    // Another key does not wait.
+    sc.press(END);
+    sc.expect(" Reading ");
+    sc.press("w");
+    sc.expect("W Unwrap");
+    sc.expect_gone(" Reading ");
+}
+
+#[test]
+fn search_goes_on_while_typing_and_can_be_cancelled() {
+    let world = World::new(&[]);
+    endless(&world);
+    let mut sc = view(&world, "endless");
+    sc.press(F7);
+    sc.press("a");
+    sc.expect(" Searching ");
+    sc.press("b");
+    sc.expect("Search: ab");
+    sc.expect(" Searching ");
+    sc.press(ESC);
+    sc.expect_status("Search cancelled", YELLOW);
+    sc.expect("Search: ab");
+    sc.press(DOWN); // tries again
+    sc.expect(" Searching ");
+    sc.press("\x1b[200~cd\x1b[201~");
+    sc.expect("Search: abcd");
+    sc.press(ENTER);
+    sc.expect_status("Search cancelled", YELLOW);
+    sc.signal(libc::SIGTERM);
+    assert_eq!(sc.wait_for_exit().code(), Some(128 + libc::SIGTERM));
 }

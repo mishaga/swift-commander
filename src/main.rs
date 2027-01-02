@@ -10,6 +10,7 @@ mod file_viewer;
 mod panel;
 mod settings;
 mod sorting;
+mod stop_signals;
 mod terminal;
 #[cfg(test)]
 mod test_support;
@@ -21,13 +22,6 @@ use std::process::ExitCode;
 
 use app::App;
 use arguments::Request;
-
-/// Give the terminal back if the process is terminated externally. Only
-/// async-signal-safe calls are used.
-extern "C" fn handle_terminate(_signal: libc::c_int) {
-    terminal::emergency_restore();
-    unsafe { libc::_exit(0) };
-}
 
 /// Give the terminal back before a panic is reported: on the alternate screen
 /// the message would vanish, and the shell would be left in raw mode.
@@ -69,16 +63,15 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    unsafe {
-        libc::signal(libc::SIGTERM, handle_terminate as *const () as usize);
-    }
-
+    stop_signals::observe();
     restore_terminal_on_panic();
 
     let mut app = App::new();
     if let Some(directory) = directory {
         app.open_directory(&directory);
     }
-    app.run();
-    ExitCode::SUCCESS
+    match app.run() {
+        Some(signal) => ExitCode::from(stop_signals::exit_code(signal)),
+        None => ExitCode::SUCCESS,
+    }
 }
