@@ -161,6 +161,26 @@ fn incremental_search_jumps_to_a_prefix() {
 }
 
 #[test]
+fn slash_opens_the_search_but_is_text_in_a_prompt() {
+    let world = World::new(&["alpha", "beta"]);
+    let mut sc = world.start();
+    sc.press("/");
+    sc.expect_left("Search:");
+    sc.expect_gone("Command:");
+    sc.type_text("be");
+    sc.expect_selected("beta");
+    sc.press("/");
+    sc.expect_left("Search: be/");
+    sc.press(ESC);
+
+    sc.press_all(&[&ctrl('c'), "/"]);
+    sc.expect_left("Command: /");
+    sc.press(ESC);
+    sc.press("\x1b[200~/bin/ls\x1b[201~");
+    sc.expect_left("Command: /bin/ls");
+}
+
+#[test]
 fn arrows_go_to_the_other_matches() {
     let world = World::new(&["alpha", "my-note", "note", "other-note"]);
     let mut sc = world.start();
@@ -285,7 +305,7 @@ fn dialogs_fit_a_narrow_terminal() {
             sc.press(ESC);
         }
         sc.press_all(&[F3, F7]);
-        sc.expect("[ Close ]");
+        sc.expect("Search:");
         sc.press(ESC);
     }
 }

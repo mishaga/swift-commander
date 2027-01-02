@@ -26,7 +26,7 @@ fn content_outlives_the_temporary_file() {
     assert!(job.extraction.is_none() && job.error.is_none());
     let mut source = job.source.unwrap();
     assert_eq!(
-        (source.size(), source.read(10).unwrap()),
+        (source.size(), source.read(0, 10).unwrap()),
         (4, b"data".to_vec())
     );
 }

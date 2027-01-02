@@ -33,7 +33,7 @@ fn archive_panel(dir: &TempDir) -> Panel {
 /// What the viewer would show of the selected entry, or where in the archive that is.
 fn view(panel: &Panel) -> Result<Option<Vec<u8>>, String> {
     Ok(match panel.open_selected()? {
-        Viewable::File(mut source) => Some(source.read(100).unwrap()),
+        Viewable::File(mut source) => Some(source.read(0, 100).unwrap()),
         Viewable::Member(inner) => Some(inner.into_os_string().into_encoded_bytes()),
         Viewable::Nothing => None,
     })

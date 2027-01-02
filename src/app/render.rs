@@ -63,8 +63,6 @@ impl App {
             frame += &render_help_dialog(dialog, rows, cols);
         } else if let Some(dialog) = self.viewer_help_dialog.as_mut() {
             frame += &render_help_dialog(dialog, rows, cols);
-        } else if let Some(dialog) = self.viewer_search_dialog.as_ref() {
-            frame += &render_viewer_search_dialog(dialog, rows, cols);
         } else if let Some(task) = self.task.as_ref() {
             frame += &render_progress(&task.job().progress(), rows, cols);
         }

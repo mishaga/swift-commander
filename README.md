@@ -145,7 +145,7 @@ sc --version
 | `Space` / `Insert`  | Select / deselect the entry (shown yellow)    |
 | `Shift+↑` / `Shift+↓` | Select / deselect and move up / down        |
 | `*`                 | Invert the selection (select all when none)   |
-| `Ctrl+S`            | Search by name; `↑` / `↓`: previous / next match |
+| `/`, `Ctrl+S`       | Search by name; `↑` / `↓`: previous / next match |
 | `Ctrl+R`            | Refresh / reload both panels                  |
 | `Ctrl+C`            | Open an empty command prompt (see below)      |
 | `Ctrl+H`            | Toggle human-readable file sizes              |
@@ -199,9 +199,10 @@ The editing keys work in the command prompt and the search bar too.
 
 ### Run command
 
-Typing any printable character (except `Space` and `*`, which select) opens a
-small prompt (pre-filled with that character) to run a shell command in the
-active panel's directory; `Ctrl+C` opens the same prompt empty. Press Enter to run it. The command is given the
+Typing any printable character (except `Space` and `*`, which select, and `/`,
+which searches) opens a small prompt (pre-filled with that character) to run a
+shell command in the active panel's directory; `Ctrl+C` opens the same prompt
+empty, which is the way to type a command starting with `/`. Press Enter to run it. The command is given the
 whole terminal, so it can read input and draw freely — this handles anything
 that prompts, such as `sudo apt upgrade` or `docker system prune`, as well as
 full-screen tools. `sc` suspends while the command runs and waits for Enter
@@ -230,6 +231,10 @@ binary files don't corrupt the display. Long lines are cut at the right edge
 instead. A line longer than 16 KB is shown in pieces, one under another, with the
 number only on the first. Bytes that are not valid UTF-8 are shown as Latin-1.
 
+The search looks from the top of the screen to the end of the file; `↑` also finds what is
+above. It ignores case, and its label turns red when there is no match. `Enter` or `Esc`
+closes it and leaves the match on the screen.
+
 | Key             | Action                                              |
 |-----------------|-----------------------------------------------------|
 | `↑` / `↓`       | Scroll one line                                     |
@@ -237,7 +242,7 @@ number only on the first. Bytes that are not valid UTF-8 are shown as Latin-1.
 | `Home` / `End`  | Jump to the start / end of the file                 |
 | `←` / `→`       | Scroll sideways through long lines (when not wrapped) |
 | `W`             | Toggle line wrapping                                |
-| `F7`            | Search — repeat to jump to the next / previous match |
+| `/`, `F7`, `Ctrl+S` | Search as you type; `↑` / `↓`: previous / next match |
 | `F1`            | Show the file-viewer help                           |
 | `F10` / `Esc`   | Close the viewer and return to the panels           |
 

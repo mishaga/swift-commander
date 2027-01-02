@@ -61,7 +61,7 @@ fn read(reader: &ArchiveReader, inner: &str) -> Result<Vec<u8>, String> {
     let mut content = Vec::new();
     if let Some(source) = &mut job.source {
         loop {
-            let chunk = source.read(1 << 20).unwrap();
+            let chunk = source.read(content.len() as u64, 1 << 20).unwrap();
             if chunk.is_empty() {
                 break;
             }

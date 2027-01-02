@@ -21,7 +21,7 @@ pub const MAIN_ENTRIES: &[(&str, &str)] = &[
     ("Shift+↑ / Shift+↓", "Select and move up / down"),
     ("*", "Invert selection (select all when none)"),
     ("a … z, any text", "Start typing a shell command to run"),
-    ("Ctrl+S", "Search by name (↑ / ↓: previous / next match)"),
+    ("/, Ctrl+S", "Search by name (↑ / ↓: previous / next match)"),
     ("Ctrl+R", "Refresh / reload both panels"),
     ("Ctrl+C", "Open an empty command prompt"),
     ("Ctrl+H", "Toggle human-readable file sizes"),
@@ -54,7 +54,7 @@ pub const VIEWER_ENTRIES: &[(&str, &str)] = &[
         "Scroll sideways through long lines (when not wrapped)",
     ),
     ("W", "Toggle line wrapping"),
-    ("F7", "Search (jump to next / previous match)"),
+    ("/, F7, Ctrl+S", "Search (↑ / ↓: previous / next match)"),
     ("F1", "Show this help"),
     ("F10 / Esc", "Close the viewer"),
 ];

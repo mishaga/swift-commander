@@ -222,8 +222,12 @@ of them (or `text::printable`).
 
 - `FileViewer` ([src/file_viewer.rs](src/file_viewer.rs)) reads through a `ByteSource`
   (`FileByteSource` = lazy file handle, never fully loaded; the tests have others) and scans lines on demand, only as far as the current
-  viewport needs. A line over `MAX_LINE` bytes is cut into several cached `Line`s, so that a
-  file without line breaks is not read whole: an index into the cache is not a line number
+  viewport needs. `Lines` ([src/file_viewer/lines.rs](src/file_viewer/lines.rs)) remembers only
+  where each block of about 64 KB starts, and reads the text again when it is needed, keeping the
+  last `KEPT_BLOCKS` decoded; so memory does not grow with the file, and a block must come out
+  with the lines it was scanned with even if the file has changed. Scanning and decoding find the
+  lines with the same `Splitter`. A line over `MAX_LINE` bytes is cut into several `Line`s, so that a
+  file without line breaks is not read whole: an index into `Lines` is not a line number
   (`Line::number` is). Bytes that are not UTF-8 are shown as Latin-1 one by one.
 - `CopyJob` ([src/dialogs/copy_job.rs](src/dialogs/copy_job.rs)) first scans the source
   tree into a flat op list (so total bytes are known), then copies, then, for a move, removes

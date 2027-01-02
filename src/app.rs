@@ -44,9 +44,6 @@ use crate::dialogs::mkdir_dialog::{MkdirDialog, MkdirFocus, MkdirOutcome};
 use crate::dialogs::settings_dialog::{SettingsDialog, SettingsOutcome};
 use crate::dialogs::text_field::TextField;
 use crate::dialogs::view_job::ViewJob;
-use crate::dialogs::viewer_search_dialog::{
-    Direction, SearchFocus, SearchOutcome, ViewerSearchDialog,
-};
 use crate::file_item::FileItem;
 use crate::file_viewer::{FileByteSource, FileViewer};
 use crate::panel::{Panel, Viewable};
@@ -142,10 +139,10 @@ pub struct App {
     viewer_cols: usize,
     /// `Some` while the F1 help dialog is open over the file viewer.
     viewer_help_dialog: Option<HelpDialog>,
-    /// `Some` while the F7 search dialog is open over the file viewer.
-    viewer_search_dialog: Option<ViewerSearchDialog>,
-    /// Last text searched for in the viewer, pre-filled when the dialog reopens.
-    last_viewer_search: String,
+    /// `Some` while the search bar is open above the status bar of the file viewer.
+    viewer_search_field: Option<TextField>,
+    /// Whether what is typed there has been found (tints the bar's label red if not).
+    viewer_search_matched: bool,
 
     /// `Some` while the F1 help dialog is open.
     main_help_dialog: Option<HelpDialog>,
@@ -216,8 +213,8 @@ impl App {
             viewer_rows: 1,
             viewer_cols: 1,
             viewer_help_dialog: None,
-            viewer_search_dialog: None,
-            last_viewer_search: String::new(),
+            viewer_search_field: None,
+            viewer_search_matched: true,
             main_help_dialog: None,
             mkdir_dialog: None,
             delete_dialog: None,
@@ -1346,7 +1343,7 @@ impl App {
             self.handle_main_help_dialog(key);
         } else if self.viewer_help_dialog.is_some() {
             self.handle_viewer_help_dialog(key);
-        } else if self.viewer_search_dialog.is_some() {
+        } else if self.viewer_search_field.is_some() {
             self.handle_viewer_search(key);
         } else if self.viewer.is_some() {
             self.handle_viewer(key);
@@ -1404,8 +1401,8 @@ impl App {
             || self.viewer_help_dialog.is_some()
         {
             false
-        } else if let Some(d) = &self.viewer_search_dialog {
-            d.focus == SearchFocus::Field
+        } else if self.viewer_search_field.is_some() {
+            true
         } else if self.viewer.is_some() {
             false
         } else if self.command_dialog.is_none() && self.search_field.is_some() {
@@ -1457,10 +1454,12 @@ impl App {
             // Shift+↑ marks while moving up so a range can be swept upwards.
             Key::Insert | Key::Char(' ') | Key::ShiftDown => self.active_mut().toggle_mark(),
             Key::ShiftUp => self.active_mut().toggle_mark_up(),
-            // `*` inverts the marks (select all when nothing is marked), so it
-            // is the other printable character that never reaches the command
-            // prompt. It must stay above the Key::Char catch-all.
+            // `*` inverts the marks (select all when nothing is marked) and `/`
+            // searches, as in `less` and vim, so they do not start a command
+            // either: one with an absolute path is typed after Ctrl+C. Both must
+            // stay above the Key::Char catch-all.
             Key::Char('*') => self.active_mut().invert_marks(),
+            Key::Char('/') | Key::Ctrl('s') => self.start_search(),
             Key::Function(1) => self.main_help_dialog = Some(HelpDialog::main()),
             Key::Function(2) => self.start_info_dialog(),
             Key::Function(3) => self.open_viewer(),
@@ -1470,7 +1469,6 @@ impl App {
             // screen) keep that key for themselves, so it never reaches us.
             Key::Ctrl('l') => self.start_link_dialog(),
             Key::Ctrl('r') => self.refresh_panels(),
-            Key::Ctrl('s') => self.start_search(),
             Key::Ctrl('c') => self.start_command_dialog(""),
             Key::Ctrl('h') => self.human_sizes = !self.human_sizes,
             Key::Ctrl('o') => self.start_sort_picker(),
@@ -1492,12 +1490,12 @@ impl App {
         if self.viewer.is_none() {
             return;
         }
-        self.notice = None; // any action clears a lingering "not found" message
+        self.notice = None; // any action clears a lingering message
         let (rows, cols) = (self.viewer_rows, self.viewer_cols);
         match key {
             Key::Function(10) | Key::Escape => self.viewer = None, // back to the panels
             Key::Function(1) => self.viewer_help_dialog = Some(HelpDialog::viewer()),
-            Key::Function(7) => self.start_viewer_search(),
+            Key::Char('/') | Key::Function(7) | Key::Ctrl('s') => self.start_viewer_search(),
             _ => {
                 let Some(viewer) = self.viewer.as_mut() else {
                     return;
@@ -1530,51 +1528,57 @@ impl App {
 
     // MARK: - Viewer search
 
-    /// Open the F7 search dialog over the file viewer, pre-filled with the last
-    /// query so repeating a search is a single Enter away.
+    /// Open the search bar of the file viewer. It works like the one of the panels, but
+    /// stops at the ends of the file.
     fn start_viewer_search(&mut self) {
-        if self.viewer.is_none() {
-            return;
-        }
-        let query = self.last_viewer_search.clone();
-        self.viewer_search_dialog = Some(ViewerSearchDialog::new(&query));
-    }
-
-    fn handle_viewer_search(&mut self, key: Key) {
-        let outcome = match self.viewer_search_dialog.as_mut() {
-            Some(dialog) => dialog.handle(key),
-            None => return,
-        };
-        match outcome {
-            SearchOutcome::Stay => {}
-            SearchOutcome::Close => self.viewer_search_dialog = None,
-            SearchOutcome::Search { direction, query } => {
-                self.viewer_search_dialog = None;
-                self.last_viewer_search = query.clone();
-                self.perform_viewer_search(direction, &query);
-            }
-        }
-    }
-
-    /// Run the search in the requested direction, scrolling to the match. A miss
-    /// leaves the viewport where it was and warns in the status bar.
-    fn perform_viewer_search(&mut self, direction: Direction, query: &str) {
-        let (rows, cols) = (self.viewer_rows, self.viewer_cols);
         let Some(viewer) = self.viewer.as_mut() else {
             return;
         };
+        viewer.start_search();
+        self.viewer_search_field = Some(TextField::new(""));
+        self.viewer_search_matched = true;
+    }
+
+    /// Drive the search bar of the viewer: ↑ / ↓ go to another match, Esc / Enter
+    /// close it, other scrolling keys close it and act on the viewer, and any editing
+    /// key updates the query and searches again.
+    fn handle_viewer_search(&mut self, key: Key) {
+        let (rows, cols) = (self.viewer_rows, self.viewer_cols);
+        let (Some(viewer), Some(field)) = (&mut self.viewer, &mut self.viewer_search_field) else {
+            return;
+        };
+        self.notice = None;
         // The viewer leaves out what does not show, so it must not be looked for.
-        let query: String = query.chars().filter_map(text::printable).collect();
-        let found = if direction == Direction::Next {
-            viewer.find_forward(&query, rows, cols)
-        } else {
-            viewer.find_backward(&query, rows, cols)
+        let query = |field: &TextField| -> String {
+            field.text().chars().filter_map(text::printable).collect()
         };
-        self.notice = if found {
-            None
-        } else {
-            Some((format!("Not found: {query}"), NoticeKind::Warning))
-        };
+        match key {
+            Key::Escape => self.viewer_search_field = None,
+            // With nothing to look for yet they just scroll, below.
+            Key::Up | Key::Down if !field.is_empty() => {
+                let forward = key == Key::Down;
+                if viewer.find_another(&query(field), forward, rows, cols) {
+                    self.viewer_search_matched = true;
+                } else {
+                    let side = if forward { "below" } else { "above" };
+                    let notice = format!("No more matches {side}");
+                    self.notice = Some((notice, NoticeKind::Warning));
+                }
+            }
+            Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Tab | Key::Enter => {
+                self.viewer_search_field = None;
+                self.handle_viewer(key);
+            }
+            _ => {
+                let before = query(field);
+                field.handle(key);
+                let query = query(field);
+                // Moving the caret is no reason to go back to the first match.
+                if query != before {
+                    self.viewer_search_matched = viewer.find(&query, rows, cols);
+                }
+            }
+        }
     }
 
     /// Open the selected entry in the text viewer, but only if it is a file.
